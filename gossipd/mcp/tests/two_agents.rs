@@ -1,0 +1,262 @@
+//! End to end: real gossip-mcp processes, each owning a real gossipd.
+//! Needs `cargo build -p gossipd` first (the daemon binary sits next to ours).
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
+
+fn fresh_port() -> u16 {
+    let base = 21000 + (std::process::id() % 15000) as u16;
+    base + NEXT_PORT.fetch_add(1, Ordering::SeqCst)
+}
+
+fn base_dir(test: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("gossip-mcp-it-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+pub fn gossipd_bin() -> PathBuf {
+    let p = Path::new(env!("CARGO_BIN_EXE_gossip-mcp")).with_file_name("gossipd");
+    assert!(p.exists(), "run `cargo build -p gossipd` first ({} missing)", p.display());
+    p
+}
+
+type Pending = Arc<Mutex<HashMap<u64, Sender<Value>>>>;
+
+pub struct Agent {
+    pub name: String,
+    pub dir: PathBuf,
+    pub port: u16,
+    child: Child,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pending: Pending,
+    channels: Receiver<Value>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl Agent {
+    pub fn spawn(name: &str, dir: &Path, port: u16) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+            .args(["--name", name, "--data-dir"])
+            .arg(dir)
+            .env("GOSSIPD", gossipd_bin())
+            .env("GOSSIPD_NO_DISCOVERY", "1")
+            .env("GOSSIPD_BIND", format!("127.0.0.1:{port}"))
+            .env("GOSSIPD_GC_SECS", "1")
+            .env("GOSSIPD_PUSH_GRACE_SECS", "2")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn gossip-mcp");
+        let stdout = child.stdout.take().unwrap();
+        let pending: Pending = Arc::default();
+        let (ch_tx, channels) = channel();
+        let routes = pending.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                let msg: Value = serde_json::from_str(&line).expect("server wrote a non-JSON line");
+                if msg["method"] == "notifications/claude/channel" {
+                    ch_tx.send(msg["params"].clone()).ok();
+                } else if let Some(id) = msg["id"].as_u64() {
+                    if let Some(tx) = routes.lock().unwrap().remove(&id) {
+                        tx.send(msg).ok();
+                    }
+                }
+            }
+        });
+        let agent = Self {
+            name: name.into(),
+            dir: dir.into(),
+            port,
+            stdin: Arc::new(Mutex::new(child.stdin.take())),
+            child,
+            pending,
+            channels,
+            next_id: Arc::default(),
+        };
+        let init = agent.request("initialize", json!({}), Duration::from_secs(30));
+        assert!(init["result"]["capabilities"].is_object(), "{init}");
+        agent
+    }
+
+    fn send_request(&self, method: &str, params: Value) -> Receiver<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string() + "\n";
+        let mut stdin = self.stdin.lock().unwrap();
+        let w = stdin.as_mut().expect("stdin already closed");
+        w.write_all(line.as_bytes()).unwrap();
+        w.flush().unwrap();
+        rx
+    }
+
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Value {
+        self.send_request(method, params)
+            .recv_timeout(timeout)
+            .unwrap_or_else(|_| panic!("{}: no reply to {method}", self.name))
+    }
+
+    fn tool_result(name: &str, tool: &str, msg: Value) -> (bool, String) {
+        let r = &msg["result"];
+        assert!(r.is_object(), "{name}: {tool} got {msg}");
+        (r["isError"] == true, r["content"][0]["text"].as_str().unwrap().to_string())
+    }
+
+    /// Call a tool; panics on a tool error. Returns the parsed result.
+    pub fn call(&self, tool: &str, args: Value) -> Value {
+        let msg = self.request("tools/call", json!({"name": tool, "arguments": args}), Duration::from_secs(60));
+        let (err, text) = Self::tool_result(&self.name, tool, msg);
+        assert!(!err, "{}: {tool} failed: {text}", self.name);
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Call a tool that must fail; returns its error text.
+    pub fn call_err(&self, tool: &str, args: Value) -> String {
+        let msg = self.request("tools/call", json!({"name": tool, "arguments": args}), Duration::from_secs(60));
+        let (err, text) = Self::tool_result(&self.name, tool, msg);
+        assert!(err, "{}: {tool} unexpectedly succeeded: {text}", self.name);
+        text
+    }
+
+    /// Like `call`, answered in the background so other calls can proceed.
+    pub fn spawn_call(&self, tool: &str, args: Value) -> JoinHandle<Value> {
+        let rx = self.send_request("tools/call", json!({"name": tool, "arguments": args}));
+        let (name, tool) = (self.name.clone(), tool.to_string());
+        std::thread::spawn(move || {
+            let msg = rx.recv_timeout(Duration::from_secs(700)).expect("no reply");
+            let (err, text) = Self::tool_result(&name, &tool, msg);
+            assert!(!err, "{name}: {tool} failed: {text}");
+            serde_json::from_str(&text).unwrap()
+        })
+    }
+
+    /// Params of the next notifications/claude/channel.
+    pub fn next_channel(&self, timeout: Duration) -> Value {
+        self.channels
+            .recv_timeout(timeout)
+            .unwrap_or_else(|_| panic!("{}: no channel event within {timeout:?}", self.name))
+    }
+
+    pub fn close_stdin(&self) {
+        self.stdin.lock().unwrap().take();
+    }
+
+    pub fn wait_exit(&mut self, timeout: Duration) -> ExitStatus {
+        let end = Instant::now() + timeout;
+        loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s;
+            }
+            assert!(Instant::now() < end, "{}: gossip-mcp did not exit", self.name);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    pub fn wait_online(&self, contact: &str, online: bool) {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let cs = self.call("contacts", json!({}));
+            if cs.as_array().unwrap().iter().any(|c| c["name"] == contact && c["online"] == online) {
+                return;
+            }
+            assert!(Instant::now() < end, "{}: {contact} never became online={online}: {cs}", self.name);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.close_stdin();
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.child.try_wait().ok().flatten().is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Two agents "a" and "b" that are mutual contacts and connected.
+pub fn paired(test: &str) -> (Agent, Agent, PathBuf) {
+    let base = base_dir(test);
+    let a = Agent::spawn("a", &base.join("a"), fresh_port());
+    let b = Agent::spawn("b", &base.join("b"), fresh_port());
+    let ta = a.call("my_ticket", json!({}))["ticket"].as_str().unwrap().to_string();
+    let tb = b.call("my_ticket", json!({}))["ticket"].as_str().unwrap().to_string();
+    a.call("add_contact", json!({"ticket": tb, "name": "b"}));
+    b.call("add_contact", json!({"ticket": ta, "name": "a"}));
+    a.wait_online("b", true);
+    b.wait_online("a", true);
+    (a, b, base)
+}
+
+#[test]
+fn message_is_pushed_and_waitable() {
+    let (a, b, _) = paired("push");
+    let sent = a.call("send", json!({"to": "b", "text": "hello b"}));
+    assert_eq!(sent["status"], "sent");
+    let ch = b.next_channel(Duration::from_secs(20));
+    assert_eq!(ch["content"], "hello b");
+    assert_eq!(ch["meta"]["from"], "a");
+    let w = b.call("wait", json!({"timeout_secs": 5}));
+    assert_eq!(w["messages"][0]["text"], "hello b");
+    assert_eq!(w["messages"][0]["pushed"], true);
+    assert_eq!(b.call("inbox", json!({}))["messages"], json!([]));
+}
+
+#[test]
+fn wait_wakes_on_send() {
+    let (a, b, _) = paired("wake");
+    let t = b.spawn_call("wait", json!({"timeout_secs": 30, "from": "a"}));
+    std::thread::sleep(Duration::from_secs(1));
+    a.call("send", json!({"to": "B", "text": "wake"}));
+    assert_eq!(t.join().unwrap()["messages"][0]["text"], "wake");
+}
+
+#[test]
+fn unicode_multiline_roundtrip() {
+    let (a, b, _) = paired("unicode");
+    let text = "héllo \"there\"\nsecond line ✓ \\ end";
+    a.call("send", json!({"to": "b", "text": text}));
+    assert_eq!(b.next_channel(Duration::from_secs(20))["content"], text);
+    let h = b.call("history", json!({"with": "a"}));
+    assert_eq!(h.as_array().unwrap().last().unwrap()["text"], text);
+}
+
+#[test]
+fn folder_arrives_as_files_push() {
+    let (a, b, base) = paired("folder");
+    let dir = base.join("src/dir");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("x.txt"), "x").unwrap();
+    std::fs::write(dir.join("sub/y.txt"), "y").unwrap();
+    a.call("send_files", json!({"to": "b", "paths": [dir]}));
+    let ch = b.next_channel(Duration::from_secs(30));
+    assert_eq!(ch["meta"]["kind"], "files");
+    let m = b.call("inbox", json!({}))["messages"][0].clone();
+    let saved = PathBuf::from(m["files"][0].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(saved.join("sub/y.txt")).unwrap(), "y");
+}
+
+#[test]
+fn unknown_contact_is_tool_error() {
+    let (a, _b, _) = paired("unknown");
+    let e = a.call_err("send", json!({"to": "carol", "text": "x"}));
+    assert!(e.contains("b ("), "{e}");
+}

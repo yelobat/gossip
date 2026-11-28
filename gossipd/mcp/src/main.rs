@@ -1,6 +1,111 @@
+//! gossip-mcp: give a running agent session its own gossip identity.
+//! See README.md.
+
 mod config;
 mod inbox;
 mod mcp;
 mod tools;
 
-fn main() {}
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+
+use gossip_client::{Client, Notification};
+use serde_json::json;
+
+use crate::config::Config;
+use crate::inbox::{Entry, Inbox};
+use crate::mcp::Out;
+use crate::tools::Ctx;
+
+fn fatal(msg: &str) -> ! {
+    eprintln!("gossip-mcp: {msg}");
+    std::process::exit(1);
+}
+
+/// Reach (or start) this agent's daemon and bring its session up.
+fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>), String> {
+    std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("cannot create {}: {e}", cfg.data_dir))?;
+    let control = format!("{}/gossip.port", cfg.data_dir);
+    let (client, notes) = Client::connect_or_spawn(&control, &cfg.daemon_cmd)
+        .map_err(|e| format!("cannot reach or start daemon {:?}: {e}", cfg.daemon_cmd[0]))?;
+    client.request(
+        "init",
+        json!({"data-dir": cfg.data_dir, "display-name": cfg.name, "transport": cfg.transport_json()}),
+    )?;
+    client.request("identity/setName", json!({"name": cfg.name}))?;
+    // No human sits beside the agent to answer offers; senders are mutual contacts.
+    client.request("config/setFilePolicy", json!({"default": "accept"}))?;
+    Ok((client, notes))
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Daemon notifications → inbox entries + channel pushes.
+fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, out: Out) {
+    for n in notes {
+        let p = &n.params;
+        let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+        let (from, from_id) = (s("from-name"), s("from"));
+        match n.method.as_str() {
+            "msg/received" if p["kind"] == "chat" => {
+                let (msg_id, text) = (s("id"), s("body"));
+                out.channel(&text, &[("from", &from), ("from_id", &from_id), ("msg_id", &msg_id)]);
+                ctx.inbox.push(Entry {
+                    msg_id: Some(msg_id),
+                    from,
+                    from_id,
+                    text,
+                    ts: p["ts"].as_f64().unwrap_or(0.0),
+                    files: vec![],
+                    pushed: true,
+                });
+            }
+            "file/received" => {
+                let files: Vec<String> = p["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                out.channel(
+                    &format!("sent you files: {}", files.join(", ")),
+                    &[("from", &from), ("from_id", &from_id), ("kind", "files")],
+                );
+                ctx.inbox.push(Entry {
+                    msg_id: None,
+                    from,
+                    from_id,
+                    text: format!("sent you files: {}", s("name")),
+                    ts: now(),
+                    files,
+                    pushed: true,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cfg = config::parse(&args, &|k| std::env::var(k).ok()).unwrap_or_else(|e| fatal(&e));
+    let (client, notes) = start(&cfg).unwrap_or_else(|e| fatal(&e));
+    let ctx = Arc::new(Ctx { client, inbox: Inbox::new() });
+    let out = Out::new(Box::new(std::io::stdout()));
+    {
+        let (ctx, out) = (ctx.clone(), out.clone());
+        std::thread::spawn(move || pump(notes, ctx, out));
+    }
+    let call_ctx = ctx.clone();
+    mcp::serve(
+        std::io::stdin().lock(),
+        out,
+        tools::tool_list(),
+        Arc::new(move |name, args| tools::call(&call_ctx, name, args)),
+    );
+}
