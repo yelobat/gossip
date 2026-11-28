@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["core", "daemon", "client", "tui", "bevy"]
-default-members = ["core", "daemon", "client", "tui"]
+members = ["core", "daemon", "client", "tui", "bevy", "mcp"]
+default-members = ["core", "daemon", "client", "tui", "mcp"]
 exclude = ["core/fuzz"]
 
 [workspace.dependencies]

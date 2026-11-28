@@ -2524,6 +2524,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gossip-mcp"
+version = "0.1.0"
+dependencies = [
+ "gossip-client",
+ "serde_json",
+]
+
+[[package]]
 name = "gossip-tui"
 version = "0.1.0"
 dependencies = [

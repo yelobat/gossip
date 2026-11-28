@@ -80,21 +80,6 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-fn default_data_dir() -> String {
-    if cfg!(windows) {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return format!("{appdata}/gossip");
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        return format!("{xdg}/gossip");
-    }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".into());
-    format!("{home}/.local/share/gossip")
-}
-
 struct Args {
     data_dir: String,
     daemon_cmd: Vec<String>,
@@ -105,7 +90,7 @@ struct Args {
 
 fn resolve_args() -> Args {
     let mut args = std::env::args().skip(1);
-    let mut data_dir = env_or("GOSSIP_DATA_DIR", &default_data_dir());
+    let mut data_dir = env_or("GOSSIP_DATA_DIR", &gossip_client::default_data_dir());
     let mut daemon = env_or("GOSSIPD", "gossipd");
     let mut name = std::env::var("GOSSIP_NAME").unwrap_or_default();
     let mut import = None;

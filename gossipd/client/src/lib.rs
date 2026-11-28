@@ -132,6 +132,22 @@ impl Drop for Client {
 
 /// Unpack a profile archive into `data_dir` (identity keys + database), before
 /// any daemon opens it. Returns the profile's node id.
+/// The human's default gossip profile directory (TUI, bevy, agents' parent).
+pub fn default_data_dir() -> String {
+    if cfg!(windows) {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return format!("{appdata}/gossip");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        return format!("{xdg}/gossip");
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    format!("{home}/.local/share/gossip")
+}
+
 pub fn import_profile(archive_path: &str, data_dir: &str) -> Result<String, String> {
     let bytes = std::fs::read(archive_path)
         .map_err(|e| format!("cannot read {archive_path}: {e}"))?;

@@ -1,0 +1,12 @@
+[package]
+name = "gossip-mcp"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "gossip-mcp"
+path = "src/main.rs"
+
+[dependencies]
+gossip-client = { path = "../client" }
+serde_json.workspace = true
