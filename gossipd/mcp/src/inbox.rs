@@ -1,9 +1,24 @@
-//! Messages received since this harness started, with read state.
+//! Unread messages received since this harness started.
 
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+
+/// Longest message text handed to the session (bytes). A contact can send
+/// up to 64 MiB; the rest stays in `history`.
+pub const MAX_TEXT: usize = 16 * 1024;
+
+pub fn cap(text: &str) -> String {
+    if text.len() <= MAX_TEXT {
+        return text.to_string();
+    }
+    let mut end = MAX_TEXT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [truncated: {} bytes in total; use the history tool for all of it]", &text[..end], text.len())
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -53,13 +68,21 @@ impl Inbox {
     /// All unread (optionally only `from_id`), oldest first; marks them read.
     pub fn take_unread(&self, from_id: Option<&str>) -> Vec<Entry> {
         let mut all = self.entries.lock().unwrap();
-        all.iter_mut()
+        let taken = all
+            .iter_mut()
             .filter(|(e, read)| !read && from_id.is_none_or(|f| e.from_id == f))
             .map(|(e, read)| {
                 *read = true;
                 e.clone()
             })
-            .collect()
+            .collect();
+        all.retain(|(_, read)| !read);
+        taken
+    }
+
+    #[cfg(test)]
+    pub fn stored(&self) -> usize {
+        self.entries.lock().unwrap().len()
     }
 
     /// Oldest unread matching `from_id`, waiting up to `timeout`; marks it read.
@@ -72,7 +95,9 @@ impl Inbox {
                 .find(|(e, read)| !read && from_id.is_none_or(|f| e.from_id == f))
             {
                 *read = true;
-                return Some(e.clone());
+                let e = e.clone();
+                all.retain(|(_, read)| !read);
+                return Some(e);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -137,6 +162,26 @@ mod tests {
         let t0 = Instant::now();
         assert!(i.wait(Duration::from_millis(200), None).is_none());
         assert!(t0.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn read_entries_are_dropped() {
+        let i = Inbox::new();
+        i.push(e("a", "1"));
+        i.push(e("b", "2"));
+        i.take_unread(Some("a"));
+        assert_eq!(i.stored(), 1);
+        i.wait(Duration::from_millis(10), None);
+        assert_eq!(i.stored(), 0);
+    }
+
+    #[test]
+    fn cap_truncates_long_text_on_a_char_boundary() {
+        let long = "é".repeat(MAX_TEXT); // 2 bytes each
+        let c = cap(&long);
+        assert!(c.len() < MAX_TEXT + 200, "{}", c.len());
+        assert!(c.contains("truncated"), "{c}");
+        assert_eq!(cap("short"), "short");
     }
 
     #[test]

@@ -30,6 +30,31 @@ fn list(v: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether two directory paths name the same place: resolved through the
+/// filesystem (symlinks) when both exist, else by lexically removing `.`,
+/// `..` and repeated or trailing slashes from absolute forms.
+fn same_dir(a: &str, b: &str) -> bool {
+    use std::path::{Component, Path, PathBuf};
+    if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return x == y;
+    }
+    let lexical = |p: &str| {
+        let p = std::path::absolute(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p));
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    lexical(a) == lexical(b)
+}
+
 /// `env` is a lookup so tests don't touch the process environment.
 pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Config, String> {
     let mut name = env("GOSSIP_AGENT_NAME").unwrap_or_else(|| "agent".into());
@@ -60,12 +85,14 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         advertise = flag_adv;
     }
 
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(format!("agent name {name:?} must be a plain word (it names a directory)"));
+    }
     let data_dir = data_dir.unwrap_or_else(|| {
         format!("{}/agents/{name}", gossip_client::default_data_dir())
     });
-    let norm = |p: &str| p.trim_end_matches('/').to_string();
     let human = [Some(gossip_client::default_data_dir()), env("GOSSIP_DATA_DIR")];
-    if human.iter().flatten().any(|h| norm(h) == norm(&data_dir)) {
+    if human.iter().flatten().any(|h| same_dir(h, &data_dir)) {
         return Err(format!(
             "{data_dir} is the human's gossip profile; give the agent its own --data-dir"
         ));
@@ -141,6 +168,23 @@ mod tests {
         assert!(e.contains("human's gossip profile"), "{e}");
         let args: Vec<String> = vec!["--data-dir".into(), gossip_client::default_data_dir()];
         assert!(parse(&args, &|_| None).is_err());
+    }
+
+    #[test]
+    fn rejects_path_like_names() {
+        for bad in ["..", ".", "a/b", "a\\b", ""] {
+            let args: Vec<String> = vec!["--name".into(), bad.into()];
+            assert!(parse(&args, &|_| None).is_err(), "name {bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn refuses_human_dir_spelled_differently() {
+        let human = gossip_client::default_data_dir();
+        for spelled in [format!("{human}/."), format!("{human}/agents/.."), format!("{human}//")] {
+            let args: Vec<String> = vec!["--data-dir".into(), spelled.clone()];
+            assert!(parse(&args, &|_| None).is_err(), "{spelled} accepted");
+        }
     }
 
     #[test]

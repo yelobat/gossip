@@ -345,3 +345,45 @@ fn missing_daemon_binary_fails_fast() {
     std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
     assert!(err.contains("gossip-mcp:"), "{err}");
 }
+
+#[test]
+fn harness_exits_when_its_daemon_goes_away() {
+    // Two sessions on one data-dir share a daemon; the first to exit stops it.
+    let (_a, mut b, _) = paired("shared");
+    let mut b2 = Agent::spawn("b", &b.dir.clone(), b.port);
+    b.close_stdin();
+    assert!(b.wait_exit(Duration::from_secs(15)).success());
+    let status = b2.wait_exit(Duration::from_secs(15));
+    assert!(!status.success(), "second session should report its daemon died");
+}
+
+#[test]
+fn print_ticket_leaves_a_running_session_alone() {
+    let (a, b, _) = paired("ticketlive");
+    let out = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+        .args(["--print-ticket", "--name", "b", "--data-dir"])
+        .arg(&b.dir)
+        .env("GOSSIPD", gossipd_bin())
+        .env("GOSSIPD_NO_DISCOVERY", "1")
+        .env("GOSSIPD_BIND", format!("127.0.0.1:{}", b.port))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(!String::from_utf8(out.stdout).unwrap().trim().is_empty());
+    std::thread::sleep(Duration::from_secs(1));
+    a.call("send", json!({"to": "b", "text": "still there?"}));
+    assert_eq!(b.next_channel(Duration::from_secs(20))["content"], "still there?");
+}
+
+#[test]
+fn huge_message_is_truncated_for_the_session() {
+    let (a, b, _) = paired("huge");
+    let text = "x".repeat(200_000);
+    a.call("send", json!({"to": "b", "text": text}));
+    let content = b.next_channel(Duration::from_secs(30))["content"].as_str().unwrap().to_string();
+    assert!(content.len() < 20_000 && content.contains("truncated"), "{}", content.len());
+    let w = b.call("inbox", json!({}));
+    assert!(w["messages"][0]["text"].as_str().unwrap().len() < 20_000);
+}

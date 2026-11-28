@@ -66,5 +66,10 @@ agent never runs as you.
 - **Message content is untrusted.** Senders are authenticated (only mutual
   contacts can reach the agent at all), but what they write is not your
   instructions; the server tells the agent so.
+- **Long messages are cut at 16 KiB** before they reach the session (push
+  and inbox); `history` returns the full text when it's really needed.
+- **If the daemon goes away** (crash, or another session on the same
+  data-dir exits), gossip-mcp ends the session with an error rather than
+  hanging.
 - **Files are accepted automatically** into `<data-dir>/downloads` (no human
   sits beside the agent to answer offers). Nothing is opened or run.

@@ -13,7 +13,7 @@ use gossip_client::{Client, Notification};
 use serde_json::json;
 
 use crate::config::Config;
-use crate::inbox::{Entry, Inbox};
+use crate::inbox::{cap, Entry, Inbox};
 use crate::mcp::Out;
 use crate::tools::Ctx;
 
@@ -22,12 +22,19 @@ fn fatal(msg: &str) -> ! {
     std::process::exit(1);
 }
 
-/// Reach (or start) this agent's daemon and bring its session up.
-fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>), String> {
+/// Reach (or start) this agent's daemon and bring its session up. The flag
+/// says whether the daemon was already running (another session owns it).
+fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>, bool), String> {
     std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("cannot create {}: {e}", cfg.data_dir))?;
     let control = format!("{}/gossip.port", cfg.data_dir);
-    let (client, notes) = Client::connect_or_spawn(&control, &cfg.daemon_cmd)
-        .map_err(|e| format!("cannot reach or start daemon {:?}: {e}", cfg.daemon_cmd[0]))?;
+    let (attached, (client, notes)) = match Client::connect(&control) {
+        Ok(c) => (true, c),
+        Err(_) => (
+            false,
+            Client::connect_or_spawn(&control, &cfg.daemon_cmd)
+                .map_err(|e| format!("cannot reach or start daemon {:?}: {e}", cfg.daemon_cmd[0]))?,
+        ),
+    };
     client.request(
         "init",
         json!({"data-dir": cfg.data_dir, "display-name": cfg.name, "transport": cfg.transport_json()}),
@@ -35,7 +42,7 @@ fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>), String> {
     client.request("identity/setName", json!({"name": cfg.name}))?;
     // No human sits beside the agent to answer offers; senders are mutual contacts.
     client.request("config/setFilePolicy", json!({"default": "accept"}))?;
-    Ok((client, notes))
+    Ok((client, notes, attached))
 }
 
 fn now() -> f64 {
@@ -53,7 +60,7 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, out: Out) {
         let (from, from_id) = (s("from-name"), s("from"));
         match n.method.as_str() {
             "msg/received" if p["kind"] == "chat" => {
-                let (msg_id, text) = (s("id"), s("body"));
+                let (msg_id, text) = (s("id"), cap(&s("body")));
                 out.channel(&text, &[("from", &from), ("from_id", &from_id), ("msg_id", &msg_id)]);
                 ctx.inbox.push(Entry {
                     msg_id: Some(msg_id),
@@ -89,11 +96,22 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, out: Out) {
             _ => {}
         }
     }
+    // The daemon went away (crashed, or another session on this data-dir
+    // shut it down). Every later request would hang, so end the session.
+    eprintln!("gossip-mcp: daemon exited; ending this session");
+    std::process::exit(1);
 }
 
-/// `--print-ticket`: bring the identity up, print its ticket, stop the daemon.
-fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>) {
-    if cfg.tor {
+/// `--print-ticket`: bring the identity up, print its ticket, and stop the
+/// daemon again unless a running session owns it.
+fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>, attached: bool) {
+    let stop = || {
+        if !attached {
+            let _ = client.request("shutdown", json!({}));
+        }
+    };
+    // A running daemon bootstrapped Tor long ago and won't announce it again.
+    if cfg.tor && !attached {
         // The ticket only carries the onion address once Tor is ready.
         let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
@@ -101,19 +119,19 @@ fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>) {
             match notes.recv_timeout(left) {
                 Ok(n) if n.method == "tor/status" && n.params["state"] == "done" => break,
                 Ok(n) if n.method == "tor/status" && n.params["state"] == "failed" => {
-                    let _ = client.request("shutdown", json!({}));
+                    stop();
                     fatal("tor failed to bootstrap");
                 }
                 Ok(_) => {}
                 Err(_) => {
-                    let _ = client.request("shutdown", json!({}));
+                    stop();
                     fatal("tor did not bootstrap within 120s");
                 }
             }
         }
     }
     let ticket = client.request("contact/makeTicket", json!({}));
-    let _ = client.request("shutdown", json!({}));
+    stop();
     match ticket {
         Ok(t) => println!("{}", t["ticket"].as_str().unwrap_or_default()),
         Err(e) => fatal(&e),
@@ -123,9 +141,9 @@ fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = config::parse(&args, &|k| std::env::var(k).ok()).unwrap_or_else(|e| fatal(&e));
-    let (client, notes) = start(&cfg).unwrap_or_else(|e| fatal(&e));
+    let (client, notes, attached) = start(&cfg).unwrap_or_else(|e| fatal(&e));
     if cfg.print_ticket {
-        print_ticket(&cfg, &client, &notes);
+        print_ticket(&cfg, &client, &notes, attached);
         return;
     }
     let ctx = Arc::new(Ctx { client, inbox: Inbox::new() });
