@@ -103,4 +103,5 @@ async fn main() {
         daemon.handle(request, &origin).await;
     }
     tracing::info!("all clients gone, exiting");
+    daemon.close().await;
 }

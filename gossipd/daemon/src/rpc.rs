@@ -54,6 +54,18 @@ impl Daemon {
         }
     }
 
+    /// Flush and stop the blob store. It batches its db writes, so exiting
+    /// without this loses recent entries and strands their files on disk,
+    /// where GC can never find them.
+    pub async fn close(&self) {
+        if let Some(s) = &self.session {
+            let done = s.shared.blobs.shutdown();
+            if tokio::time::timeout(std::time::Duration::from_secs(5), done).await.is_err() {
+                tracing::warn!("blob store did not shut down within 5s");
+            }
+        }
+    }
+
     fn node_id(&self) -> String {
         match &self.session {
             Some(s) => node_id(&s.keys.master.public()),
@@ -153,6 +165,7 @@ impl Daemon {
             "shutdown" => {
                 origin.respond(id, json!({"ok": true}));
                 tracing::info!("shutdown");
+                self.close().await;
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 std::process::exit(0);
             }
@@ -218,18 +231,43 @@ impl Daemon {
         let (endpoint, mdns) = net::build_endpoint(&keys.iroh_secret, &self.transport)
             .await
             .map_err(|e| (-32603, e))?;
-        let blob_store = iroh_blobs::store::fs::FsStore::load(data_dir.join("blobs"))
-            .await
-            .map_err(|e| (-32603, format!("cannot open blob store: {e}")))?;
+        // GC deletes every blob no tag or temp tag reaches. Files only live
+        // in the store while a send, an unanswered offer, or an export holds
+        // a temp tag; the user's copy on disk is the real one.
+        let blob_root = data_dir.join("blobs");
+        let pushes_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut blob_opts = iroh_blobs::store::fs::options::Options::new(&blob_root);
+        blob_opts.gc = Some(iroh_blobs::store::GcConfig {
+            interval: std::time::Duration::from_secs(
+                std::env::var("GOSSIPD_GC_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
+            ),
+            add_protected: Some(gc_guard(blob_root.join("data"), pushes_in_flight.clone())),
+        });
+        let blob_store =
+            iroh_blobs::store::fs::FsStore::load_with_opts(blob_root.join("blobs.db"), blob_opts)
+                .await
+                .map_err(|e| (-32603, format!("cannot open blob store: {e}")))?;
         let blobs: iroh_blobs::api::Store = blob_store.deref().clone();
+        // ponytail: gossip never wants a persistent tag; older builds tagged
+        // every sent file forever, so clearing them lets GC reclaim that.
+        if let Err(e) = blobs.tags().delete_all().await {
+            tracing::warn!("cannot clear old blob tags: {e}");
+        }
 
+        let (push_tx, push_rx) = tokio::sync::mpsc::channel(32);
         let events = {
             use iroh_blobs::provider::events::{EventMask, EventSender, RequestMode};
-            let (tx, _rx) = tokio::sync::mpsc::channel(1);
             EventSender::new(
-                tx,
+                push_tx,
+                // ponytail: iroh-blobs 0.103 reads `mask.get` for get,
+                // get-many AND push requests (`EventSender::request`), so
+                // `get` is what actually routes pushes to spawn_push_pins.
+                // That handler also refuses gets: gossip only pushes, and
+                // nobody should fetch our blobs by hash. Set `push` too for
+                // when upstream fixes it.
                 EventMask {
-                    push: RequestMode::None,
+                    get: RequestMode::InterceptLog,
+                    push: RequestMode::InterceptLog,
                     ..EventMask::DEFAULT
                 },
             )
@@ -249,10 +287,12 @@ impl Daemon {
             conns: Mutex::new(Default::default()),
             inbound_seen: Mutex::new(false),
             pending_files: Mutex::new(Default::default()),
+            pushes_in_flight,
             transfers: Mutex::new(Vec::new()),
             tor: Mutex::new(None),
             docs: Mutex::new(Default::default()),
         });
+        crate::blob::spawn_push_pins(shared.clone(), push_rx);
         net::spawn_accept_loop(shared.clone());
         if let Some(mdns) = mdns {
             net::spawn_discovery_nudges(shared.clone(), mdns);
@@ -469,6 +509,7 @@ impl Daemon {
                 p.collection,
                 dir,
                 p.seq,
+                p.pin,
             ));
         } else {
             s.shared.notifier.notify(
@@ -808,6 +849,45 @@ impl Daemon {
             "queue": queue,
         })
     }
+}
+
+/// Runs before each GC pass and can veto it.
+///
+/// Skips the run while a peer is pushing to us: iroh-blobs GC marks live
+/// blobs from pins first and lists blobs to delete afterwards, so children of
+/// a collection that land in between (root not yet readable at mark time)
+/// would be deleted mid-import. ponytail: a push that starts during an
+/// already-running pass (milliseconds, every 10 minutes) can still lose that
+/// race; the transfer then fails visibly and can be resent. Steady incoming
+/// traffic postpones GC until a quiet moment.
+///
+/// Also works around an iroh-blobs 0.103 bug: a received blob goes through a
+/// "partial" phase with `.data`, `.obao4`, `.sizes4` and `.bitfield` files;
+/// on completion only `.data` stays referenced (small outboards are inlined)
+/// and the sidecars are never removed, not even on delete. A sidecar with no
+/// `.data` beside it is such an orphan: the store creates/moves `.data`
+/// first, and we only import with `ImportMode::Copy`, so any live entry with
+/// sidecars has its data file. Drop the sweep once upstream cleans up in
+/// `PartialFileStorage::into_complete`.
+fn gc_guard(
+    data_dir: std::path::PathBuf,
+    pushes_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+) -> iroh_blobs::store::ProtectCb {
+    use iroh_blobs::store::ProtectOutcome;
+    Arc::new(move |_live| {
+        if pushes_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Box::pin(async { ProtectOutcome::Abort });
+        }
+        for entry in std::fs::read_dir(&data_dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "obao4" || e == "sizes4" || e == "bitfield")
+                && !path.with_extension("data").exists()
+            {
+                std::fs::remove_file(&path).ok();
+            }
+        }
+        Box::pin(async { ProtectOutcome::Continue })
+    })
 }
 
 fn whoami() -> String {

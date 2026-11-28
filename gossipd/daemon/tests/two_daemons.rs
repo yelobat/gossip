@@ -52,6 +52,9 @@ impl Daemon {
         std::fs::create_dir_all(data_dir).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_gossipd"))
             .env("GOSSIPD_NO_DISCOVERY", "1")
+            // GC every second, so every file leg also proves its blobs stay pinned.
+            .env("GOSSIPD_GC_SECS", "1")
+            .env("GOSSIPD_PUSH_GRACE_SECS", "2")
             .env("GOSSIPD_BIND", format!("127.0.0.1:{port}"))
             .env("GOSSIPD_CONTROL", data_dir.join("gossip.port"))
             .stdin(Stdio::piped())
@@ -210,6 +213,20 @@ impl Daemon {
     }
 }
 
+/// Files the blob store holds outside its db (blobs over the 16 KiB inline
+/// limit, plus any outboard iroh-blobs forgot to remove).
+fn store_files(data_dir: &std::path::Path) -> usize {
+    std::fs::read_dir(data_dir.join("blobs/data")).map(|d| d.count()).unwrap_or(0)
+}
+
+fn wait_store_empty(data_dir: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while store_files(data_dir) > 0 {
+        assert!(Instant::now() < deadline, "blob store at {} never emptied", data_dir.display());
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 fn history_bodies(d: &mut Daemon, peer: &str) -> Vec<String> {
     d.request("msg/history", json!({"peer-id": peer, "limit": 100}))
         .as_array()
@@ -334,6 +351,9 @@ fn two_daemons_deliver_queue_and_converge() {
     });
     let received_file = dir_b.join("downloads").join("photo.bin");
     assert_eq!(std::fs::read(&received_file).unwrap(), payload);
+    // Once sent and saved, neither store keeps a copy.
+    wait_store_empty(&dir_a);
+    wait_store_empty(&dir_b);
 
     let file_entry = b.wait_notification(Duration::from_secs(20), |m, p| {
         m == "msg/received" && p["kind"] == json!("file")
@@ -379,6 +399,25 @@ fn two_daemons_deliver_queue_and_converge() {
     assert_eq!(std::fs::read(&received_file).unwrap(), payload);
     assert_eq!(got["paths"].as_array().unwrap().len(), 2);
 
+    // An offer waiting on the user survives GC runs, then is reclaimed.
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    let asked = base.join("asked.bin");
+    std::fs::write(&asked, vec![9u8; 256 * 1024]).unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": asked}));
+    let offer = b.wait_notification(Duration::from_secs(30), |m, p| {
+        m == "file/incoming" && p["name"] == json!("asked.bin")
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(store_files(&dir_b) > 0, "GC ate a file still waiting for an answer");
+    b.request("file/respond", json!({"id": offer["id"], "accept": true}));
+    b.wait_notification(Duration::from_secs(30), |m, p| {
+        m == "file/received" && p["name"] == json!("asked.bin")
+    });
+    assert_eq!(std::fs::read(downloads.join("asked.bin")).unwrap(), vec![9u8; 256 * 1024]);
+    wait_store_empty(&dir_a);
+    wait_store_empty(&dir_b);
+    b.request("config/setFilePolicy", json!({"default": "accept"}));
+
     // Each received message points at its own copy, not the newest same-named one.
     let recv = b.request("file/list", json!({"peer-id": a_id}));
     let recv: Vec<_> = recv.as_array().unwrap().iter().map(|f| f["paths"].clone()).collect();
@@ -415,7 +454,7 @@ fn two_daemons_deliver_queue_and_converge() {
     let transfers = a.request("transfer/list", json!({}));
     let transfers = transfers.as_array().unwrap();
     let names: Vec<_> = transfers.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["photo.bin", "album/, photo.bin (3 files)", "later.txt"]);
+    assert_eq!(names, ["photo.bin", "album/, photo.bin (3 files)", "asked.bin", "later.txt"]);
     for t in transfers {
         assert_eq!(t["to"], json!(b_id));
         assert_eq!(t["state"], json!("done"), "{t}");
@@ -423,6 +462,8 @@ fn two_daemons_deliver_queue_and_converge() {
     }
     assert_eq!(transfers[1]["files"], json!(3));
     assert_eq!(transfers[1]["size"], json!(payload.len() + 6 + 3));
+    wait_store_empty(&dir_a);
+    wait_store_empty(&dir_b);
 
     a.shutdown();
     b.shutdown();

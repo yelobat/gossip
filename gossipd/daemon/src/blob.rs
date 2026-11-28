@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures_lite::StreamExt;
 use iroh_blobs::api::remote::PushProgressItem;
+use iroh_blobs::api::TempTag;
 use iroh_blobs::format::collection::Collection;
 use iroh_blobs::protocol::{ChunkRangesSeq, PushRequest};
 use iroh_blobs::{Hash, HashAndFormat};
@@ -100,10 +101,16 @@ pub async fn send(
             json!({"transfer-id": transfer_id, "to": contact_id, "name": name, "error": msg}),
         );
     };
+    // Temp tags, not persistent ones: the copy in the store is only needed
+    // until this function returns (done or failed), then GC reclaims it.
     let mut entries = Vec::with_capacity(out.files.len());
+    let mut _pins = Vec::with_capacity(out.files.len());
     for (rel, path) in &out.files {
-        match shared.blobs.blobs().add_path(path).await {
-            Ok(tag) => entries.push((rel.clone(), tag.hash)),
+        match shared.blobs.blobs().add_path(path).temp_tag().await {
+            Ok(tag) => {
+                entries.push((rel.clone(), tag.hash()));
+                _pins.push(tag);
+            }
             Err(e) => return fail(format!("cannot read {}: {e}", path.display())),
         }
     }
@@ -251,6 +258,34 @@ pub fn safe_rel(rel: &str) -> Option<Vec<&str>> {
     parts.iter().all(ok).then_some(parts)
 }
 
+/// Wait (up to 30s) until a pushed blob is fully in our store. The sender
+/// closes its blob connection as soon as we answer its announce, which
+/// discards anything we haven't imported yet, so every announce must wait
+/// here before replying, whatever the file policy says.
+pub async fn wait_complete(shared: &Shared, hash: &str, collection: bool) {
+    let Ok(hash) = hash.parse::<Hash>() else {
+        return;
+    };
+    let content = if collection {
+        HashAndFormat::hash_seq(hash)
+    } else {
+        HashAndFormat::raw(hash)
+    };
+    for i in 0..100 {
+        match shared.blobs.remote().local(content).await {
+            Ok(info) if info.is_complete() => {
+                tracing::debug!(%hash, tries = i, "blob complete locally");
+                return;
+            }
+            Ok(_) => tokio::time::sleep(Duration::from_millis(300)).await,
+            Err(e) => {
+                tracing::debug!(%hash, "local check failed: {e}");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    }
+}
+
 pub async fn received(
     shared: Arc<Shared>,
     peer: PeerInfo,
@@ -259,6 +294,7 @@ pub async fn received(
     collection: bool,
     dir: Option<PathBuf>,
     seq: Option<u64>,
+    _pin: Option<TempTag>,
 ) {
     let warn = |msg: String| {
         shared.notifier.notify("log", json!({"level": "warn", "message": msg}));
@@ -271,24 +307,6 @@ pub async fn received(
         return warn(format!("cannot create {}: {e}", dir.display()));
     }
 
-    let content = if collection {
-        HashAndFormat::hash_seq(hash)
-    } else {
-        HashAndFormat::raw(hash)
-    };
-    for i in 0..100 {
-        match shared.blobs.remote().local(content).await {
-            Ok(info) if info.is_complete() => {
-                tracing::debug!(%hash, tries = i, "blob complete locally");
-                break;
-            }
-            Ok(_) => tokio::time::sleep(Duration::from_millis(300)).await,
-            Err(e) => {
-                tracing::debug!(%hash, "local check failed: {e}");
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-        }
-    }
 
     let items: Vec<(String, Hash)> = if collection {
         match Collection::load(hash, &shared.blobs).await {
@@ -375,6 +393,59 @@ pub async fn received(
         json!({"from": peer.id, "from-name": peer.name, "name": name,
                "path": paths.first(), "paths": paths}),
     );
+}
+
+/// Every push a peer makes is intercepted before its first byte: we pin the
+/// content and count it in `pushes_in_flight` until the request ends, so GC
+/// skips runs while bytes are landing (see `gc_guard` in rpc.rs). The pin
+/// outlives the push by a grace period so the bytes survive until the announce
+/// (which may also come first) takes its own pin via `Shared::pin`.
+pub fn spawn_push_pins(
+    shared: Arc<Shared>,
+    mut rx: tokio::sync::mpsc::Receiver<iroh_blobs::provider::events::ProviderMessage>,
+) {
+    use iroh_blobs::provider::events::{AbortReason, ProviderMessage};
+    use std::sync::atomic::Ordering;
+    // ponytail: an announce arriving later than this finds nothing to save
+    // and warns; the sender retries announcing for ~10s, so 5 min is ample.
+    // Tests shorten it with GOSSIPD_PUSH_GRACE_SECS.
+    let push_grace = Duration::from_secs(
+        std::env::var("GOSSIPD_PUSH_GRACE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300),
+    );
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            let msg = match msg {
+                ProviderMessage::PushRequestReceived(msg) => msg,
+                ProviderMessage::GetRequestReceived(msg) => {
+                    msg.tx.send(Err(AbortReason::Permission)).await.ok();
+                    continue;
+                }
+                ProviderMessage::GetManyRequestReceived(msg) => {
+                    msg.tx.send(Err(AbortReason::Permission)).await.ok();
+                    continue;
+                }
+                _ => continue,
+            };
+            let req = &msg.inner.request;
+            let content = if req.ranges.is_blob() {
+                HashAndFormat::raw(req.hash)
+            } else {
+                HashAndFormat::hash_seq(req.hash)
+            };
+            let pin = shared.blobs.tags().temp_tag(content).await.ok();
+            shared.pushes_in_flight.fetch_add(1, Ordering::SeqCst);
+            let mut updates = msg.rx;
+            let in_flight = shared.pushes_in_flight.clone();
+            tokio::spawn(async move {
+                // The update stream closes when the request ends, either way.
+                while let Ok(Some(_)) = updates.recv().await {}
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                tokio::time::sleep(push_grace).await;
+                drop(pin);
+            });
+            msg.tx.send(Ok(())).await.ok();
+        }
+    });
 }
 
 pub fn file_key(dir: &str, peer_id: &str, tail: &str) -> String {

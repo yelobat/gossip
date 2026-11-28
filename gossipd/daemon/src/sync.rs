@@ -168,6 +168,9 @@ async fn serve_first<W, R>(
         Some(
             WireMsg::Blob { hash, name, size, seq } | WireMsg::Files { hash, name, size, seq },
         ) => {
+            // Rejecting drops the pin, so GC reclaims the pushed bytes.
+            let pin = shared.pin(&hash, collection).await;
+            crate::blob::wait_complete(shared, &hash, collection).await;
             match shared.file_decision(&peer.id) {
                 FileDecision::Accept => {
                     crate::blob::received(
@@ -178,6 +181,7 @@ async fn serve_first<W, R>(
                         collection,
                         None,
                         seq,
+                        pin,
                     )
                     .await
                 }
@@ -195,6 +199,7 @@ async fn serve_first<W, R>(
                             peer: peer.clone(),
                             collection,
                             seq,
+                            pin,
                         },
                     );
                     shared.notifier.notify(

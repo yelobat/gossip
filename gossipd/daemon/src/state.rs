@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use gossipd_core::backoff::BackoffCfg;
+use iroh_blobs::api::TempTag;
 use tokio::sync::mpsc;
 
 use crate::store::Store;
@@ -29,12 +30,28 @@ pub struct Shared {
     pub conns: Mutex<HashMap<String, iroh::endpoint::Connection>>,
     pub inbound_seen: Mutex<bool>,
     pub pending_files: Mutex<HashMap<String, PendingFile>>,
+    /// Incoming pushes still transferring; GC waits while this is non-zero.
+    pub pushes_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub transfers: Mutex<Vec<Transfer>>,
     pub tor: Mutex<Option<std::sync::Arc<crate::tor::TorState>>>,
     pub docs: Mutex<crate::docs::Docs>,
 }
 
 impl Shared {
+    /// Pin an announced blob until the returned tag is dropped (after it is
+    /// exported, declined, or the offer goes away); then GC may collect it.
+    /// The push holds its own pin meanwhile (`blob::spawn_push_pins`); the
+    /// announce can arrive before or after the push, so the two never share.
+    pub async fn pin(&self, hash: &str, collection: bool) -> Option<TempTag> {
+        let hash: iroh_blobs::Hash = hash.parse().ok()?;
+        let content = if collection {
+            iroh_blobs::HashAndFormat::hash_seq(hash)
+        } else {
+            iroh_blobs::HashAndFormat::raw(hash)
+        };
+        self.blobs.tags().temp_tag(content).await.ok()
+    }
+
     pub fn transfer_start(&self, t: Transfer) {
         self.notifier
             .notify("transfer/update", serde_json::to_value(&t).unwrap());
@@ -107,6 +124,8 @@ pub struct PendingFile {
     pub peer: crate::sync::PeerInfo,
     pub collection: bool,
     pub seq: Option<u64>,
+    /// Keeps the bytes safe from GC until the user answers.
+    pub pin: Option<TempTag>,
 }
 
 pub fn now_ts() -> f64 {
