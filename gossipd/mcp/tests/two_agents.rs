@@ -260,3 +260,88 @@ fn unknown_contact_is_tool_error() {
     let e = a.call_err("send", json!({"to": "carol", "text": "x"}));
     assert!(e.contains("b ("), "{e}");
 }
+
+fn control_port(dir: &Path) -> u16 {
+    std::fs::read_to_string(dir.join("gossip.port")).unwrap().lines().next().unwrap().parse().unwrap()
+}
+
+fn daemon_gone(port: u16) -> bool {
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    false
+}
+
+#[test]
+fn offline_agent_gets_queued_message_on_next_session() {
+    let (a, mut b, _) = paired("offline");
+    let (dir, port) = (b.dir.clone(), b.port);
+    b.close_stdin();
+    assert!(b.wait_exit(Duration::from_secs(15)).success());
+    drop(b);
+    a.wait_online("b", false);
+    assert_eq!(a.call("send", json!({"to": "b", "text": "while you were out"}))["status"], "queued");
+    let b2 = Agent::spawn("b", &dir, port);
+    assert_eq!(b2.next_channel(Duration::from_secs(60))["content"], "while you were out");
+}
+
+#[test]
+fn eof_during_wait_exits_and_stops_daemon() {
+    let (_a, mut b, _) = paired("eofwait");
+    let _blocked = b.spawn_call("wait", json!({"timeout_secs": 600}));
+    std::thread::sleep(Duration::from_millis(500));
+    let port = control_port(&b.dir);
+    b.close_stdin();
+    assert!(b.wait_exit(Duration::from_secs(15)).success());
+    assert!(daemon_gone(port), "daemon still listening after the session ended");
+}
+
+#[test]
+fn print_ticket_prints_and_stops() {
+    let base = base_dir("ticket");
+    let dir = base.join("t");
+    let out = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+        .args(["--print-ticket", "--name", "t", "--data-dir"])
+        .arg(&dir)
+        .env("GOSSIPD", gossipd_bin())
+        .env("GOSSIPD_NO_DISCOVERY", "1")
+        .env("GOSSIPD_BIND", format!("127.0.0.1:{}", fresh_port()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ticket = String::from_utf8(out.stdout).unwrap();
+    let ticket = ticket.trim();
+    assert!(!ticket.is_empty() && !ticket.contains(' '), "{ticket:?}");
+    assert!(daemon_gone(control_port(&dir)), "daemon still running after --print-ticket");
+}
+
+#[test]
+fn missing_daemon_binary_fails_fast() {
+    let base = base_dir("nodaemon");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+        .args(["--name", "x", "--data-dir"])
+        .arg(base.join("x"))
+        .env("GOSSIPD", "/nonexistent/gossipd")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < end, "gossip-mcp hung without a daemon");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(!status.success());
+    let mut err = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+    assert!(err.contains("gossip-mcp:"), "{err}");
+}

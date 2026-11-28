@@ -91,10 +91,43 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, out: Out) {
     }
 }
 
+/// `--print-ticket`: bring the identity up, print its ticket, stop the daemon.
+fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>) {
+    if cfg.tor {
+        // The ticket only carries the onion address once Tor is ready.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            match notes.recv_timeout(left) {
+                Ok(n) if n.method == "tor/status" && n.params["state"] == "done" => break,
+                Ok(n) if n.method == "tor/status" && n.params["state"] == "failed" => {
+                    let _ = client.request("shutdown", json!({}));
+                    fatal("tor failed to bootstrap");
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = client.request("shutdown", json!({}));
+                    fatal("tor did not bootstrap within 120s");
+                }
+            }
+        }
+    }
+    let ticket = client.request("contact/makeTicket", json!({}));
+    let _ = client.request("shutdown", json!({}));
+    match ticket {
+        Ok(t) => println!("{}", t["ticket"].as_str().unwrap_or_default()),
+        Err(e) => fatal(&e),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = config::parse(&args, &|k| std::env::var(k).ok()).unwrap_or_else(|e| fatal(&e));
     let (client, notes) = start(&cfg).unwrap_or_else(|e| fatal(&e));
+    if cfg.print_ticket {
+        print_ticket(&cfg, &client, &notes);
+        return;
+    }
     let ctx = Arc::new(Ctx { client, inbox: Inbox::new() });
     let out = Out::new(Box::new(std::io::stdout()));
     {
@@ -108,4 +141,10 @@ fn main() {
         tools::tool_list(),
         Arc::new(move |name, args| tools::call(&call_ctx, name, args)),
     );
+    // stdin closed: the session is over, so the agent goes offline with it and
+    // peers queue for the next session. ponytail: no signal handling; MCP
+    // clients close stdin first, and a SIGKILLed session leaves the daemon up
+    // for the next session to attach to.
+    let _ = ctx.client.request("shutdown", json!({}));
+    std::process::exit(0); // even if a `wait` call is still blocked
 }
