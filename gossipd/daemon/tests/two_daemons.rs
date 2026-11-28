@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -12,70 +13,94 @@ const BACKOFF_MAX: f64 = 8.0;
 const BACKOFF_JITTER: f64 = 0.2;
 
 struct Daemon {
-    child: Child,
-    stdin: std::process::ChildStdin,
+    child: Option<Child>,
+    out: Box<dyn Write + Send>,
     rx: mpsc::Receiver<Value>,
     stash: Vec<Value>,
     next_id: u64,
 }
 
+fn reader(mut input: impl Read + Send + 'static) -> mpsc::Receiver<Value> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut decoder = FrameDecoder::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = match input.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            decoder.feed(&buf[..n]);
+            while let Ok(Some(body)) = decoder.next_frame() {
+                if let Ok(v) = serde_json::from_slice(&body) {
+                    if tx.send(v).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
 impl Daemon {
     fn spawn(data_dir: &std::path::Path, port: u16) -> Self {
+        Self::spawn_with(data_dir, port, json!({}))
+    }
+
+    fn spawn_with(data_dir: &std::path::Path, port: u16, extra_backoff: Value) -> Self {
+        std::fs::create_dir_all(data_dir).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_gossipd"))
             .env("GOSSIPD_NO_DISCOVERY", "1")
             .env("GOSSIPD_BIND", format!("127.0.0.1:{port}"))
+            .env("GOSSIPD_CONTROL", data_dir.join("gossip.port"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn gossipd");
         let stdin = child.stdin.take().unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut decoder = FrameDecoder::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = match stdout.read(&mut buf) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => n,
-                };
-                decoder.feed(&buf[..n]);
-                while let Ok(Some(body)) = decoder.next_frame() {
-                    if let Ok(v) = serde_json::from_slice(&body) {
-                        if tx.send(v).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-        });
+        let rx = reader(child.stdout.take().unwrap());
         let mut daemon = Self {
-            child,
-            stdin,
+            child: Some(child),
+            out: Box::new(stdin),
             rx,
             stash: Vec::new(),
             next_id: 0,
         };
-
-        std::fs::create_dir_all(data_dir).unwrap();
-        daemon.init(data_dir);
+        daemon.init(data_dir, extra_backoff);
         daemon
     }
 
-    fn init(&mut self, data_dir: &std::path::Path) {
-        let result = self.request(
-            "init",
-            json!({
-                "data-dir": data_dir,
-                "backoff": {
-                    "initial-seconds": BACKOFF_INITIAL,
-                    "multiplier": BACKOFF_MULTIPLIER,
-                    "max-seconds": BACKOFF_MAX,
-                    "jitter": BACKOFF_JITTER,
-                },
-            }),
-        );
+    fn attach(data_dir: &std::path::Path) -> Self {
+        let control = std::fs::read_to_string(data_dir.join("gossip.port")).unwrap();
+        let mut lines = control.lines();
+        let port: u16 = lines.next().unwrap().parse().unwrap();
+        let token = lines.next().unwrap().to_string();
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let rx = reader(stream.try_clone().unwrap());
+        let mut client = Self {
+            child: None,
+            out: Box::new(stream),
+            rx,
+            stash: Vec::new(),
+            next_id: 0,
+        };
+        client.send_frame(&json!({"auth": token}));
+        client
+    }
+
+    fn init(&mut self, data_dir: &std::path::Path, extra_backoff: Value) {
+        let mut backoff = json!({
+            "initial-seconds": BACKOFF_INITIAL,
+            "multiplier": BACKOFF_MULTIPLIER,
+            "max-seconds": BACKOFF_MAX,
+            "jitter": BACKOFF_JITTER,
+        });
+        for (k, v) in extra_backoff.as_object().into_iter().flatten() {
+            backoff[k] = v.clone();
+        }
+        let result = self.request("init", json!({"data-dir": data_dir, "backoff": backoff}));
         assert!(result["node-id"].as_str().unwrap().starts_with("gsp1-"));
 
         let again = self.request("init", json!({"data-dir": data_dir}));
@@ -84,8 +109,8 @@ impl Daemon {
 
     fn send_frame(&mut self, payload: &Value) {
         let bytes = encode_frame(payload.to_string().as_bytes());
-        self.stdin.write_all(&bytes).unwrap();
-        self.stdin.flush().unwrap();
+        self.out.write_all(&bytes).unwrap();
+        self.out.flush().unwrap();
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
@@ -104,6 +129,27 @@ impl Daemon {
             if msg["id"] == json!(id) {
                 assert!(msg["error"].is_null(), "{method} failed: {}", msg["error"]);
                 return msg["result"].clone();
+            }
+            self.stash.push(msg);
+        }
+    }
+
+    fn request_err(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send_frame(&json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+        }));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let msg = self
+                .rx
+                .recv_timeout(remaining)
+                .unwrap_or_else(|_| panic!("no response to {method}"));
+            if msg["id"] == json!(id) {
+                assert!(!msg["error"].is_null(), "{method} unexpectedly succeeded");
+                return msg["error"].clone();
             }
             self.stash.push(msg);
         }
@@ -139,13 +185,28 @@ impl Daemon {
     }
 
     fn kill(mut self) {
-        self.child.kill().ok();
-        self.child.wait().ok();
+        if let Some(child) = &mut self.child {
+            child.kill().ok();
+            child.wait().ok();
+        }
     }
 
     fn shutdown(&mut self) {
         self.request("shutdown", json!({}));
-        self.child.wait().ok();
+        if let Some(child) = &mut self.child {
+            child.wait().ok();
+        }
+    }
+
+    fn node_id(&mut self) -> String {
+        self.request("identity/get", json!({}))["node-id"].as_str().unwrap().to_string()
+    }
+
+    fn befriend(&mut self, other: &mut Daemon, my_name: &str, their_name: &str) {
+        let mine = self.request("contact/makeTicket", json!({}))["ticket"].clone();
+        let theirs = other.request("contact/makeTicket", json!({}))["ticket"].clone();
+        self.request("contact/addTicket", json!({"ticket": theirs, "name": their_name}));
+        other.request("contact/addTicket", json!({"ticket": mine, "name": my_name}));
     }
 }
 
@@ -269,10 +330,10 @@ fn two_daemons_deliver_queue_and_converge() {
             && p["percent"] == json!(100)
     });
     b.wait_notification(Duration::from_secs(30), |m, p| {
-        m == "log" && p["message"].as_str().unwrap_or("").contains("photo.bin")
+        m == "file/received" && p["name"] == json!("photo.bin")
     });
     let received_file = dir_b.join("downloads").join("photo.bin");
-    assert_eq!(std::fs::read(received_file).unwrap(), payload);
+    assert_eq!(std::fs::read(&received_file).unwrap(), payload);
 
     let file_entry = b.wait_notification(Duration::from_secs(20), |m, p| {
         m == "msg/received" && p["kind"] == json!("file")
@@ -282,7 +343,315 @@ fn two_daemons_deliver_queue_and_converge() {
     assert!(history_bodies(&mut a, &b_id).contains(&"photo.bin".to_string()));
     assert!(history_bodies(&mut b, &a_id).contains(&"photo.bin".to_string()));
 
+    let sent_files = a.request("file/list", json!({"peer-id": b_id}));
+    let sent_files = sent_files.as_array().unwrap();
+    assert_eq!(sent_files.len(), 1);
+    assert_eq!(sent_files[0]["direction"], json!("sent"));
+    assert_eq!(sent_files[0]["name"], json!("photo.bin"));
+    assert_eq!(sent_files[0]["path"], json!(blob_path.to_string_lossy()));
+    assert_eq!(sent_files[0]["size"], json!(payload.len()));
+    let recv_files = b.request("file/list", json!({"peer-id": a_id}));
+    let recv_files = recv_files.as_array().unwrap();
+    assert_eq!(recv_files.len(), 1);
+    assert_eq!(recv_files[0]["direction"], json!("received"));
+    assert_eq!(recv_files[0]["path"], json!(received_file.to_string_lossy()));
+    assert_eq!(recv_files[0]["size"], json!(payload.len()));
+    assert!(a.request("file/list", json!({"peer-id": "nobody"})).as_array().unwrap().is_empty());
+
+    // A bad path is refused up front, without logging a phantom file message.
+    a.request_err("blob/send", json!({"to": b_id, "path": base.join("nope.bin")}));
+    assert_eq!(a.request("file/list", json!({"peer-id": b_id})).as_array().unwrap().len(), 1);
+
+    // A folder plus a same-named file go as one batch; nothing is overwritten.
+    let album = base.join("album");
+    std::fs::create_dir_all(album.join("deep")).unwrap();
+    std::fs::write(album.join("deep/note.txt"), b"nested").unwrap();
+    std::fs::write(album.join("top.txt"), b"top").unwrap();
+    let sent = a.request("blob/send", json!({"to": b_id, "paths": [album, blob_path]}));
+    assert_eq!(sent["name"], json!("album/, photo.bin (3 files)"));
+    let got = b.wait_notification(Duration::from_secs(30), |m, p| {
+        m == "file/received" && p["name"] == sent["name"]
+    });
+    let downloads = dir_b.join("downloads");
+    assert_eq!(std::fs::read(downloads.join("album/deep/note.txt")).unwrap(), b"nested");
+    assert_eq!(std::fs::read(downloads.join("album/top.txt")).unwrap(), b"top");
+    assert_eq!(std::fs::read(downloads.join("photo (1).bin")).unwrap(), payload);
+    assert_eq!(std::fs::read(&received_file).unwrap(), payload);
+    assert_eq!(got["paths"].as_array().unwrap().len(), 2);
+
+    // Each received message points at its own copy, not the newest same-named one.
+    let recv = b.request("file/list", json!({"peer-id": a_id}));
+    let recv: Vec<_> = recv.as_array().unwrap().iter().map(|f| f["paths"].clone()).collect();
+    assert_eq!(recv[0], json!([received_file.to_string_lossy()]));
+    assert_eq!(
+        recv[1],
+        json!([downloads.join("album").to_string_lossy(), downloads.join("photo (1).bin").to_string_lossy()])
+    );
+
+    // A file sent while the peer is down waits and arrives after it returns.
+    b.shutdown();
+    let later = base.join("later.txt");
+    std::fs::write(&later, b"patience").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.request("status", json!({}))["contacts"][0]["online"] != json!(false) {
+        assert!(Instant::now() < deadline, "a never noticed b went offline");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let sent = a.request("blob/send", json!({"to": b_id, "path": later}));
+    assert_eq!(sent["status"], json!("waiting"));
+    a.wait_notification(Duration::from_secs(20), |m, p| {
+        m == "transfer/update" && p["id"] == sent["transfer-id"] && p["state"] == json!("waiting")
+    });
+    let mut b = Daemon::spawn(&dir_b, port_b);
+    b.wait_notification(Duration::from_secs(90), |m, p| {
+        m == "file/received" && p["name"] == json!("later.txt")
+    });
+    assert_eq!(std::fs::read(downloads.join("later.txt")).unwrap(), b"patience");
+
+    // Every outgoing send is listed with recipient, size, and final state.
+    a.wait_notification(Duration::from_secs(30), |m, p| {
+        m == "transfer/update" && p["id"] == sent["transfer-id"] && p["state"] == json!("done")
+    });
+    let transfers = a.request("transfer/list", json!({}));
+    let transfers = transfers.as_array().unwrap();
+    let names: Vec<_> = transfers.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["photo.bin", "album/, photo.bin (3 files)", "later.txt"]);
+    for t in transfers {
+        assert_eq!(t["to"], json!(b_id));
+        assert_eq!(t["state"], json!("done"), "{t}");
+        assert_eq!(t["sent"], t["size"]);
+    }
+    assert_eq!(transfers[1]["files"], json!(3));
+    assert_eq!(transfers[1]["size"], json!(payload.len() + 6 + 3));
+
     a.shutdown();
     b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn doc_text(d: &mut Daemon, id: &str) -> String {
+    let r = d.request("doc/attach", json!({"id": id}));
+    r["text"].as_str().unwrap().to_string()
+}
+
+fn apply(buf: &mut String, ops: &[Value]) {
+    let ops: Vec<gossipd_core::doc::Op> = serde_json::from_value(json!(ops)).unwrap();
+    gossipd_core::doc::apply_ops(buf, &ops).unwrap();
+}
+
+fn sync(d: &mut Daemon, id: &str, ops: Value, buf: &mut String) -> Value {
+    apply(buf, ops.as_array().unwrap());
+    let r = d.request("doc/sync", json!({"id": id, "ops": ops, "cursor": 0}));
+    apply(buf, r["ops"].as_array().unwrap());
+    assert_eq!(buf.chars().count(), r["size"].as_u64().unwrap() as usize);
+    r
+}
+
+fn settle(d: &mut Daemon, id: &str, buf: &mut String, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while buf != want {
+        assert!(Instant::now() < deadline, "buffer never settled: {buf:?} != {want:?}");
+        std::thread::sleep(Duration::from_millis(200));
+        sync(d, id, json!([]), buf);
+    }
+}
+
+#[test]
+fn shared_doc_survives_disconnects_and_restarts() {
+    let base = std::env::temp_dir().join(format!("gossipd-doc-{}", std::process::id()));
+    let (dir_a, dir_b) = (base.join("a"), base.join("b"));
+    let _ = std::fs::remove_dir_all(&base);
+    let port_a = 20000 + ((std::process::id() + 7) % 20000) as u16;
+    let port_b = port_a + 1;
+
+    let mut a = Daemon::spawn(&dir_a, port_a);
+    let mut b = Daemon::spawn(&dir_b, port_b);
+    let a_id = a.request("identity/get", json!({}))["node-id"].as_str().unwrap().to_string();
+    let b_id = b.request("identity/get", json!({}))["node-id"].as_str().unwrap().to_string();
+    let ticket_a = a.request("contact/makeTicket", json!({}))["ticket"].as_str().unwrap().to_string();
+    let ticket_b = b.request("contact/makeTicket", json!({}))["ticket"].as_str().unwrap().to_string();
+    a.request("contact/addTicket", json!({"ticket": ticket_b, "name": "bob"}));
+    b.request("contact/addTicket", json!({"ticket": ticket_a, "name": "alice"}));
+
+    let doc = a.request("doc/create", json!({"name": "notes.org"}))["id"].as_str().unwrap().to_string();
+    let mut buf_a = doc_text(&mut a, &doc);
+    assert_eq!(buf_a, "");
+    sync(&mut a, &doc, json!([[0, 0, "* Plan\n"]]), &mut buf_a);
+    a.request("doc/invite", json!({"id": doc, "to": [b_id]}));
+    let invited = b.wait_notification(Duration::from_secs(15), |m, p| {
+        m == "doc/invited" && p["id"] == json!(doc)
+    });
+    assert_eq!(invited["from"].as_str().unwrap(), a_id);
+    assert_eq!(invited["name"].as_str().unwrap(), "notes.org");
+    let listed = b.request("doc/list", json!({}));
+    assert_eq!(listed[0]["state"], json!("invited"));
+
+    b.request("doc/join", json!({"id": doc}));
+    let mut buf_b = doc_text(&mut b, &doc);
+    settle(&mut b, &doc, &mut buf_b, "* Plan\n");
+    b.wait_notification(Duration::from_secs(5), |m, p| m == "doc/dirty" && p["id"] == json!(doc));
+
+    sync(&mut a, &doc, json!([[7, 0, "- alice ★\n"]]), &mut buf_a);
+    sync(&mut b, &doc, json!([[0, 0, "# bob\n"]]), &mut buf_b);
+    let want = "# bob\n* Plan\n- alice ★\n";
+    settle(&mut a, &doc, &mut buf_a, want);
+    settle(&mut b, &doc, &mut buf_b, want);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let peers = loop {
+        sync(&mut a, &doc, json!([]), &mut buf_a);
+        std::thread::sleep(Duration::from_millis(200));
+        let r = sync(&mut b, &doc, json!([]), &mut buf_b);
+        let peers = r["peers"].as_array().unwrap().clone();
+        if peers.first().is_some_and(|p| p["pos"] == json!(0)) || Instant::now() > deadline {
+            break peers;
+        }
+    };
+    assert_eq!(peers.len(), 1, "B should see A's cursor");
+    assert_eq!(peers[0]["name"], json!("alice"));
+    assert_eq!(peers[0]["pos"], json!(0));
+
+    b.kill();
+    sync(&mut a, &doc, json!([[want.chars().count(), 0, "- while b was gone\n"]]), &mut buf_a);
+    let mut b = Daemon::spawn(&dir_b, port_b);
+    let mut buf_b = doc_text(&mut b, &doc);
+    assert_eq!(buf_b, want, "B must restore its persisted copy before any link");
+    sync(&mut b, &doc, json!([[0, 0, "# offline edit\n"]]), &mut buf_b);
+    let want2 = "# offline edit\n# bob\n* Plan\n- alice ★\n- while b was gone\n";
+    settle(&mut a, &doc, &mut buf_a, want2);
+    settle(&mut b, &doc, &mut buf_b, want2);
+
+    a.shutdown();
+    let mut a = Daemon::spawn(&dir_a, port_a);
+    let mut buf_a = doc_text(&mut a, &doc);
+    settle(&mut a, &doc, &mut buf_a, want2);
+
+    let err = b.request_err("doc/sync", json!({"id": doc, "ops": [[9999, 0, "x"]]}));
+    assert!(err["message"].as_str().unwrap().contains("past end"), "{err}");
+    let err = b.request_err("doc/sync", json!({"id": doc, "ops": []}));
+    assert_eq!(err["message"], json!("not attached"));
+    let mut buf_b = doc_text(&mut b, &doc);
+    assert_eq!(buf_b, want2);
+    sync(&mut b, &doc, json!([]), &mut buf_b);
+
+    let listed = a.request("doc/list", json!({}));
+    assert_eq!(listed[0]["members"][0]["name"], json!("bob"));
+    b.request("doc/leave", json!({"id": doc}));
+    assert!(b.request("doc/list", json!({})).as_array().unwrap().is_empty());
+
+    let body = json!({"id": doc, "name": "pwned"}).to_string();
+    b.request("msg/send", json!({"to": a_id, "kind": "doc-invite", "body": body}));
+    a.wait_notification(Duration::from_secs(15), |m, p| {
+        m == "msg/received" && p["kind"] == json!("doc-invite")
+    });
+    let listed = a.request("doc/list", json!({}));
+    assert_eq!(listed[0]["name"], json!("notes.org"));
+    assert!(listed[0]["inviter"].is_null(), "{listed}");
+
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+
+fn doc_update_rows(data_dir: &std::path::Path, doc: &str) -> i64 {
+    let conn = rusqlite::Connection::open(data_dir.join("gossip.db")).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM doc_updates WHERE doc_id=?1",
+        [doc],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn shared_doc_multi_client_three_members_and_link_drops() {
+    let base = std::env::temp_dir().join(format!("gossipd-doc3-{}", std::process::id()));
+    let dirs: Vec<_> = ["a", "b", "c"].iter().map(|d| base.join(d)).collect();
+    let _ = std::fs::remove_dir_all(&base);
+    let port = 20000 + ((std::process::id() + 13) % 20000) as u16;
+    let backoff = json!({"max-attempts": 2, "initial-seconds": 0.3, "max-seconds": 1.0});
+
+    let mut a = Daemon::spawn_with(&dirs[0], port, backoff.clone());
+    let mut b = Daemon::spawn_with(&dirs[1], port + 1, backoff.clone());
+    let mut c = Daemon::spawn_with(&dirs[2], port + 2, backoff.clone());
+    let (b_id, c_id) = (b.node_id(), c.node_id());
+    a.befriend(&mut b, "alice", "bob");
+    a.befriend(&mut c, "alice", "carol");
+    b.befriend(&mut c, "bob", "carol");
+
+    let doc = a.request("doc/create", json!({"name": "team.org"}))["id"].as_str().unwrap().to_string();
+    let mut buf_a = doc_text(&mut a, &doc);
+    sync(&mut a, &doc, json!([[0, 0, "# team\n"]]), &mut buf_a);
+    a.request("doc/invite", json!({"id": doc, "to": [b_id, c_id]}));
+    for d in [&mut b, &mut c] {
+        d.wait_notification(Duration::from_secs(15), |m, p| m == "doc/invited" && p["id"] == json!(doc));
+        d.request("doc/join", json!({"id": doc}));
+    }
+    let mut buf_b = doc_text(&mut b, &doc);
+    let mut buf_c = doc_text(&mut c, &doc);
+    settle(&mut b, &doc, &mut buf_b, "# team\n");
+    settle(&mut c, &doc, &mut buf_c, "# team\n");
+
+    let mut a2 = Daemon::attach(&dirs[0]);
+    let mut buf_a2 = doc_text(&mut a2, &doc);
+    assert_eq!(buf_a2, "# team\n");
+    sync(&mut a2, &doc, json!([[7, 0, "- from client two\n"]]), &mut buf_a2);
+    a.wait_notification(Duration::from_secs(5), |m, p| m == "doc/dirty" && p["id"] == json!(doc));
+    let want = "# team\n- from client two\n";
+    settle(&mut a, &doc, &mut buf_a, want);
+    settle(&mut b, &doc, &mut buf_b, want);
+    settle(&mut c, &doc, &mut buf_c, want);
+    sync(&mut a, &doc, json!([[0, 0, "! "]]), &mut buf_a);
+    a2.wait_notification(Duration::from_secs(5), |m, p| m == "doc/dirty" && p["id"] == json!(doc));
+    let want = "! # team\n- from client two\n";
+    settle(&mut a2, &doc, &mut buf_a2, want);
+    settle(&mut b, &doc, &mut buf_b, want);
+    settle(&mut c, &doc, &mut buf_c, want);
+
+    a.kill();
+    drop(a2);
+    let n = want.chars().count();
+    sync(&mut b, &doc, json!([[n, 0, "- bob without alice\n"]]), &mut buf_b);
+    let want = format!("{want}- bob without alice\n");
+    settle(&mut c, &doc, &mut buf_c, &want);
+    sync(&mut c, &doc, json!([[0, 0, "carol: "]]), &mut buf_c);
+    let want = format!("carol: {want}");
+    settle(&mut b, &doc, &mut buf_b, &want);
+
+    let r = b.request("peer/disconnect", json!({"id": c_id}));
+    assert_eq!(r["disconnected"], json!(true));
+    b.wait_notification(Duration::from_secs(5), |m, p| {
+        m == "peer/presence" && p["peer-id"] == json!(c_id) && p["online"] == json!(false)
+    });
+    std::thread::sleep(Duration::from_secs(4));
+    let n = want.chars().count();
+    sync(&mut c, &doc, json!([[n, 0, "- after the drop\n"]]), &mut buf_c);
+    let want = format!("{want}- after the drop\n");
+    settle(&mut b, &doc, &mut buf_b, &want);
+    let no_pause = b.stash.iter().all(|m| {
+        !(m["method"] == json!("log")
+            && m["params"]["message"].as_str().unwrap_or("").contains("paused delivery"))
+    });
+    assert!(no_pause, "doc peers must not give up: {:?}", b.stash);
+
+    for i in 0..520 {
+        let n = buf_c.chars().count();
+        sync(&mut c, &doc, json!([[n, 0, format!("{}", i % 10)]]), &mut buf_c);
+    }
+    assert!(doc_update_rows(&dirs[2], &doc) < 500, "compaction did not run");
+    let want_c = buf_c.clone();
+    c.shutdown();
+    let mut c = Daemon::spawn_with(&dirs[2], port + 2, backoff.clone());
+    assert_eq!(doc_text(&mut c, &doc), want_c);
+    settle(&mut b, &doc, &mut buf_b, &want_c);
+
+    let mut a = Daemon::spawn_with(&dirs[0], port, backoff);
+    let mut buf_a = doc_text(&mut a, &doc);
+    settle(&mut a, &doc, &mut buf_a, &want_c);
+
+    a.shutdown();
+    b.shutdown();
+    c.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }

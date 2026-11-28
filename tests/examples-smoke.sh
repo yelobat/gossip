@@ -21,11 +21,13 @@ export GOSSIP_DIR="$(mktemp -d)"
 trap 'rm -rf "$GOSSIP_DIR"' EXIT
 
 # Outbox for the file-transfer leg: a binary blob and a unicode name,
-# sent concurrently via the gossip-dired-send example and byte-compared
-# on the receiving side.
+# plus a nested folder, all marked in Dired and sent as one batch by
+# gossip-dired-send, then byte-compared on the receiving side.
 mkdir "$GOSSIP_DIR/outbox"
 head -c 1048576 /dev/urandom > "$GOSSIP_DIR/outbox/blob.bin"
 printf 'unicode filename survives\n' > "$GOSSIP_DIR/outbox/héllo wörld.txt"
+mkdir -p "$GOSSIP_DIR/outbox/album/deep"
+printf 'folders keep their shape\n' > "$GOSSIP_DIR/outbox/album/deep/note.txt"
 
 run_role() {
   GOSSIP_ROLE="$1" emacs -Q --batch -L . -L examples -l tests/examples-smoke.el

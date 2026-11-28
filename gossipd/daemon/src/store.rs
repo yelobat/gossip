@@ -93,6 +93,12 @@ impl Store {
             .flatten()
     }
 
+    pub fn meta_del(&self, key: &str) {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])
+            .ok();
+    }
+
     pub fn meta_set(&self, key: &str, value: &str) {
         self.conn
             .execute(
@@ -221,6 +227,22 @@ impl Store {
             .collect();
         entries.reverse();
         entries
+    }
+
+    pub fn file_entries(&self, me: &[u8; 32], peer: &[u8; 32]) -> Vec<LogEntry> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT author,recipient,seq,kind,body,ts,sig FROM log
+                 WHERE kind='file'
+                   AND ((author=?1 AND recipient=?2) OR (author=?2 AND recipient=?1))
+                 ORDER BY ts",
+            )
+            .expect("files query");
+        stmt.query_map(params![me, peer], row_to_entry)
+            .expect("files rows")
+            .filter_map(Result::ok)
+            .collect()
     }
 
     pub fn enqueue(&self, recipient: &[u8; 32], seq: u64) {

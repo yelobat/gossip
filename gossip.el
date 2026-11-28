@@ -23,6 +23,7 @@
 (require 'transient)
 (require 'cl-lib)
 (require 'subr-x)
+(require 'dired)
 
 (defgroup gossip nil
   "Serverless P2P messaging for Emacs."
@@ -311,6 +312,7 @@ terminal or Bevy client can attach to the same identity."
     ('msg/sent (gossip--handle-sent params))
     ('file/incoming (run-at-time 0 nil #'gossip--prompt-file params))
     ('file/declined (gossip--handle-file-declined params))
+    ('file/received (gossip--handle-file-received params))
     ('msg/delivered
      (run-hook-with-args 'gossip-delivery-functions params)
      (gossip--chat-system (plist-get params :to)
@@ -339,8 +341,18 @@ terminal or Bevy client can attach to the same identity."
                                   (plist-get params :attempts)
                                   (plist-get params :delay-seconds))))
     ('transfer/progress
-     (message "gossip: transfer %s %d%%"
-              (plist-get params :transfer-id) (plist-get params :percent)))
+     (message "gossip: sending %s %d%%"
+              (plist-get params :name) (plist-get params :percent)))
+    ('transfer/waiting
+     (gossip--chat-system (plist-get params :to)
+                          (format "%s will send when they come online"
+                                  (plist-get params :name))))
+    ('transfer/update (gossip--transfer-updated params))
+    ('transfer/failed
+     (let ((text (format "could not send %s: %s"
+                         (plist-get params :name) (plist-get params :error))))
+       (gossip--chat-system (plist-get params :to) text)
+       (message "gossip: %s" text)))
     ('log
      (message "gossipd[%s]: %s"
               (plist-get params :level) (plist-get params :message)))
@@ -364,7 +376,9 @@ terminal or Bevy client can attach to the same identity."
          (peer-name (or (plist-get msg :to-name) peer-id))
          (buffer (gossip--chat-buffer peer-id peer-name)))
     (gossip--chat-append buffer "you" (gossip--chat-body msg)
-                         'gossip-self-face (plist-get msg :ts))))
+                         'gossip-self-face (plist-get msg :ts))
+    (when (equal (plist-get msg :kind) "file")
+      (gossip--files-refresh-for peer-id))))
 
 (defvar-local gossip--chat-peer-id nil)
 (defvar-local gossip--chat-peer-name nil)
@@ -374,6 +388,7 @@ terminal or Bevy client can attach to the same identity."
     (set-keymap-parent map special-mode-map)
     (define-key map (kbd "RET") #'gossip-chat-send)
     (define-key map (kbd "g") #'gossip-chat-refresh)
+    (define-key map (kbd "F") #'gossip-files)
     map)
   "Keymap for `gossip-chat-mode'.")
 
@@ -502,15 +517,39 @@ terminal or Bevy client can attach to the same identity."
     (message "gossip: region sent to %s" (plist-get contact :name))))
 
 ;;;###autoload
-(defun gossip-send-file (file &optional contact)
-  "Send FILE to CONTACT (prompted if nil) via the blob transfer channel."
-  (interactive "fSend file: ")
-  (let ((contact (or contact (gossip--read-contact))))
-    (gossip--request 'blob/send
-                     (list :to (plist-get contact :id)
-                           :path (expand-file-name file)))
-    (message "gossip: transferring %s to %s"
-             (file-name-nondirectory file) (plist-get contact :name))))
+(defun gossip-send-file (files &optional contact)
+  "Send FILES to CONTACT (prompted if nil) via the blob transfer channel.
+FILES is a file or directory name, or a list of them; everything is
+sent as one transfer, and directories keep their structure.  If the
+contact is offline the transfer waits and starts when they reconnect."
+  (interactive (list (read-file-name "Send file or directory: " nil nil t)))
+  (let* ((files (mapcar #'expand-file-name (ensure-list files)))
+         (contact (or contact (gossip--read-contact)))
+         (who (plist-get contact :name)))
+    ;; Async with no timeout: the daemon walks folders before replying, and a
+    ;; big tree must neither freeze Emacs nor trip the request timeout.
+    (jsonrpc-async-request
+     (gossip-ensure) 'blob/send
+     (list :to (plist-get contact :id) :paths (vconcat files))
+     :timeout nil
+     :success-fn
+     (lambda (reply)
+       (message "gossip: %s"
+                (if (equal (plist-get reply :status) "waiting")
+                    (format "%s will send when %s comes online"
+                            (plist-get reply :name) who)
+                  (format "sending %s to %s" (plist-get reply :name) who))))
+     :error-fn
+     (lambda (err) (message "gossip: cannot send: %s" (plist-get err :message))))
+    (message "gossip: preparing %d item%s for %s..."
+             (length files) (if (cdr files) "s" "") who)))
+
+;;;###autoload
+(defun gossip-dired-send (contact)
+  "Send the marked Dired files and directories (or the one at point) to CONTACT.
+They go as a single transfer; see `gossip-send-file'."
+  (interactive (list (gossip--read-contact)) dired-mode)
+  (gossip-send-file (dired-get-marked-files) contact))
 
 ;;;###autoload
 (defun gossip-downloads-directory ()
@@ -528,6 +567,170 @@ terminal or Bevy client can attach to the same identity."
                                        (list :path (expand-file-name dir)))
                       :downloads-dir)))
 
+;;; Browsing files exchanged with a contact
+
+(defvar-local gossip--files-peer nil
+  "Contact plist (:id :name) whose files this Dired buffer lists.")
+
+(defun gossip--files-paths (contact)
+  "Return on-disk paths of files exchanged with CONTACT, newest first."
+  (let ((files (gossip--request 'file/list (list :peer-id (plist-get contact :id)))))
+    (nreverse
+     (seq-filter #'file-exists-p
+                 (seq-mapcat (lambda (f) (append (plist-get f :paths) nil))
+                             files)))))
+
+(defun gossip--files-revert (&rest _)
+  "Re-query the daemon and re-list this gossip files Dired buffer."
+  (if-let* ((paths (gossip--files-paths gossip--files-peer)))
+      (progn (setq dired-directory (cons "~/" paths))
+             (dired-revert))
+    ;; Dired given no files lists the whole directory, so say so instead.
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (format "  No files exchanged with %s are on disk any more.\n"
+                      (plist-get gossip--files-peer :name))))))
+
+;;;###autoload
+(defun gossip-files (contact)
+  "Open a Dired buffer of every file sent to or received from CONTACT.
+Files that were never downloaded or have since been deleted are omitted.
+In a chat buffer the contact defaults to the one being chatted with."
+  (interactive
+   (list (if gossip--chat-peer-id
+             (list :id gossip--chat-peer-id :name gossip--chat-peer-name)
+           (gossip--read-contact))))
+  (let* ((name (format "*gossip files: %s*" (plist-get contact :name)))
+         (buffer (get-buffer name)))
+    (if (and buffer (buffer-local-value 'gossip--files-peer buffer))
+        (with-current-buffer buffer (revert-buffer))
+      (setq buffer
+            (let ((paths (or (gossip--files-paths contact)
+                             (user-error "No files exchanged with %s yet"
+                                         (plist-get contact :name))))
+                  ;; Dired finds buffers by directory: without this it would
+                  ;; reuse (and hijack) the user's own Dired of ~/ or another
+                  ;; contact's list, and `C-x d ~/' would later find ours.
+                  (dired-buffers nil))
+              (dired-noselect (cons "~/" paths))))
+      (with-current-buffer buffer
+        (rename-buffer name t)
+        (setq gossip--files-peer contact)
+        (setq-local revert-buffer-function #'gossip--files-revert)))
+    (pop-to-buffer buffer)))
+
+(defun gossip--files-refresh-for (peer-id)
+  "Revert the gossip files Dired buffer for PEER-ID if one is open.
+Deferred: reverting asks the daemon synchronously, which must not happen
+inside the notification handler that called this."
+  (run-at-time
+   0 nil
+   (lambda ()
+     (dolist (buffer (buffer-list))
+       (when (equal (plist-get (buffer-local-value 'gossip--files-peer buffer) :id)
+                    peer-id)
+         (with-current-buffer buffer (revert-buffer)))))))
+
+(defun gossip--handle-file-received (params)
+  "Announce a file saved to disk (PARAMS) and refresh its files buffer."
+  (let ((text (format "saved %s to %s" (plist-get params :name)
+                      (abbreviate-file-name (or (plist-get params :path) "?")))))
+    (gossip--chat-system (plist-get params :from) text)
+    (message "gossip: %s from %s" text (plist-get params :from-name)))
+  (gossip--files-refresh-for (plist-get params :from)))
+
+;;; Outgoing transfers
+
+(defvar gossip--transfers (make-hash-table :test #'equal)
+  "Outgoing transfers by id, as plists from the daemon.")
+
+(defun gossip--transfer-updated (transfer)
+  "Store TRANSFER and redraw the transfers buffer if it is open.
+Safe inside the notification handler: it never asks the daemon anything."
+  (puthash (plist-get transfer :id) transfer gossip--transfers)
+  (when-let* ((buffer (get-buffer "*gossip transfers*")))
+    (with-current-buffer buffer
+      (gossip--transfers-entries)
+      (tabulated-list-print t))))
+
+(defun gossip--transfer-progress (transfer)
+  "Return the Progress column text for TRANSFER."
+  (let* ((size (max 1 (or (plist-get transfer :size) 0)))
+         (sent (or (plist-get transfer :sent) 0))
+         (width 16)
+         (filled (/ (* width sent) size)))
+    (pcase (plist-get transfer :state)
+      ("failed" (or (plist-get transfer :error) "failed"))
+      ("waiting" "waiting for them to come online")
+      ("preparing" "reading files")
+      (_ (format "[%s%s] %3d%%  %s / %s"
+                 (make-string filled ?#) (make-string (- width filled) ?\s)
+                 (/ (* 100 sent) size)
+                 (file-size-human-readable sent)
+                 (file-size-human-readable size))))))
+
+(defun gossip--transfers-entries ()
+  "Fill `tabulated-list-entries' from `gossip--transfers', newest first."
+  (let (entries)
+    (maphash
+     (lambda (id tr)
+       (push (list id
+                   (vector (or (plist-get tr :to-name) "?")
+                           (plist-get tr :name)
+                           (propertize (plist-get tr :state)
+                                       'face (pcase (plist-get tr :state)
+                                               ("failed" 'error)
+                                               ("done" 'success)
+                                               (_ 'warning)))
+                           (format "%d" (plist-get tr :files))
+                           (gossip--transfer-progress tr)))
+             entries))
+     gossip--transfers)
+    (setq tabulated-list-entries
+          (sort entries
+                (lambda (a b)
+                  (> (plist-get (gethash (car a) gossip--transfers) :started)
+                     (plist-get (gethash (car b) gossip--transfers) :started)))))))
+
+(defun gossip-transfers-refresh ()
+  "Reload the outgoing transfer list from the daemon."
+  (interactive)
+  (clrhash gossip--transfers)
+  (seq-do (lambda (tr) (puthash (plist-get tr :id) tr gossip--transfers))
+          (gossip--request 'transfer/list))
+  (gossip--transfers-entries)
+  (tabulated-list-print t))
+
+(defun gossip-transfers-chat ()
+  "Open the chat with the recipient of the transfer at point."
+  (interactive)
+  (when-let* ((tr (gethash (tabulated-list-get-id) gossip--transfers)))
+    (gossip-chat (list :id (plist-get tr :to) :name (plist-get tr :to-name)))))
+
+(defvar gossip-transfers-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "g") #'gossip-transfers-refresh)
+    (define-key map (kbd "RET") #'gossip-transfers-chat)
+    map)
+  "Keymap for `gossip-transfers-mode'.")
+
+(define-derived-mode gossip-transfers-mode tabulated-list-mode "gossip-transfers"
+  "Live list of outgoing gossip file and folder transfers."
+  (setq tabulated-list-format [("To" 14 t) ("Name" 32 t) ("State" 10 t)
+                               ("Files" 6 nil :right-align t) ("Progress" 0 nil)])
+  (tabulated-list-init-header))
+
+;;;###autoload
+(defun gossip-transfers ()
+  "Show every outgoing file and folder transfer: recipient, state, progress.
+The buffer updates live as transfers move; \\<gossip-transfers-mode-map>\\[gossip-transfers-chat] opens the recipient's chat."
+  (interactive)
+  (gossip-ensure)
+  (with-current-buffer (get-buffer-create "*gossip transfers*")
+    (gossip-transfers-mode)
+    (gossip-transfers-refresh)
+    (pop-to-buffer (current-buffer))))
+
 (defun gossip--handle-file-declined (params)
   "Note in PARAMS's chat buffer that an offered file was declined."
   (let ((name (plist-get params :name)))
@@ -535,15 +738,23 @@ terminal or Bevy client can attach to the same identity."
     (message "gossip: declined file %s from %s" name (plist-get params :from-name))))
 
 (defun gossip--prompt-file (params)
-  "Ask whether to accept the offered file described by PARAMS."
-  (let ((accept (yes-or-no-p
-                 (format "gossip: accept file %s (%s bytes) from %s? "
-                         (plist-get params :name)
-                         (plist-get params :size)
-                         (plist-get params :from-name)))))
+  "Ask whether to accept the offered file described by PARAMS.
+Answering `other folder' saves just this transfer somewhere else."
+  (let* ((choice (car (read-multiple-choice
+                       (format "gossip: %s offers %s (%s)"
+                               (plist-get params :from-name)
+                               (plist-get params :name)
+                               (file-size-human-readable (or (plist-get params :size) 0)))
+                       '((?y "yes" "save to the downloads folder")
+                         (?o "other folder" "choose where to save it")
+                         (?n "no" "decline it")))))
+         (dir (and (eq choice ?o)
+                   (expand-file-name (read-directory-name "Save to: "))))
+         (accept (not (eq choice ?n))))
     (gossip--request 'file/respond
-                     (list :id (plist-get params :id)
-                           :accept (if accept t :json-false)))
+                     (append (list :id (plist-get params :id)
+                                   :accept (if accept t :json-false))
+                             (and dir (list :dir dir))))
     (message "gossip: %s %s"
              (if accept "accepted" "declined") (plist-get params :name))))
 
@@ -684,11 +895,13 @@ DIR must differ from the running profile."
     ("t" "my invite ticket" gossip-my-ticket)]]
   [["Contacts"
     ("a" "add from ticket" gossip-add-contact)
-    ("l" "list with presence" gossip-list-contacts)]
+    ("l" "list with presence" gossip-list-contacts)
+    ("F" "browse files exchanged" gossip-files)
+    ("T" "outgoing transfers" gossip-transfers)]
    ["Send"
     ("c" "chat buffer" gossip-chat)
     ("r" "send region" gossip-send-region)
-    ("f" "send file" gossip-send-file)]])
+    ("f" "send file or folder" gossip-send-file)]])
 
 (provide 'gossip)
 ;;; gossip.el ends here

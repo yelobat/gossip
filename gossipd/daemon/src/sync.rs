@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::state::{msg_id, now_ts, FileDecision, Shared};
 
-fn hex_id() -> String {
+pub(crate) fn hex_id() -> String {
     let n = crate::state::random_nonce();
     format!("{:02x}{:02x}{:02x}{:02x}", n[0], n[1], n[2], n[3])
 }
@@ -34,6 +34,16 @@ pub enum WireMsg {
         hash: String,
         name: String,
         size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+    },
+
+    Files {
+        hash: String,
+        name: String,
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
     },
 
     Doc {
@@ -132,6 +142,7 @@ async fn serve_first<W, R>(
     W: AsyncWriteExt + Unpin,
     R: AsyncBufReadExt + Unpin,
 {
+    let collection = matches!(first, Some(WireMsg::Files { .. }));
     match first {
         Some(WireMsg::Pull { frontier }) => {
             let entries = {
@@ -154,10 +165,21 @@ async fn serve_first<W, R>(
             let upto = receive_entries(shared, peer, recv).await;
             write_msg(send, &WireMsg::Ack { upto }).await.ok();
         }
-        Some(WireMsg::Blob { hash, name, size }) => {
+        Some(
+            WireMsg::Blob { hash, name, size, seq } | WireMsg::Files { hash, name, size, seq },
+        ) => {
             match shared.file_decision(&peer.id) {
                 FileDecision::Accept => {
-                    crate::blob::received(shared.clone(), peer.clone(), hash, name).await
+                    crate::blob::received(
+                        shared.clone(),
+                        peer.clone(),
+                        hash,
+                        name,
+                        collection,
+                        None,
+                        seq,
+                    )
+                    .await
                 }
                 FileDecision::Reject => shared.notifier.notify(
                     "file/declined",
@@ -171,6 +193,8 @@ async fn serve_first<W, R>(
                             hash,
                             name: name.clone(),
                             peer: peer.clone(),
+                            collection,
+                            seq,
                         },
                     );
                     shared.notifier.notify(
@@ -192,6 +216,8 @@ pub async fn announce_blob(
     hash: &str,
     name: &str,
     size: u64,
+    collection: bool,
+    seq: u64,
 ) {
     tracing::debug!(peer = %peer.id, hash, "announcing blob");
 
@@ -204,10 +230,12 @@ pub async fn announce_blob(
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             continue;
         };
-        let msg = WireMsg::Blob {
-            hash: hash.to_string(),
-            name: name.to_string(),
-            size,
+        let (hash, name) = (hash.to_string(), name.to_string());
+        let seq = Some(seq);
+        let msg = if collection {
+            WireMsg::Files { hash, name, size, seq }
+        } else {
+            WireMsg::Blob { hash, name, size, seq }
         };
         write_msg(&mut send, &msg).await.ok();
         send.finish().ok();

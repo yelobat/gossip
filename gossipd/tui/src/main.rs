@@ -16,6 +16,7 @@ enum Command {
     Quit,
     Say(String),
     Downloads,
+    Transfers,
     SaveDir(String),
     Export(String),
     Files(String),
@@ -48,6 +49,7 @@ fn parse_command(line: &str) -> Command {
         "/to" => Command::To(rest.to_string()),
         "/file" => Command::File(rest.to_string()),
         "/downloads" => Command::Downloads,
+        "/transfers" => Command::Transfers,
         "/savedir" => Command::SaveDir(rest.to_string()),
         "/export" => Command::Export(rest.to_string()),
         "/files" => Command::Files(rest.to_string()),
@@ -128,13 +130,15 @@ commands:
   /contacts          list contacts (* = online)
   /to <name|id>      set who you are talking to
   /history [n]       show last n messages with current contact
-  /file <path>       send a file to current contact
+  /file <path>       send a file or folder to current contact
   /downloads         show where received files are saved
+  /transfers         outgoing files and folders: to whom, state, progress
   /savedir <path>    change where received files are saved
   /files             show the file-accept policy
   /files accept|reject|ask   set default for all incoming files
   /allow|/block|/ask <name>  per-contact: accept, reject, or ask each file
-  /accept|/decline <id>      answer a file you were asked about
+  /accept <id> [dir]         accept an offered file (optionally saving elsewhere)
+  /decline <id>              decline an offered file
   /export <path>     save your whole profile (identity + history) to a file
   /id                show your node id
   /quit              stop the daemon and exit
@@ -238,10 +242,17 @@ fn main() {
             },
             Command::File(path) => match &target {
                 Some((id, _)) => match client.request("blob/send", json!({"to": id, "path": path})) {
-                    Ok(_) => println!("sending {path}"),
+                    Ok(v) if v["status"] == "waiting" => {
+                        println!("{} will send when they come online", v["name"].as_str().unwrap_or(&path))
+                    }
+                    Ok(v) => println!("sending {}", v["name"].as_str().unwrap_or(&path)),
                     Err(e) => warn(&e),
                 },
                 None => warn("set a contact first with /to <name>"),
+            },
+            Command::Transfers => match client.request("transfer/list", json!({})) {
+                Ok(v) => print_transfers(&v),
+                Err(e) => warn(&e),
             },
             Command::Downloads => match client.request("status", json!({})) {
                 Ok(v) => println!("files are saved to: {}", v["downloads-dir"].as_str().unwrap_or("?")),
@@ -257,8 +268,11 @@ fn main() {
             Command::Allow(name) => set_contact_policy(&client, &name, "accept"),
             Command::Block(name) => set_contact_policy(&client, &name, "reject"),
             Command::Ask(name) => set_contact_policy(&client, &name, "ask"),
-            Command::Accept(id) => respond_file(&client, &id, true),
-            Command::Decline(id) => respond_file(&client, &id, false),
+            Command::Accept(rest) => {
+                let (id, dir) = rest.split_once(char::is_whitespace).unwrap_or((&rest, ""));
+                respond_file(&client, id, true, dir.trim())
+            }
+            Command::Decline(id) => respond_file(&client, &id, false, ""),
             Command::Export(path) if path.is_empty() => warn("usage: /export <path>"),
             Command::Export(path) => match client.request("profile/export", json!({"path": path})) {
                 Ok(v) => println!("exported profile to {}", v["path"].as_str().unwrap_or(&path)),
@@ -270,6 +284,28 @@ fn main() {
     }
 
     client.request("shutdown", json!({})).ok();
+}
+
+fn print_transfers(list: &serde_json::Value) {
+    let items = list.as_array().map(Vec::as_slice).unwrap_or_default();
+    if items.is_empty() {
+        return println!("no outgoing transfers yet");
+    }
+    for t in items.iter().rev() {
+        let (size, sent) = (t["size"].as_u64().unwrap_or(0), t["sent"].as_u64().unwrap_or(0));
+        let state = t["state"].as_str().unwrap_or("?");
+        let detail = match state {
+            "failed" => t["error"].as_str().unwrap_or("").to_string(),
+            "sending" | "done" => format!("{}% of {} bytes", sent * 100 / size.max(1), size),
+            _ => String::new(),
+        };
+        println!(
+            "  {:<12} {:<32} {:<9} {detail}",
+            t["to-name"].as_str().unwrap_or("?"),
+            t["name"].as_str().unwrap_or("?"),
+            state
+        );
+    }
 }
 
 fn handle_files(client: &Client, arg: &str) {
@@ -289,8 +325,12 @@ fn handle_files(client: &Client, arg: &str) {
     }
 }
 
-fn respond_file(client: &Client, id: &str, accept: bool) {
-    match client.request("file/respond", json!({"id": id, "accept": accept})) {
+fn respond_file(client: &Client, id: &str, accept: bool, dir: &str) {
+    let mut params = json!({"id": id, "accept": accept});
+    if !dir.is_empty() {
+        params["dir"] = json!(dir);
+    }
+    match client.request("file/respond", params) {
         Ok(_) => println!("{} {id}", if accept { "accepted" } else { "declined" }),
         Err(e) => warn(&e),
     }
@@ -368,8 +408,19 @@ fn notification_printer(rx: std::sync::mpsc::Receiver<Notification>) {
                 }
             }
             "transfer/progress" if n.params["percent"].as_i64() == Some(100) => {
-                println!("\n* file sent");
+                println!("\n* sent {}", n.params["name"].as_str().unwrap_or("file"));
             }
+            "transfer/failed" => println!(
+                "\n! could not send {}: {}",
+                n.params["name"].as_str().unwrap_or("?"),
+                n.params["error"].as_str().unwrap_or("?")
+            ),
+            "file/received" => println!(
+                "\n* saved {} from {} to {}",
+                n.params["name"].as_str().unwrap_or("?"),
+                n.params["from-name"].as_str().unwrap_or("?"),
+                n.params["path"].as_str().unwrap_or("?")
+            ),
             "file/incoming" => {
                 let (who, name, id) = (
                     n.params["from-name"].as_str().unwrap_or("?"),
@@ -377,7 +428,7 @@ fn notification_printer(rx: std::sync::mpsc::Receiver<Notification>) {
                     n.params["id"].as_str().unwrap_or("?"),
                 );
                 println!(
-                    "\n* {who} wants to send you '{name}' ({} bytes) - /accept {id} or /decline {id}",
+                    "\n* {who} wants to send you '{name}' ({} bytes) - /accept {id} [dir] or /decline {id}",
                     n.params["size"].as_u64().unwrap_or(0)
                 );
             }

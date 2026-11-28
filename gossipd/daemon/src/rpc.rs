@@ -31,7 +31,7 @@ pub struct TransportCfg {
 }
 
 pub struct Session {
-    pub keys: Keys,
+    pub keys: Arc<Keys>,
     pub shared: Arc<Shared>,
 }
 
@@ -71,6 +71,14 @@ impl Daemon {
         let method = request["method"].as_str().unwrap_or("").to_string();
         let id = request["id"].clone();
         let params = request["params"].clone();
+        if method == "blob/send" {
+            if let Err((code, message)) = self.blob_send(params, id.clone(), origin.clone()) {
+                if !id.is_null() {
+                    origin.respond_error(&id, code, message);
+                }
+            }
+            return;
+        }
         let result = self.dispatch(&method, params, &id, origin).await;
         if id.is_null() {
             return;
@@ -109,11 +117,12 @@ impl Daemon {
             "contact/addTicket" => self.add_ticket(params),
             "msg/send" => self.msg_send(params),
             "msg/history" => self.msg_history(params),
-            "blob/send" => self.blob_send(params),
             "config/setDownloadsDir" => self.set_downloads_dir(params),
             "config/setFilePolicy" => self.set_file_policy(params),
             "config/setContactFilePolicy" => self.set_contact_file_policy(params),
             "file/respond" => self.file_respond(params),
+            "file/list" => self.file_list(params),
+            "transfer/list" => Ok(json!(*self.session()?.shared.transfers.lock().unwrap())),
             "profile/export" => self.profile_export(params),
             "profile/import" => self.profile_import(params),
             "net/check" => self.net_check(),
@@ -196,7 +205,8 @@ impl Daemon {
 
         let downloads_dir = match params["downloads-dir"].as_str().filter(|s| !s.is_empty()) {
             Some(path) => {
-                store.meta_set("downloads_dir", path);
+                let path = shellexpand_home(path);
+                store.meta_set("downloads_dir", &path);
                 std::path::PathBuf::from(path)
             }
             None => store
@@ -239,6 +249,7 @@ impl Daemon {
             conns: Mutex::new(Default::default()),
             inbound_seen: Mutex::new(false),
             pending_files: Mutex::new(Default::default()),
+            transfers: Mutex::new(Vec::new()),
             tor: Mutex::new(None),
             docs: Mutex::new(Default::default()),
         });
@@ -265,7 +276,7 @@ impl Daemon {
             ensure_peer(&shared, &contact.id);
         }
 
-        self.session = Some(Session { keys, shared });
+        self.session = Some(Session { keys: Arc::new(keys), shared });
         tracing::info!(node = %self.node_id(), backoff = ?self.backoff,
                        transport = ?self.transport, "init");
         Ok(self.identity())
@@ -440,12 +451,25 @@ impl Daemon {
             .as_str()
             .ok_or((-32602, "file/respond needs id".to_string()))?;
         let accept = params["accept"].as_bool().unwrap_or(false);
+        // Optional `dir`: save this one transfer somewhere other than downloads.
+        let dir = params["dir"]
+            .as_str()
+            .filter(|d| !d.is_empty())
+            .map(|d| std::path::PathBuf::from(shellexpand_home(d)));
         let pending = s.shared.pending_files.lock().unwrap().remove(id);
         let Some(p) = pending else {
             return Err((-32602, format!("no pending file {id}")));
         };
         if accept {
-            tokio::spawn(crate::blob::received(s.shared.clone(), p.peer, p.hash, p.name));
+            tokio::spawn(crate::blob::received(
+                s.shared.clone(),
+                p.peer,
+                p.hash,
+                p.name,
+                p.collection,
+                dir,
+                p.seq,
+            ));
         } else {
             s.shared.notifier.notify(
                 "file/declined",
@@ -453,6 +477,56 @@ impl Daemon {
             );
         }
         Ok(json!({"id": id, "accepted": accept}))
+    }
+
+    fn file_list(&self, params: Value) -> Result<Value, (i64, String)> {
+        let s = self.session()?;
+        let peer_id = params["peer-id"].as_str().unwrap_or("");
+        // Read the rows under the store lock; touch the disk only after it drops.
+        let rows: Vec<(LogEntry, bool, Vec<String>)> = {
+            let store = s.shared.store.lock().unwrap();
+            let Some(contact) = store.contact(peer_id) else {
+                return Ok(json!([]));
+            };
+            store
+                .file_entries(&s.shared.my_master, &contact.master_pub)
+                .into_iter()
+                .map(|e| {
+                    let mine = e.author == s.shared.my_master;
+                    let found = if mine {
+                        store.meta_get(&crate::blob::file_key("sent", &contact.id, &e.seq.to_string()))
+                    } else {
+                        store
+                            .meta_get(&crate::blob::recv_key(&contact.id, Some(e.seq), &e.body))
+                            .or_else(|| store.meta_get(&crate::blob::recv_key(&contact.id, None, &e.body)))
+                    };
+                    let paths = found
+                        .map(|v| v.split('\n').map(str::to_string).collect())
+                        .unwrap_or_default();
+                    (e, mine, paths)
+                })
+                .collect()
+        };
+        let files: Vec<Value> = rows
+            .into_iter()
+            .map(|(e, mine, paths)| {
+                // A size only makes sense for a single plain file.
+                let size = match &paths[..] {
+                    [one] => std::fs::metadata(one).ok().filter(|m| m.is_file()).map(|m| m.len()),
+                    _ => None,
+                };
+                json!({
+                    "id": msg_id(e.seq),
+                    "direction": if mine { "sent" } else { "received" },
+                    "name": e.body,
+                    "ts": e.ts,
+                    "path": paths.first(),
+                    "paths": paths,
+                    "size": size,
+                })
+            })
+            .collect();
+        Ok(json!(files))
     }
 
     fn msg_history(&self, params: Value) -> Result<Value, (i64, String)> {
@@ -482,7 +556,12 @@ impl Daemon {
         Ok(json!(messages))
     }
 
-    fn blob_send(&self, params: Value) -> Result<Value, (i64, String)> {
+    fn blob_send(
+        &self,
+        params: Value,
+        id: Value,
+        origin: crate::ClientHandle,
+    ) -> Result<(), (i64, String)> {
         let s = self.session()?;
         let to = params["to"].as_str().unwrap_or("");
         let contact = s
@@ -492,47 +571,81 @@ impl Daemon {
             .unwrap()
             .contact(to)
             .ok_or((-32602, format!("unknown recipient {to}")))?;
-        let path = std::path::PathBuf::from(
-            params["path"]
-                .as_str()
-                .ok_or((-32602, "blob/send needs path".to_string()))?,
-        );
-        let transfer_id = format!(
-            "t{:04}",
-            (crate::state::jitter_roll().abs() * 9999.0) as u32
-        );
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| to.to_string());
-        let (seq, ts) = {
-            let store = s.shared.store.lock().unwrap();
-            let seq = store.frontier(&s.shared.my_master, &contact.master_pub) + 1;
-            let ts = now_ts();
-            let entry = LogEntry::sign(&s.keys.master, contact.master_pub, seq, "file", &name, ts);
-            store.append(&entry);
-            store.enqueue(&contact.master_pub, seq);
-            (seq, ts)
+        let picks: Vec<&str> = match params["paths"].as_array() {
+            Some(list) => list.iter().filter_map(Value::as_str).collect(),
+            None => params["path"].as_str().into_iter().collect(),
         };
-        ensure_peer(&s.shared, &contact.id).send(PeerCmd::Push).ok();
-        self.notifier.notify(
-            "msg/sent",
-            json!({
-                "id": msg_id(seq),
-                "to": contact.id,
-                "to-name": contact.name,
-                "kind": "file",
-                "body": name,
-                "ts": ts,
-            }),
-        );
-        tokio::spawn(crate::blob::send(
-            s.shared.clone(),
-            contact,
-            path,
-            transfer_id.clone(),
-        ));
-        Ok(json!({"transfer-id": transfer_id}))
+        if picks.is_empty() {
+            return Err((-32602, "blob/send needs path or paths".to_string()));
+        }
+        let paths: Vec<std::path::PathBuf> =
+            picks.iter().map(|p| shellexpand_home(p).into()).collect();
+        let (shared, keys) = (s.shared.clone(), s.keys.clone());
+        let reply = move |r: Result<Value, (i64, String)>| match (id.is_null(), r) {
+            (true, _) => {}
+            (false, Ok(v)) => origin.respond(&id, v),
+            (false, Err((code, msg))) => origin.respond_error(&id, code, msg),
+        };
+        tokio::spawn(async move {
+            let walk = {
+                let paths = paths.clone();
+                tokio::task::spawn_blocking(move || crate::blob::plan(&paths)).await
+            };
+            let out = match walk {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => return reply(Err((-32602, e))),
+                Err(e) => return reply(Err((-32603, format!("folder walk failed: {e}")))),
+            };
+            let transfer_id = format!("t{}", crate::sync::hex_id());
+            let name = out.label.clone();
+            let (seq, ts) = {
+                let store = shared.store.lock().unwrap();
+                let seq = store.frontier(&shared.my_master, &contact.master_pub) + 1;
+                let ts = now_ts();
+                let entry = LogEntry::sign(&keys.master, contact.master_pub, seq, "file", &name, ts);
+                store.append(&entry);
+                store.enqueue(&contact.master_pub, seq);
+                let local: Vec<String> =
+                    paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                store.meta_set(
+                    &crate::blob::file_key("sent", &contact.id, &seq.to_string()),
+                    &local.join("\n"),
+                );
+                (seq, ts)
+            };
+            ensure_peer(&shared, &contact.id).send(PeerCmd::Push).ok();
+            shared.notifier.notify(
+                "msg/sent",
+                json!({
+                    "id": msg_id(seq),
+                    "to": contact.id,
+                    "to-name": contact.name,
+                    "kind": "file",
+                    "body": name,
+                    "ts": ts,
+                }),
+            );
+            let online = shared.is_connected(&contact.id);
+            shared.transfer_start(crate::state::Transfer {
+                id: transfer_id.clone(),
+                to: contact.id.clone(),
+                to_name: contact.name.clone(),
+                name: name.clone(),
+                files: out.files.len(),
+                size: out.size,
+                sent: 0,
+                state: "preparing",
+                error: None,
+                started: ts,
+            });
+            reply(Ok(json!({
+                "transfer-id": transfer_id,
+                "name": name,
+                "status": if online { "sending" } else { "waiting" },
+            })));
+            crate::blob::send(shared, contact.id, out, transfer_id, seq).await;
+        });
+        Ok(())
     }
 
     fn profile_export(&self, params: Value) -> Result<Value, (i64, String)> {

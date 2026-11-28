@@ -41,6 +41,18 @@ pub enum GossipEvent {
         from_name: String,
         name: String,
     },
+    FileReceived {
+        from: String,
+        from_name: String,
+        name: String,
+        path: String,
+    },
+    TransferFailed {
+        transfer_id: String,
+        to: String,
+        name: String,
+        error: String,
+    },
     Ticket(String),
     ContactAdded {
         id: String,
@@ -64,15 +76,19 @@ impl Gossip {
     }
 
     pub fn send(&self, to: impl Into<String>, body: impl Into<String>) {
-        self.fire("msg/send", json!({"to": to.into(), "body": body.into()}), |_| {
-            None
-        });
+        self.fire(
+            "msg/send",
+            json!({"to": to.into(), "body": body.into()}),
+            |_| None,
+        );
     }
 
     pub fn send_file(&self, to: impl Into<String>, path: impl Into<String>) {
-        self.fire("blob/send", json!({"to": to.into(), "path": path.into()}), |_| {
-            None
-        });
+        self.fire(
+            "blob/send",
+            json!({"to": to.into(), "path": path.into()}),
+            |_| None,
+        );
     }
 
     pub fn add_contact(&self, ticket: impl Into<String>, name: impl Into<String>) {
@@ -96,7 +112,11 @@ impl Gossip {
 
     /// Answer a [`GossipEvent::FileOffered`] (policy "ask").
     pub fn respond_file(&self, id: impl Into<String>, accept: bool) {
-        self.fire("file/respond", json!({"id": id.into(), "accept": accept}), |_| None);
+        self.fire(
+            "file/respond",
+            json!({"id": id.into(), "accept": accept}),
+            |_| None,
+        );
     }
 
     fn fire(&self, method: &'static str, params: Value, on_ok: fn(&Value) -> Option<GossipEvent>) {
@@ -220,6 +240,18 @@ fn notification_to_event(n: Notification) -> Option<GossipEvent> {
             name: string(&p["name"]),
             size: p["size"].as_u64().unwrap_or(0),
         }),
+        "file/received" => Some(GossipEvent::FileReceived {
+            from: string(&p["from"]),
+            from_name: string(&p["from-name"]),
+            name: string(&p["name"]),
+            path: string(&p["path"]),
+        }),
+        "transfer/failed" => Some(GossipEvent::TransferFailed {
+            transfer_id: string(&p["transfer-id"]),
+            to: string(&p["to"]),
+            name: string(&p["name"]),
+            error: string(&p["error"]),
+        }),
         "file/declined" => Some(GossipEvent::FileDeclined {
             from: string(&p["from"]),
             from_name: string(&p["from-name"]),
@@ -246,7 +278,12 @@ mod tests {
             "msg/received",
             json!({"from": "gsp1-x", "from-name": "bob", "kind": "chat", "body": "hi", "ts": 5.0}),
         )) {
-            Some(GossipEvent::Received { from_name, body, ts, .. }) => {
+            Some(GossipEvent::Received {
+                from_name,
+                body,
+                ts,
+                ..
+            }) => {
                 assert_eq!(from_name, "bob");
                 assert_eq!(body, "hi");
                 assert_eq!(ts, 5.0);
@@ -258,5 +295,13 @@ mod tests {
             Some(GossipEvent::Log { .. })
         ));
         assert!(notification_to_event(note("queue/update", json!({}))).is_none());
+        assert!(matches!(
+            notification_to_event(note("transfer/failed", json!({"name": "a.txt", "error": "gone"}))),
+            Some(GossipEvent::TransferFailed { name, error, .. }) if name == "a.txt" && error == "gone"
+        ));
+        assert!(matches!(
+            notification_to_event(note("file/received", json!({"name": "a", "path": "/d/a"}))),
+            Some(GossipEvent::FileReceived { path, .. }) if path == "/d/a"
+        ));
     }
 }

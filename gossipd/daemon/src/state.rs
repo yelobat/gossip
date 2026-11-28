@@ -25,21 +25,35 @@ pub struct Shared {
     pub downloads_dir: Mutex<std::path::PathBuf>,
     pub backoff: BackoffCfg,
     pub my_master: [u8; 32],
-
     pub peers: Mutex<HashMap<String, mpsc::UnboundedSender<PeerCmd>>>,
-
     pub conns: Mutex<HashMap<String, iroh::endpoint::Connection>>,
-
     pub inbound_seen: Mutex<bool>,
-
     pub pending_files: Mutex<HashMap<String, PendingFile>>,
-
+    pub transfers: Mutex<Vec<Transfer>>,
     pub tor: Mutex<Option<std::sync::Arc<crate::tor::TorState>>>,
-
     pub docs: Mutex<crate::docs::Docs>,
 }
 
 impl Shared {
+    pub fn transfer_start(&self, t: Transfer) {
+        self.notifier
+            .notify("transfer/update", serde_json::to_value(&t).unwrap());
+        self.transfers.lock().unwrap().push(t);
+    }
+
+    pub fn transfer_update(&self, id: &str, f: impl FnOnce(&mut Transfer)) {
+        let snapshot = {
+            let mut all = self.transfers.lock().unwrap();
+            let Some(t) = all.iter_mut().find(|t| t.id == id) else {
+                return;
+            };
+            f(t);
+            t.clone()
+        };
+        self.notifier
+            .notify("transfer/update", serde_json::to_value(&snapshot).unwrap());
+    }
+
     pub fn is_connected(&self, contact_id: &str) -> bool {
         self.conns.lock().unwrap().contains_key(contact_id)
     }
@@ -65,6 +79,22 @@ impl Shared {
     }
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Transfer {
+    pub id: String,
+    pub to: String,
+    pub to_name: String,
+    pub name: String,
+    pub files: usize,
+    pub size: u64,
+    pub sent: u64,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub started: f64,
+}
+
 pub enum FileDecision {
     Accept,
     Reject,
@@ -75,6 +105,8 @@ pub struct PendingFile {
     pub hash: String,
     pub name: String,
     pub peer: crate::sync::PeerInfo,
+    pub collection: bool,
+    pub seq: Option<u64>,
 }
 
 pub fn now_ts() -> f64 {

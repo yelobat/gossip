@@ -2,7 +2,6 @@
 
 (require 'gossip)
 (require 'gossip-ping)
-(require 'gossip-dired-send)
 
 (defvar smoke-role (getenv "GOSSIP_ROLE"))
 (defvar smoke-dir (getenv "GOSSIP_DIR"))
@@ -63,7 +62,7 @@
           (smoke-await-file "files-ok" 120)
           (message "[a] file transfers verified by b")
           (smoke-write "done-a" "ok"))
-      (dolist (name '("blob.bin" "héllo wörld.txt"))
+      (dolist (name '("blob.bin" "héllo wörld.txt" "album/deep/note.txt"))
         (let ((got (expand-file-name (concat "downloads/" name)
                                      gossip-data-directory))
               (want (expand-file-name (concat "outbox/" name) smoke-dir)))
