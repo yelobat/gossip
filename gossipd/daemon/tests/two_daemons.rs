@@ -696,3 +696,43 @@ fn shared_doc_multi_client_three_members_and_link_drops() {
     c.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Emacs' jsonrpc-shutdown SIGKILLs the daemon 0.3s after the shutdown
+/// reply, so all closing work (peer links, blob store) must be done before
+/// the reply, even when a peer vanished and can't acknowledge our close.
+#[test]
+fn shutdown_exits_right_after_its_reply_even_when_a_peer_vanished() {
+    let base = std::env::temp_dir().join(format!("gossipd-it-quit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let port = 23000 + (std::process::id() % 15000) as u16;
+    let mut a = Daemon::spawn(&base.join("a"), port);
+    let mut b = Daemon::spawn(&base.join("b"), port + 1);
+    let tb = b.request("contact/makeTicket", json!({}))["ticket"].clone();
+    let ta = a.request("contact/makeTicket", json!({}))["ticket"].clone();
+    let b_id = a.request("contact/addTicket", json!({"ticket": tb, "name": "b"}))["id"].clone();
+    b.request("contact/addTicket", json!({"ticket": ta, "name": "a"}));
+    a.request("msg/send", json!({"to": b_id, "kind": "chat", "body": "hi"}));
+    b.wait_notification(Duration::from_secs(30), |m, p| m == "msg/received" && p["body"] == "hi");
+    // A recent transfer leaves work for the blob store's shutdown.
+    let f = base.join("blob.bin");
+    std::fs::write(&f, vec![5u8; 3 * 1024 * 1024]).unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    b.wait_notification(Duration::from_secs(30), |m, _| m == "file/received");
+    // The peer vanishes without closing its links (crash, SIGKILL, network
+    // gone), so a graceful close of ours can't be acknowledged.
+    let bc = b.child.as_mut().unwrap();
+    bc.kill().unwrap();
+    bc.wait().unwrap();
+
+    a.request("shutdown", json!({}));
+    let replied = Instant::now();
+    let child = a.child.as_mut().unwrap();
+    while child.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let gap = replied.elapsed();
+    eprintln!("reply-to-exit gap: {gap:?}");
+    // Under a third of Emacs' 0.3s, leaving it room to notice the exit.
+    assert!(gap < Duration::from_millis(100), "daemon exited {gap:?} after replying to shutdown");
+    let _ = std::fs::remove_dir_all(&base);
+}

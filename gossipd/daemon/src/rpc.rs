@@ -174,10 +174,13 @@ impl Daemon {
                 if let Ok(control) = std::env::var("GOSSIPD_CONTROL") {
                     std::fs::remove_file(control).ok();
                 }
-                origin.respond(id, json!({"ok": true}));
                 tracing::info!("shutdown");
+                // Close before replying: Emacs' jsonrpc-shutdown SIGKILLs us
+                // 0.3s after the reply, which would cut a slow close short
+                // (a peer that vanished can't acknowledge ours).
                 self.close().await;
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                origin.respond(id, json!({"ok": true}));
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await; // flush the reply
                 std::process::exit(0);
             }
             _ => Err((-32601, format!("unknown method {method}"))),

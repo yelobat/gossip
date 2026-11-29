@@ -1,0 +1,101 @@
+;;; agent-smoke.el --- a human in Emacs talks to a gossip-mcp agent  -*- lexical-binding: t -*-
+;; The human half of tests/agent-smoke.sh; the agent half is agent-smoke.py.
+;; The two sides take turns through chat messages and files in GOSSIP_DIR.
+
+(require 'gossip)
+
+(defvar smoke-dir (getenv "GOSSIP_DIR"))
+(defvar smoke-received nil "Chat bodies received, newest first.")
+(defvar smoke-files nil "Paths reported by file/received.")
+
+(defun smoke-file (name) (expand-file-name name smoke-dir))
+
+(defun smoke-write (name text)
+  (with-temp-file (smoke-file (concat name ".tmp")) (insert text))
+  (rename-file (smoke-file (concat name ".tmp")) (smoke-file name) t))
+
+(defun smoke-await (predicate timeout what)
+  (let ((deadline (+ (float-time) timeout)))
+    (while (not (funcall predicate))
+      (when (> (float-time) deadline)
+        (error "[human] timed out waiting for %s (got %S)" what smoke-received))
+      (accept-process-output nil 0.2))))
+
+(defun smoke-await-file (name timeout)
+  (smoke-await (lambda () (file-exists-p (smoke-file name))) timeout name)
+  (with-temp-buffer
+    (insert-file-contents (smoke-file name))
+    (string-trim (buffer-string))))
+
+(defun smoke-await-body (body timeout)
+  (smoke-await (lambda () (member body smoke-received)) timeout body))
+
+(defun smoke-same-bytes (a b)
+  (equal (with-temp-buffer (set-buffer-multibyte nil) (insert-file-contents-literally a) (buffer-string))
+         (with-temp-buffer (set-buffer-multibyte nil) (insert-file-contents-literally b) (buffer-string))))
+
+(defun smoke-online-p (id)
+  (seq-some (lambda (c) (and (equal (plist-get c :id) id) (eq (plist-get c :online) t)))
+            (append (gossip--request 'contact/list nil) nil)))
+
+(let ((gossip-data-directory (smoke-file "human")))
+  (setq gossip-daemon-command
+        (list "env" "GOSSIPD_NO_DISCOVERY=1" "GOSSIPD_BIND=127.0.0.1:47311"
+              (getenv "GOSSIPD_BIN")))
+  (setq gossip-display-name "human")
+  (add-hook 'gossip-message-functions
+            (lambda (msg) (push (plist-get msg :body) smoke-received)))
+  (add-hook 'gossip-notification-functions
+            (lambda (method params)
+              (when (eq method 'file/received)
+                (setq smoke-files (append smoke-files (append (plist-get params :paths) nil))))
+              nil))                     ; let gossip.el handle it too
+  (gossip-daemon-start)
+  (smoke-write "ticket-human" (gossip-my-ticket))
+  (let* ((bot (gossip-add-contact (smoke-await-file "ticket-agent" 60) "bot"))
+         (id (plist-get bot :id)))
+    (smoke-await-file "agent-ready" 60)
+
+    ;; 1. plain chat both ways, rendered in the normal chat buffer
+    (gossip-send id "hello agent")
+    (smoke-await-body "hello human" 60)
+    (smoke-await (lambda ()
+                   (with-current-buffer (gossip--chat-buffer id "bot")
+                     (string-match-p "hello human" (buffer-string))))
+                 10 "agent's reply in the chat buffer")
+    (message "[human] 1 chat ok")
+
+    ;; 2. unicode / multi-line / quotes survive the trip to the agent
+    (gossip-send id "héllo \"agent\"\nsecond line ✓")
+    (smoke-await-body "echo ok" 60)
+    (message "[human] 2 unicode ok")
+
+    ;; 3. the agent sends the human a file
+    (gossip-send id "send me a file")
+    (smoke-await (lambda () smoke-files) 60 "file from the agent")
+    (unless (smoke-same-bytes (car smoke-files) (smoke-file "agent-out.bin"))
+      (error "[human] file from the agent differs"))
+    (message "[human] 3 file from agent ok")
+
+    ;; 4. the human sends the agent a folder
+    (gossip-send-file (list (smoke-file "human-out")) bot)
+    (smoke-await-body "files ok" 60)
+    (message "[human] 4 folder to agent ok")
+
+    ;; 5. a message sent while the agent is offline arrives when it returns
+    (gossip-send id "go offline")
+    (smoke-await-body "bye" 60)
+    (smoke-await (lambda () (not (smoke-online-p id))) 30 "agent offline")
+    (let (status)
+      (gossip-send id "while you were away"
+                   :on-result (lambda (r) (setq status (plist-get r :status))))
+      (smoke-await (lambda () status) 10 "send result")
+      (unless (equal status "queued")
+        (error "[human] expected queued while the agent is offline, got %s" status)))
+    (smoke-write "sent-while-away" "ok")
+    (smoke-await-body "back: while you were away" 90)
+    (message "[human] 5 offline delivery ok"))
+
+  (smoke-write "done-human" "ok")
+  (gossip-daemon-stop)
+  (message "AGENT SMOKE OK (human)"))
