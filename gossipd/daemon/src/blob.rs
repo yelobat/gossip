@@ -185,7 +185,11 @@ pub fn spawn_transfer(shared: Arc<Shared>, row: TransferRow) {
 /// On startup: prune, resume every transfer still under way, and keep
 /// pruning periodically (an always-on daemon must still bound its disk).
 pub fn resume_transfers(shared: &Arc<Shared>) {
+    clean_half_saves(shared);
     let rows = shared.store.lock().unwrap().transfers();
+    for row in rows.iter().filter(|r| r.state == "preparing") {
+        tokio::spawn(reprepare(shared.clone(), row.clone()));
+    }
     let pending: Vec<_> = rows.into_iter().filter(|r| r.state == "waiting" || r.state == "sending").collect();
     tracing::debug!(n = pending.len(), "resuming transfers");
     for row in pending {
@@ -201,6 +205,47 @@ pub fn resume_transfers(shared: &Arc<Shared>) {
             tokio::time::sleep(every).await;
         }
     });
+}
+
+/// Remove what a save interrupted by a crash left in downloads (the paths
+/// it had freshly claimed), so the resumed transfer saves one clean copy.
+fn clean_half_saves(shared: &Shared) {
+    let store = shared.store.lock().unwrap();
+    for (key, paths) in store.meta_with_prefix("exporting:") {
+        for p in paths.lines().map(Path::new) {
+            let gone = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+            if let Err(e) = gone {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("cannot remove half-saved {}: {e}", p.display());
+                }
+            }
+        }
+        store.meta_del(&key);
+    }
+}
+
+/// A transfer the sender crashed while preparing (chat entry written, copy
+/// not yet pinned): prepare it again from its source paths, or fail it
+/// visibly if they're gone.
+async fn reprepare(shared: Arc<Shared>, row: TransferRow) {
+    let paths = shared
+        .store
+        .lock()
+        .unwrap()
+        .meta_get(&file_key("sent", &row.contact_id, &row.seq.to_string()));
+    let fail = |msg: &str| give_up(&shared, &row.id, &row.contact_id, &row.name, row.seq, msg);
+    let Some(paths) = paths else {
+        return fail("interrupted while preparing; its files are no longer known");
+    };
+    let paths: Vec<PathBuf> = paths.lines().map(PathBuf::from).collect();
+    let out = match tokio::task::spawn_blocking(move || plan(&paths)).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return fail(&format!("interrupted while preparing, and now: {e}")),
+        Err(e) => return fail(&format!("interrupted while preparing: {e}")),
+    };
+    if let Ok(row) = prepare(&shared, &row.contact_id, &out, &row.id, row.seq, row.started).await {
+        run_transfer(shared, row).await;
+    }
 }
 
 /// Forget finished transfers and partials older than the TTL, and drop
@@ -474,13 +519,17 @@ pub async fn received(
     let Ok(hash) = hash.parse::<Hash>() else {
         return;
     };
-    // Complete by now (the announce waited for it): the partial record has
-    // done its job, whatever happens to the export below.
-    forget_partial(&shared, &hash).await;
+    // The partial record stays until the save is recorded, so a crash
+    // mid-save still resumes from what arrived instead of resending it all.
     let dir = dir.unwrap_or_else(|| shared.downloads_dir.lock().unwrap().clone());
     if let Err(e) = std::fs::create_dir_all(&dir) {
+        forget_partial(&shared, &hash).await;
         return warn(format!("cannot create {}: {e}", dir.display()));
     }
+    // What we create below, recorded as we go: if we crash mid-save, startup
+    // removes these (all freshly claimed by us) so the resumed transfer
+    // leaves one clean copy, not a truncated one beside it.
+    let export_key = format!("exporting:{}", recv_key(&peer.id, seq, &name));
 
 
     let items: Vec<(String, Hash)> = if collection {
@@ -492,7 +541,10 @@ pub async fn received(
                 }
                 items
             }
-            Err(e) => return warn(format!("bad collection from {}: {e}", peer.name)),
+            Err(e) => {
+                forget_partial(&shared, &hash).await;
+                return warn(format!("bad collection from {}: {e}", peer.name));
+            }
         }
     } else {
         let base = Path::new(&name)
@@ -550,6 +602,8 @@ pub async fn received(
                 }
             }
         };
+        let claimed: Vec<String> = order.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        shared.store.lock().unwrap().meta_set(&export_key, &claimed.join("\n"));
         if let Err(e) = shared.blobs.blobs().export(*h, &target).await {
             warn(format!("failed to save {} from {}: {e}", target.display(), peer.name));
             std::fs::remove_file(&target).ok();
@@ -558,17 +612,20 @@ pub async fn received(
     }
     order.retain(|p| p.symlink_metadata().is_ok());
     if order.is_empty() {
+        shared.store.lock().unwrap().meta_del(&export_key);
+        forget_partial(&shared, &hash).await;
         return warn(format!("nothing from {} ({name}) could be saved", peer.name));
     }
     if failed > 0 {
         warn(format!("{failed} of {} files from {} ({name}) could not be saved", items.len(), peer.name));
     }
     let paths: Vec<String> = order.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    shared
-        .store
-        .lock()
-        .unwrap()
-        .meta_set(&recv_key(&peer.id, seq, &name), &paths.join("\n"));
+    {
+        let store = shared.store.lock().unwrap();
+        store.meta_set(&recv_key(&peer.id, seq, &name), &paths.join("\n"));
+        store.meta_del(&export_key);
+    }
+    forget_partial(&shared, &hash).await;
     shared.notifier.notify(
         "file/received",
         json!({"from": peer.id, "from-name": peer.name, "name": name,

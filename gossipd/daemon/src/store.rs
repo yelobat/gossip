@@ -187,6 +187,14 @@ impl Store {
         .unwrap_or_default()
     }
 
+    /// A clock that was wrong when a transfer started (later corrected) must
+    /// not keep it alive for years: nothing may have started in the future.
+    pub fn transfer_clamp_started(&self, now: f64) {
+        self.conn
+            .execute("UPDATE transfers SET started = ?1 WHERE started > ?1", params![now])
+            .ok();
+    }
+
     /// Forget finished (done/failed) transfers started before `finished_before`.
     pub fn transfer_prune(&self, finished_before: f64) -> usize {
         self.conn

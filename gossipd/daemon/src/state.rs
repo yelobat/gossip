@@ -137,6 +137,7 @@ impl Transfer {
         let state = match r.state.as_str() {
             "done" => "done",
             "failed" => "failed",
+            "preparing" => "preparing",
             _ => "waiting",
         };
         Transfer {

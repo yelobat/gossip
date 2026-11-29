@@ -43,6 +43,18 @@ fn reader(mut input: impl Read + Send + 'static) -> mpsc::Receiver<Value> {
     rx
 }
 
+impl Drop for Daemon {
+    /// A test that panics mustn't leave its daemon holding ports and dirs.
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            if child.try_wait().ok().flatten().is_none() {
+                child.kill().ok();
+                child.wait().ok();
+            }
+        }
+    }
+}
+
 impl Daemon {
     fn spawn(data_dir: &std::path::Path, port: u16) -> Self {
         Self::spawn_with(data_dir, port, json!({}))
@@ -755,7 +767,8 @@ fn shutdown_exits_right_after_its_reply_even_when_a_peer_vanished() {
 fn resume_pair(test: &str, envs: &[(&str, &str)]) -> (std::path::PathBuf, Daemon, Daemon, String, u16, u16) {
     let base = std::env::temp_dir().join(format!("gossipd-resume-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    let port = 24000 + (std::process::id() % 12000) as u16 + (test.len() as u16 * 7) % 500;
+    let name_hash = test.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    let port = 24000 + (std::process::id().wrapping_add(name_hash.wrapping_mul(2)) % 16000) as u16;
     let mut a = Daemon::spawn_env(&base.join("a"), port, json!({}), envs);
     let mut b = Daemon::spawn_env(&base.join("b"), port + 1, json!({}), envs);
     let tb = b.request("contact/makeTicket", json!({}))["ticket"].clone();
@@ -922,6 +935,118 @@ fn sending_a_file_drops_any_ownership_record_for_it() {
     let conn = rusqlite::Connection::open(base.join("a/gossip.db")).unwrap();
     let left: i64 = conn.query_row("SELECT COUNT(*) FROM meta WHERE key=?1", [key.as_str()], |r| r.get(0)).unwrap();
     assert_eq!(left, 0, "the planted ownership record survived our own import");
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Insert a row as a sender left it if it crashed mid-import: chat entry and
+/// source paths recorded, transfer row still `preparing` (no hash yet).
+fn plant_preparing_row(dir: &std::path::Path, contact: &str, seq: u64, name: &str, path: &std::path::Path, started: f64) {
+    let conn = rusqlite::Connection::open(dir.join("gossip.db")).unwrap();
+    conn.execute(
+        "INSERT INTO transfers (id, contact_id, name, files, size, hash, collection, seq, started, state, error)
+         VALUES (?1, ?2, ?3, 1, 0, '', 0, ?4, ?5, 'preparing', NULL)",
+        rusqlite::params![format!("tplanted{seq}"), contact, name, seq as i64, started],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+        [format!("file:sent:{contact}:{seq}"), path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
+}
+
+#[test]
+fn transfer_interrupted_while_preparing_is_finished_after_restart() {
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("preparing", &[]);
+    a.shutdown();
+    let f = base.join("prep.bin");
+    std::fs::write(&f, vec![8u8; 150_000]).unwrap();
+    plant_preparing_row(&base.join("a"), &b_id, 77, "prep.bin", &f, now_secs());
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    b.wait_notification(Duration::from_secs(60), |m, p| m == "file/received" && p["name"] == "prep.bin");
+    assert_eq!(std::fs::read(base.join("b/downloads/prep.bin")).unwrap(), vec![8u8; 150_000]);
+    wait_transfer_state(&mut a, "prep.bin", "done", 30);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn transfer_interrupted_while_preparing_fails_visibly_if_its_source_is_gone() {
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("prepgone", &[]);
+    a.shutdown();
+    plant_preparing_row(&base.join("a"), &b_id, 78, "gone.bin", &base.join("does-not-exist.bin"), now_secs());
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    let t = wait_transfer_state(&mut a, "gone.bin", "failed", 30);
+    assert!(t["error"].as_str().is_some(), "{t}");
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn interrupted_import_leftovers_are_removed_on_start() {
+    let (base, mut a, mut b, _, pa, _) = resume_pair("tempjunk", &[]);
+    a.shutdown();
+    let junk = base.join("a/blobs/temp/leftover.temp");
+    std::fs::create_dir_all(junk.parent().unwrap()).unwrap();
+    std::fs::write(&junk, vec![0u8; 50_000]).unwrap();
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    assert!(!junk.exists(), "an interrupted import's temp file survived a restart");
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn transfer_started_in_the_future_still_gives_up() {
+    let envs = [("GOSSIPD_TRANSFER_TTL_SECS", "3")];
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("future", &envs);
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    let f = base.join("future.bin");
+    std::fs::write(&f, vec![2u8; 100_000]).unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    wait_transfer_state(&mut a, "future.bin", "waiting", 20);
+    a.shutdown();
+    let conn = rusqlite::Connection::open(base.join("a/gossip.db")).unwrap();
+    conn.execute("UPDATE transfers SET started = started + 315360000", []).unwrap(); // +10 years
+    drop(conn);
+    let mut a = Daemon::spawn_env(&base.join("a"), pa, json!({}), &envs);
+    let t = wait_transfer_state(&mut a, "future.bin", "failed", 30);
+    assert!(t["error"].as_str().unwrap().contains("gave up"), "{t}");
+    a.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn half_finished_save_is_cleaned_up_on_start() {
+    // As if the receiver crashed while exporting: it recorded what it was
+    // creating, and a truncated file sits in downloads.
+    let (base, mut a, mut b, _, _, pb) = resume_pair("halfsave", &[]);
+    b.shutdown();
+    let stray = base.join("b/downloads/half.bin");
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::write(&stray, b"trunc").unwrap();
+    let conn = rusqlite::Connection::open(base.join("b/gossip.db")).unwrap();
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES ('exporting:x', ?1)",
+        [stray.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    drop(conn);
+    let mut b = Daemon::spawn(&base.join("b"), pb);
+    assert!(!stray.exists(), "a half-written save survived the restart");
+    let conn = rusqlite::Connection::open(base.join("b/gossip.db")).unwrap();
+    let left: i64 = conn.query_row("SELECT COUNT(*) FROM meta WHERE key LIKE 'exporting:%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+    drop(conn);
+    a.shutdown();
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }

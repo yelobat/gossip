@@ -249,6 +249,13 @@ impl Daemon {
         // in the store while a send, an unanswered offer, or an export holds
         // a temp tag; the user's copy on disk is the real one.
         let blob_root = data_dir.join("blobs");
+        // Imports interrupted by a crash leave their whole size here; nothing
+        // is importing yet, so it's all garbage.
+        if let Ok(entries) = std::fs::read_dir(blob_root.join("temp")) {
+            for e in entries.flatten() {
+                std::fs::remove_file(e.path()).ok();
+            }
+        }
         let pushes = Arc::new(Mutex::new(crate::state::PushesLanding::default()));
         let mut blob_opts = iroh_blobs::store::fs::options::Options::new(&blob_root);
         blob_opts.gc = Some(iroh_blobs::store::GcConfig {
@@ -285,6 +292,7 @@ impl Daemon {
             )
         };
         let blobs_proto = iroh_blobs::BlobsProtocol::new(&blobs, Some(events));
+        store.transfer_clamp_started(now_ts());
         // Transfers from before a restart: the view keeps listing them.
         let initial_transfers: Vec<crate::state::Transfer> = {
             let names: std::collections::HashMap<String, String> =
@@ -697,6 +705,21 @@ impl Daemon {
                     &crate::blob::file_key("sent", &contact.id, &seq.to_string()),
                     &local.join("\n"),
                 );
+                // With the chat entry, so a crash before the copy is pinned
+                // resumes (re-prepares) instead of silently losing the send.
+                store.transfer_insert(&crate::store::TransferRow {
+                    id: transfer_id.clone(),
+                    contact_id: contact.id.clone(),
+                    name: name.clone(),
+                    files: out.files.len() as u64,
+                    size: out.size,
+                    hash: String::new(),
+                    collection: out.collection,
+                    seq,
+                    started: ts,
+                    state: "preparing".into(),
+                    error: None,
+                });
                 (seq, ts)
             };
             ensure_peer(&shared, &contact.id).send(PeerCmd::Push).ok();
