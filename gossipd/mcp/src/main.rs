@@ -6,6 +6,7 @@ mod inbox;
 mod mcp;
 mod seen;
 mod tools;
+mod trust;
 
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;

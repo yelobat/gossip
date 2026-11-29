@@ -2528,6 +2528,7 @@ name = "gossip-mcp"
 version = "0.1.0"
 dependencies = [
  "gossip-client",
+ "serde",
  "serde_json",
 ]
 
