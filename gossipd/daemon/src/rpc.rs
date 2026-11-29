@@ -249,13 +249,13 @@ impl Daemon {
         // in the store while a send, an unanswered offer, or an export holds
         // a temp tag; the user's copy on disk is the real one.
         let blob_root = data_dir.join("blobs");
-        let pushes_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pushes = Arc::new(Mutex::new(crate::state::PushesLanding::default()));
         let mut blob_opts = iroh_blobs::store::fs::options::Options::new(&blob_root);
         blob_opts.gc = Some(iroh_blobs::store::GcConfig {
             interval: std::time::Duration::from_secs(
                 std::env::var("GOSSIPD_GC_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
             ),
-            add_protected: Some(gc_guard(blob_root.join("data"), pushes_in_flight.clone())),
+            add_protected: Some(gc_guard(blob_root.join("data"), pushes.clone())),
         });
         let blob_store =
             iroh_blobs::store::fs::FsStore::load_with_opts(blob_root.join("blobs.db"), blob_opts)
@@ -312,7 +312,9 @@ impl Daemon {
             conns: Mutex::new(Default::default()),
             inbound_seen: Mutex::new(false),
             pending_files: Mutex::new(Default::default()),
-            pushes_in_flight,
+            pushes,
+            delivered: Mutex::new(Default::default()),
+            announcing: Mutex::new(Default::default()),
             landing: Mutex::new(Default::default()),
             blob_conns: Mutex::new(Default::default()),
             transfers: Mutex::new(initial_transfers),
@@ -920,12 +922,16 @@ impl Daemon {
 /// `PartialFileStorage::into_complete`.
 fn gc_guard(
     data_dir: std::path::PathBuf,
-    pushes_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    pushes: Arc<Mutex<crate::state::PushesLanding>>,
 ) -> iroh_blobs::store::ProtectCb {
     use iroh_blobs::store::ProtectOutcome;
-    Arc::new(move |_live| {
-        if pushes_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            return Box::pin(async { ProtectOutcome::Abort });
+    Arc::new(move |live| {
+        {
+            let pushes = pushes.lock().unwrap();
+            if pushes.folder_push_recent() {
+                return Box::pin(async { ProtectOutcome::Abort });
+            }
+            live.extend(pushes.raw_hashes());
         }
         for entry in std::fs::read_dir(&data_dir).into_iter().flatten().flatten() {
             let path = entry.path();

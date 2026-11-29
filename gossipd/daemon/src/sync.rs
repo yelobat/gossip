@@ -194,6 +194,13 @@ async fn serve_first<W, R>(
         Some(
             WireMsg::Blob { hash, name, size, seq } | WireMsg::Files { hash, name, size, seq },
         ) => {
+            // One announce per (peer, seq) at a time: a concurrent duplicate
+            // (a resumed sender re-announcing while we still wait on the
+            // first) waits for it, then hits the "already saved" path.
+            let _slot = match seq {
+                Some(n) => Some(crate::blob::AnnounceSlot::take(shared, &peer.id, n).await),
+                None => None,
+            };
             // Already saved (a resumed announce whose first `End` was lost):
             // confirm again without saving a second copy.
             let saved = seq.is_some()
@@ -205,6 +212,13 @@ async fn serve_first<W, R>(
                     .is_some();
             if saved {
                 write_msg(send, &WireMsg::End).await.ok();
+                return;
+            }
+            // Only for a blob this peer actually delivered (a completed push
+            // of theirs, or a partial they own): otherwise an announce would
+            // tell anyone whether we hold any hash, and save our own copy as
+            // "received" from them. Unaccepted looks exactly like incomplete.
+            if !crate::blob::wait_delivered(shared, &peer.id, &hash).await {
                 return;
             }
             // Rejecting drops the pin, so GC reclaims the pushed bytes.

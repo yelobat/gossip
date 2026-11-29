@@ -36,8 +36,14 @@ pub struct Shared {
     /// Blobs-protocol connections being served → the contact on the other
     /// end (iroh-blobs events only carry the connection's stable id).
     pub blob_conns: Mutex<HashMap<u64, String>>,
-    /// Incoming pushes still transferring; GC waits while this is non-zero.
-    pub pushes_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Incoming pushes still transferring, for GC (see `PushesLanding`).
+    pub pushes: std::sync::Arc<Mutex<PushesLanding>>,
+    /// (peer, blob) pairs whose push from that peer completed this session:
+    /// an announce is only accepted for a blob its sender actually delivered.
+    pub delivered: Mutex<HashMap<(String, iroh_blobs::Hash), std::time::Instant>>,
+    /// (peer, seq) announces being handled, so a concurrent duplicate waits
+    /// instead of saving the file twice.
+    pub announcing: Mutex<std::collections::HashSet<(String, u64)>>,
     pub transfers: Mutex<Vec<Transfer>>,
     /// Peers with a push running; the flag asks it to run once more.
     pub pushing: Mutex<HashMap<String, bool>>,
@@ -145,6 +151,45 @@ impl Transfer {
             error: r.error.clone(),
             started: r.started,
         }
+    }
+}
+
+/// Incoming pushes GC must respect. A raw blob's hash is simply kept alive;
+/// a folder (hash sequence) push can't be protected that way (its files
+/// aren't known until the index lands), so GC holds off while one is under
+/// way, but only for `FOLDER_PUSH_HOLD` after it started: a stalled or
+/// hostile push can't stop collection for good.
+#[derive(Default)]
+pub struct PushesLanding {
+    next: u64,
+    raw: HashMap<u64, iroh_blobs::Hash>,
+    folders: HashMap<u64, std::time::Instant>,
+}
+
+pub const FOLDER_PUSH_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl PushesLanding {
+    pub fn start(&mut self, hash: iroh_blobs::Hash, folder: bool) -> u64 {
+        self.next += 1;
+        if folder {
+            self.folders.insert(self.next, std::time::Instant::now());
+        } else {
+            self.raw.insert(self.next, hash);
+        }
+        self.next
+    }
+
+    pub fn end(&mut self, id: u64) {
+        self.raw.remove(&id);
+        self.folders.remove(&id);
+    }
+
+    pub fn raw_hashes(&self) -> Vec<iroh_blobs::Hash> {
+        self.raw.values().copied().collect()
+    }
+
+    pub fn folder_push_recent(&self) -> bool {
+        self.folders.values().any(|t| t.elapsed() < FOLDER_PUSH_HOLD)
     }
 }
 

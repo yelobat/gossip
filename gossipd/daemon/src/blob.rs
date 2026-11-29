@@ -485,7 +485,13 @@ pub async fn received(
 
     let items: Vec<(String, Hash)> = if collection {
         match Collection::load(hash, &shared.blobs).await {
-            Ok(c) => c.iter().cloned().collect(),
+            Ok(c) => {
+                let items: Vec<(String, Hash)> = c.iter().cloned().collect();
+                for (_, h) in &items {
+                    forget_partial(&shared, h).await;
+                }
+                items
+            }
             Err(e) => return warn(format!("bad collection from {}: {e}", peer.name)),
         }
     } else {
@@ -571,8 +577,8 @@ pub async fn received(
 }
 
 /// Every push a peer makes is intercepted before its first byte: we pin the
-/// content and count it in `pushes_in_flight` until the request ends, so GC
-/// skips runs while bytes are landing (see `gc_guard` in rpc.rs). The pin
+/// content and register it in `Shared.pushes` until the request ends, so GC
+/// respects bytes that are still landing (see `gc_guard` in rpc.rs). The pin
 /// outlives the push by a grace period so the bytes survive until the announce
 /// (which may also come first) takes its own pin via `Shared::pin`.
 pub fn spawn_push_pins(
@@ -580,7 +586,6 @@ pub fn spawn_push_pins(
     mut rx: tokio::sync::mpsc::Receiver<iroh_blobs::provider::events::ProviderMessage>,
 ) {
     use iroh_blobs::provider::events::{AbortReason, ProviderMessage};
-    use std::sync::atomic::Ordering;
     // ponytail: an announce arriving later than this finds nothing to save
     // and warns; the sender retries announcing for ~10s, so 5 min is ample.
     // Tests shorten it with GOSSIPD_PUSH_GRACE_SECS.
@@ -608,11 +613,9 @@ pub fn spawn_push_pins(
                 HashAndFormat::hash_seq(req.hash)
             };
             let pin = shared.blobs.tags().temp_tag(content).await.ok();
-            shared.pushes_in_flight.fetch_add(1, Ordering::SeqCst);
             let hash = req.hash;
-            // Keep the partial across restarts so the sender can resume it,
-            // owned by this pusher only if we held nothing of it before (so
-            // a contact can't push-request a hash and ask what we have).
+            let push_id = shared.pushes.lock().unwrap().start(hash, !req.ranges.is_blob());
+            *shared.landing.lock().unwrap().entry(hash).or_insert(0) += 1;
             let pusher = shared.blob_conns.lock().unwrap().get(&msg.inner.connection_id).cloned();
             let held_nothing = shared
                 .blobs
@@ -620,21 +623,23 @@ pub fn spawn_push_pins(
                 .local(content)
                 .await
                 .is_ok_and(|i| i.local_bytes() == 0);
-            if let (Some(pusher), true) = (pusher, held_nothing) {
-                // Record first, then pin: a pin without a record is an orphan
-                // the pruner may drop.
-                let key = partial_key(&hash);
-                let record = json!({"peer": pusher, "started": crate::state::now_ts()});
-                shared.store.lock().unwrap().meta_set(&key, &record.to_string());
-                shared.blobs.tags().set(&key, content).await.ok();
-            }
-            *shared.landing.lock().unwrap().entry(hash).or_insert(0) += 1;
+            // Keep it as a partial from the start, so a crash mid-push still
+            // leaves something to resume; dropped again below if no bytes
+            // landed (a bare request must not plant a record).
+            let kept = match (&pusher, held_nothing) {
+                (Some(p), true) => keep_partial(&shared, p, hash, content).await,
+                _ => false,
+            };
             let mut updates = msg.rx;
             let shared2 = shared.clone();
             tokio::spawn(async move {
+                use iroh_blobs::provider::events::RequestUpdate;
                 // The update stream closes when the request ends, either way.
-                while let Ok(Some(_)) = updates.recv().await {}
-                shared2.pushes_in_flight.fetch_sub(1, Ordering::SeqCst);
+                let mut completed = false;
+                while let Ok(Some(u)) = updates.recv().await {
+                    completed |= matches!(u, RequestUpdate::Completed(_));
+                }
+                shared2.pushes.lock().unwrap().end(push_id);
                 {
                     let mut landing = shared2.landing.lock().unwrap();
                     if let Some(n) = landing.get_mut(&hash) {
@@ -642,6 +647,17 @@ pub fn spawn_push_pins(
                         if *n == 0 {
                             landing.remove(&hash);
                         }
+                    }
+                }
+                if let Some(pusher) = pusher {
+                    if completed {
+                        let mut d = shared2.delivered.lock().unwrap();
+                        d.retain(|_, t| t.elapsed() < Duration::from_secs(3600));
+                        d.insert((pusher.clone(), hash), std::time::Instant::now());
+                    }
+                    let landed = shared2.blobs.remote().local(content).await.is_ok_and(|i| i.local_bytes() > 0);
+                    if kept && !landed {
+                        forget_partial(&shared2, &hash).await;
                     }
                 }
                 tokio::time::sleep(push_grace).await;
@@ -765,6 +781,94 @@ pub async fn need_reply(shared: &Shared, peer: &PeerInfo, hash: &str, collection
         NeedAnswer::Ranges(r) if collection => collection_need(r),
         NeedAnswer::Ranges(r) => r,
     }
+}
+
+/// Holds a (peer, seq) announce slot; released on drop.
+pub struct AnnounceSlot<'a> {
+    shared: &'a Shared,
+    key: (String, u64),
+}
+
+impl<'a> AnnounceSlot<'a> {
+    pub async fn take(shared: &'a Shared, peer: &str, seq: u64) -> AnnounceSlot<'a> {
+        let key = (peer.to_string(), seq);
+        loop {
+            if shared.announcing.lock().unwrap().insert(key.clone()) {
+                return AnnounceSlot { shared, key };
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+impl Drop for AnnounceSlot<'_> {
+    fn drop(&mut self) {
+        self.shared.announcing.lock().unwrap().remove(&self.key);
+    }
+}
+
+/// Wait until `peer` has delivered `hash` (a completed push of theirs this
+/// session) or owns our partial of it. Keeps waiting while a push of it is
+/// landing (the announce can overtake the push); gives up after 30s with
+/// nothing arriving, the same whether or not we hold the blob.
+pub async fn wait_delivered(shared: &Shared, peer: &str, hash: &str) -> bool {
+    let Ok(h) = hash.parse::<Hash>() else {
+        return false;
+    };
+    let mut idle_since = std::time::Instant::now();
+    loop {
+        if shared.delivered.lock().unwrap().contains_key(&(peer.to_string(), h)) {
+            return true;
+        }
+        let owner = shared
+            .store
+            .lock()
+            .unwrap()
+            .meta_get(&partial_key(&h))
+            .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
+            .and_then(|v| v["peer"].as_str().map(String::from));
+        if owner.as_deref() == Some(peer) {
+            return true;
+        }
+        if shared.landing.lock().unwrap().contains_key(&h) {
+            idle_since = std::time::Instant::now();
+        } else if idle_since.elapsed() > Duration::from_secs(30) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Most partials kept per contact: a contact can't park unlimited data.
+const MAX_PARTIALS_PER_PEER: usize = 16;
+
+/// When a push from `pusher` starts: keep what lands so the sender can
+/// resume it later, owned by that pusher. Only if we held nothing of the
+/// blob before the push (so the record says nothing about what we hold),
+/// the contact isn't rejected, and they're under the per-contact cap. The
+/// caller drops the record again if the push ends with no bytes landed.
+async fn keep_partial(shared: &Shared, pusher: &str, hash: Hash, content: HashAndFormat) -> bool {
+    if matches!(shared.file_decision(pusher), crate::state::FileDecision::Reject) {
+        return false;
+    }
+    let key = partial_key(&hash);
+    {
+        let store = shared.store.lock().unwrap();
+        let owned = store
+            .meta_with_prefix("partial:")
+            .iter()
+            .filter(|(_, v)| v.contains(&format!("\"peer\":\"{pusher}\"")))
+            .count();
+        if owned >= MAX_PARTIALS_PER_PEER || store.meta_get(&key).is_some() {
+            return false;
+        }
+        // Record first, then pin: a pin without a record is an orphan the
+        // pruner may drop.
+        let record = json!({"peer": pusher, "started": crate::state::now_ts()});
+        store.meta_set(&key, &record.to_string());
+    }
+    shared.blobs.tags().set(&key, content).await.ok();
+    true
 }
 
 /// Drop our record and pin of a partial (saved, declined, or expired).
