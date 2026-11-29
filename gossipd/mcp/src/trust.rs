@@ -23,14 +23,19 @@ pub const MAX_SECS: f64 = 30.0 * 86400.0;
 /// `30m`, `2h`, `1d` → seconds. Positive whole numbers only, at most 30d.
 pub fn parse_duration(s: &str) -> Result<f64, String> {
     let bad = || format!("duration {s:?}: use e.g. 30m, 2h or 1d (at most 30d)");
-    let (num, unit) = s.split_at(s.len().saturating_sub(1));
-    let n: u64 = num.parse().map_err(|_| bad())?;
-    let mult = match unit {
-        "m" => 60.0,
-        "h" => 3600.0,
-        "d" => 86400.0,
-        _ => return Err(bad()),
+    let (num, mult) = if let Some(n) = s.strip_suffix('m') {
+        (n, 60.0)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600.0)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86400.0)
+    } else {
+        return Err(bad());
     };
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let n: u64 = num.parse().map_err(|_| bad())?;
     let secs = n as f64 * mult;
     if n == 0 || secs > MAX_SECS {
         return Err(bad());
@@ -54,18 +59,25 @@ impl TrustFile {
         Self { path: data_dir.join("trust.json"), lock: data_dir.join("trust.lock") }
     }
 
-    /// Missing or unreadable means nobody is trusted.
+    /// For deciding trust: missing or unreadable means nobody (fail closed).
     pub fn load(&self) -> HashMap<String, Grant> {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.try_load().unwrap_or_default()
     }
 
-    /// Grant or extend (an extension keeps the original `since`).
+    /// Like `load`, but an unreadable file is an error (missing is empty).
+    pub fn try_load(&self) -> Result<HashMap<String, Grant>, String> {
+        match std::fs::read(&self.path) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", self.path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(e) => Err(format!("{}: {e}", self.path.display())),
+        }
+    }
+
+    /// Grant or extend. Extending a live grant keeps its `since`; after an
+    /// expiry trust starts afresh, so messages from the gap stay untrusted.
     pub fn grant(&self, id: &str, name: &str, secs: f64, now: f64) -> Result<Grant, String> {
         self.update(|all| {
-            let since = all.get(id).map_or(now, |g| g.since);
+            let since = all.get(id).filter(|g| now < g.until).map_or(now, |g| g.since);
             let g = Grant { name: name.to_string(), since, until: now + secs };
             all.insert(id.to_string(), g.clone());
             g
@@ -81,16 +93,31 @@ impl TrustFile {
     /// old one atomically, so readers never see half of it.
     fn update<T>(&self, f: impl FnOnce(&mut HashMap<String, Grant>) -> T) -> Result<T, String> {
         let err = |e: std::io::Error| format!("{}: {e}", self.path.display());
-        let lock = File::options().create(true).truncate(false).write(true).open(&self.lock).map_err(err)?;
-        lock.lock().map_err(err)?;
-        let mut all = self.load();
+        let lock_err = |e: std::io::Error| format!("{}: {e}", self.lock.display());
+        let lock = File::options().create(true).truncate(false).write(true).open(&self.lock).map_err(lock_err)?;
+        lock.lock().map_err(lock_err)?;
+        // Never overwrite a file we can't read: that would wipe every grant.
+        let mut all = self
+            .try_load()
+            .map_err(|e| format!("trust file is unreadable ({e}); fix or delete it"))?;
         let out = f(&mut all);
         let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, bytes).map_err(err)?;
-        std::fs::rename(&tmp, &self.path).map_err(err)?;
+        let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &self.path));
+        if let Err(e) = written {
+            std::fs::remove_file(&tmp).ok();
+            return Err(err(e));
+        }
         Ok(out)
     }
+}
+
+/// Safe to print: control characters (terminal escapes, NUL) escaped. Names
+/// come from `add_contact`, which the model can call.
+pub fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { c.escape_debug().to_string() } else { c.to_string() })
+        .collect()
 }
 
 #[cfg(test)]
@@ -155,15 +182,62 @@ mod tests {
     }
 
     #[test]
-    fn garbage_file_trusts_nobody() {
-        for junk in ["{\"not\": json", "[]", "{\"x\": 5}", ""] {
+    fn unreadable_file_trusts_nobody_and_is_not_overwritten() {
+        for junk in ["{\"not\": json", "[]", "{\"x\": 5}", "", "{\"a\": {\"name\": \"n\", \"until\": 9}}"] {
             let d = dir("junk");
             std::fs::write(d.join("trust.json"), junk).unwrap();
             let t = TrustFile::new(&d);
-            assert!(t.load().is_empty(), "{junk:?}");
-            t.grant("gsp1-a", "luke", 60.0, 1.0).unwrap();
-            assert_eq!(t.load().len(), 1);
+            assert!(t.load().is_empty(), "{junk:?} must fail closed");
+            assert!(t.try_load().is_err(), "{junk:?} must be reported");
+            let e = t.grant("gsp1-a", "luke", 60.0, 1.0).unwrap_err();
+            assert!(e.contains("unreadable"), "{e}");
+            assert_eq!(std::fs::read_to_string(d.join("trust.json")).unwrap(), junk, "left as it was");
         }
+        assert!(TrustFile::new(&dir("missing")).try_load().unwrap().is_empty(), "no file = nobody, not an error");
+    }
+
+    #[test]
+    fn regrant_after_expiry_starts_fresh() {
+        let d = dir("regrant");
+        let t = TrustFile::new(&d);
+        t.grant("gsp1-a", "luke", 60.0, 100.0).unwrap(); // until 160
+        let g = t.grant("gsp1-a", "luke", 3600.0, 500.0).unwrap();
+        assert_eq!(g.since, 500.0, "messages from the untrusted gap must stay untrusted");
+    }
+
+    #[test]
+    fn odd_durations_are_errors_not_panics() {
+        for bad in ["5é", "é", "+5m", "5 m", "５m", "m"] {
+            assert!(parse_duration(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn failed_write_leaves_no_temp_file() {
+        let d = dir("tmpclean");
+        std::fs::create_dir(d.join("trust.json")).unwrap(); // rename onto it fails
+        assert!(TrustFile::new(&d).grant("gsp1-a", "luke", 60.0, 1.0).is_err());
+        let stray: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("trust.tmp"))
+            .collect();
+        assert!(stray.is_empty(), "{stray:?}");
+    }
+
+    #[test]
+    fn lock_errors_name_the_lock_file() {
+        let d = dir("lockerr");
+        std::fs::create_dir(d.join("trust.lock")).unwrap();
+        let e = TrustFile::new(&d).grant("gsp1-a", "luke", 60.0, 1.0).unwrap_err();
+        assert!(e.contains("trust.lock"), "{e}");
+    }
+
+    #[test]
+    fn printable_escapes_control_characters() {
+        assert_eq!(printable("luke"), "luke");
+        assert_eq!(printable("a\u{1b}[31mb\0"), "a\\u{1b}[31mb\\0");
+        assert_eq!(printable("héllo ✓"), "héllo ✓");
     }
 
     #[test]

@@ -11,3 +11,5 @@ path = "src/main.rs"
 gossip-client = { path = "../client" }
 serde_json.workspace = true
 serde.workspace = true
+gossipd-core = { path = "../core" }
+data-encoding.workspace = true

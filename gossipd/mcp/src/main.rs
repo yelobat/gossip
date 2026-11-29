@@ -76,7 +76,7 @@ fn s_of(v: &serde_json::Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
-fn now() -> f64 {
+pub fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -155,10 +155,15 @@ impl TrustWatch {
         trust::is_trusted(&self.file.load(), id, msg_ts, now())
     }
 
-    /// Grants that ended since the last check: (id, name, reason).
+    /// Grants that ended since the last check: (id, name, reason). An
+    /// unreadable file (a half-saved edit) proves nothing ended: messages
+    /// meanwhile count as untrusted (fail closed), but nobody is told
+    /// "revoked" for a blip.
     fn ended(&self) -> Vec<(String, String, &'static str)> {
         let now = now();
-        let current = self.file.load();
+        let Ok(current) = self.file.try_load() else {
+            return Vec::new();
+        };
         let mut active = self.active.lock().unwrap();
         let mut out = Vec::new();
         for (id, g) in active.iter() {
@@ -175,6 +180,7 @@ impl TrustWatch {
     /// Tell the session and the contact about every grant that ended.
     fn announce(&self, ctx: &Ctx, out: &Out) {
         for (id, name, why) in self.ended() {
+            let name = trust::printable(&name);
             note(ctx, out, "trust_ended", format!("trust for {name} ended: {why}"));
             let body = format!("Your trust with {} ended ({why}).", self.agent);
             ctx.client.request("msg/send", json!({"to": id, "kind": "chat", "body": body})).ok();
@@ -209,7 +215,12 @@ fn catch_up(ctx: &Ctx, seen: &Seen, watch: &TrustWatch) -> Vec<Entry> {
             if seen.mark(id, seq) && !fresh {
                 let body = m["body"].as_str().unwrap_or_default();
                 let ts = m["ts"].as_f64().unwrap_or(0.0);
-                backlog.push(chat_entry(name.into(), id.into(), msg_id, body, ts, watch.trusted(id, ts)));
+                let trusted = watch.trusted(id, ts);
+                if trusted && is_self_revoke(body) {
+                    watch.file.revoke(id).ok(); // announced by the trust check
+                    continue;
+                }
+                backlog.push(chat_entry(name.into(), id.into(), msg_id, body, ts, trusted));
             }
         }
     }
@@ -346,7 +357,9 @@ fn left(secs: f64) -> String {
 
 /// `trust --list`: the file only, no daemon needed.
 fn trust_list(cfg: &Config) {
-    let grants = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir)).load();
+    let grants = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir))
+        .try_load()
+        .unwrap_or_else(|e| fatal(&format!("trust file is unreadable ({e}); nobody is trusted until it's fixed")));
     if grants.is_empty() {
         println!("nobody is trusted by {}", cfg.name);
     }
@@ -355,7 +368,7 @@ fn trust_list(cfg: &Config) {
     rows.sort_by(|a, b| a.1.until.total_cmp(&b.1.until));
     for (id, g) in rows {
         let state = if now < g.until { left(g.until - now) } else { "expired".into() };
-        println!("{} ({id}) until {} ({state})", g.name, utc(g.until));
+        println!("{} ({id}) until {} ({state})", trust::printable(&g.name), utc(g.until));
     }
 }
 
@@ -377,11 +390,11 @@ fn trust_cmd(cfg: &Config, client: &Client, query: &str, secs: Option<f64>) {
     match secs {
         Some(secs) => {
             let g = file.grant(&c.id, &c.name, secs, now()).unwrap_or_else(|e| fatal(&e));
-            println!("trusted {} ({}) until {} ({})", c.name, c.id, utc(g.until), left(g.until - now()));
+            println!("trusted {} ({}) until {} ({})", trust::printable(&c.name), c.id, utc(g.until), left(g.until - now()));
         }
         None => match file.revoke(&c.id).unwrap_or_else(|e| fatal(&e)) {
-            true => println!("revoked {} ({})", c.name, c.id),
-            false => println!("{} was not trusted", c.name),
+            true => println!("revoked {} ({})", trust::printable(&c.name), c.id),
+            false => println!("{} was not trusted", trust::printable(&c.name)),
         },
     }
 }
@@ -396,6 +409,18 @@ fn main() {
     if cfg.command == Command::TrustList {
         return trust_list(&cfg);
     }
+    if matches!(cfg.command, Command::Trust { .. } | Command::Revoke { .. }) {
+        if !std::path::Path::new(&cfg.data_dir).join("identity.key").exists() {
+            fatal(&format!(
+                "no agent at {} (check --name / --data-dir, or start the agent once first)",
+                cfg.data_dir
+            ));
+        }
+        if std::env::var_os("RUST_LOG").is_none() {
+            // A daemon we start for this one command shouldn't log into it.
+            std::env::set_var("RUST_LOG", "error");
+        }
+    }
     let (client, notes) = start(&cfg).unwrap_or_else(|e| fatal(&e));
     match &cfg.command {
         Command::PrintTicket => return print_ticket(&cfg, &client, &notes),
@@ -403,7 +428,11 @@ fn main() {
         Command::Revoke { contact } => return trust_cmd(&cfg, &client, contact, None),
         Command::Serve | Command::TrustList => {}
     }
-    let ctx = Arc::new(Ctx { client, inbox: Inbox::new() });
+    let ctx = Arc::new(Ctx {
+        client,
+        inbox: Inbox::new(),
+        trust: trust::TrustFile::new(std::path::Path::new(&cfg.data_dir)),
+    });
     let out = Out::new(Box::new(std::io::stdout()));
     let seen = Arc::new(Seen::load(std::path::Path::new(&cfg.data_dir).join("mcp-seen.json")));
     // Before the pump starts, so its duplicate check covers the backlog.
@@ -438,6 +467,15 @@ fn main() {
         tools::tool_list(),
         Arc::new(move |name, args| tools::call(&call_ctx, name, args)),
         Box::new(move || {
+            // Trust may have ended since the backlog was gathered.
+            let grants = ready_ctx.trust.load();
+            let backlog: Vec<Entry> = backlog
+                .into_iter()
+                .map(|mut e| {
+                    e.trusted = trust::is_trusted(&grants, &e.from_id, e.ts, now());
+                    e
+                })
+                .collect();
             backlog.iter().for_each(|e| push_channel(&ready_out, e));
             let ids: Vec<String> = backlog.iter().filter_map(|e| e.msg_id.clone()).collect();
             ready_ctx.inbox.mark_pushed(&ids);

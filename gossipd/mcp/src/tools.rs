@@ -68,6 +68,29 @@ pub fn tool_list() -> Value {
 pub struct Ctx {
     pub client: gossip_client::Client,
     pub inbox: Inbox,
+    /// Re-checked whenever messages are handed out: trust may have ended
+    /// (or never applied) since they arrived.
+    pub trust: crate::trust::TrustFile,
+}
+
+/// Why adding this contact would be refused, if it would: an existing
+/// contact can't be renamed through the agent, and a name already in use
+/// can't be reused (either would let a message steer the local user's
+/// `trust <name>` onto someone else).
+pub fn contact_conflict(existing: &[Contact], id: &str, name: &str) -> Option<String> {
+    if let Some(c) = existing.iter().find(|c| c.id == id) {
+        return (c.name != name).then(|| format!("already a contact as {} ({}); not renamed", c.name, c.id));
+    }
+    existing
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name))
+        .map(|c| format!("the name {name:?} is already used by {} ({})", c.name, c.id))
+}
+
+/// The contact id a ticket would get (`gsp1-` + base32 of its key).
+fn ticket_id(raw: &str) -> Result<String, String> {
+    let t = gossipd_core::ticket::Ticket::decode(raw)?;
+    Ok(format!("gsp1-{}", data_encoding::BASE32_NOPAD.encode(&t.master_pub).to_lowercase()))
 }
 
 fn contacts(ctx: &Ctx) -> Result<Vec<Contact>, String> {
@@ -99,8 +122,16 @@ fn optional_from(ctx: &Ctx, args: &Value) -> Result<Option<String>, String> {
     }
 }
 
-fn messages(entries: Vec<Entry>) -> Value {
-    json!({"messages": entries.iter().map(Entry::to_json).collect::<Vec<_>>()})
+fn messages(ctx: &Ctx, entries: Vec<Entry>) -> Value {
+    let grants = ctx.trust.load();
+    let now = crate::now();
+    let checked = entries.into_iter().map(|mut e| {
+        if e.kind.is_none() {
+            e.trusted = crate::trust::is_trusted(&grants, &e.from_id, e.ts, now);
+        }
+        e.to_json()
+    });
+    json!({"messages": checked.collect::<Vec<_>>()})
 }
 
 /// Runs one tool. Ok = JSON to return as text content; Err = tool error text.
@@ -116,7 +147,7 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
             let r = ctx.client.request("msg/send", json!({"to": to.id, "kind": "chat", "body": text}))?;
             Ok(json!({"msg_id": r["msg-id"], "status": r["status"]}))
         }
-        "inbox" => Ok(messages(ctx.inbox.take_unread(optional_from(ctx, args)?.as_deref()))),
+        "inbox" => Ok(messages(ctx, ctx.inbox.take_unread(optional_from(ctx, args)?.as_deref()))),
         "wait" => {
             let from = optional_from(ctx, args)?;
             let secs = match &args["timeout_secs"] {
@@ -124,7 +155,7 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
                 v => v.as_f64().ok_or("timeout_secs must be a number of seconds")?,
             };
             let wait = Duration::from_secs_f64(secs.clamp(1.0, 600.0));
-            Ok(messages(ctx.inbox.wait(wait, from.as_deref()).into_iter().collect()))
+            Ok(messages(ctx, ctx.inbox.wait(wait, from.as_deref()).into_iter().collect()))
         }
         "history" => {
             let with = who(ctx, args, "with")?;
@@ -149,6 +180,10 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
         }
         "my_ticket" => Ok(json!({"ticket": ctx.client.request("contact/makeTicket", json!({}))?["ticket"]})),
         "add_contact" => {
+            let id = ticket_id(arg(args, "ticket")?)?;
+            if let Some(why) = contact_conflict(&contacts(ctx)?, &id, arg(args, "name")?) {
+                return Err(why);
+            }
             let r = ctx.client.request(
                 "contact/addTicket",
                 json!({"ticket": arg(args, "ticket")?, "name": arg(args, "name")?}),
@@ -190,6 +225,15 @@ mod tests {
     #[test]
     fn empty_contacts_says_so() {
         assert!(resolve_contact(&[], "x").unwrap_err().contains("no contacts"));
+    }
+
+    #[test]
+    fn contact_conflicts() {
+        let cs = [c("gsp1-a", "luke"), c("gsp1-b", "Bob")];
+        assert_eq!(contact_conflict(&cs, "gsp1-a", "luke"), None, "re-adding as before is fine");
+        assert!(contact_conflict(&cs, "gsp1-a", "luke-old").unwrap().contains("already a contact as luke"));
+        assert!(contact_conflict(&cs, "gsp1-c", "BOB").unwrap().contains("already used by"));
+        assert_eq!(contact_conflict(&cs, "gsp1-c", "carol"), None);
     }
 
     #[test]
