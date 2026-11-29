@@ -302,6 +302,7 @@ impl Daemon {
             inbound_seen: Mutex::new(false),
             pending_files: Mutex::new(Default::default()),
             pushes_in_flight,
+            landing: Mutex::new(Default::default()),
             transfers: Mutex::new(Vec::new()),
             pushing: Mutex::new(Default::default()),
             tor: Mutex::new(None),

@@ -223,7 +223,7 @@ pub async fn announce_blob(
     size: u64,
     collection: bool,
     seq: u64,
-) {
+) -> bool {
     tracing::debug!(peer = %peer.id, hash, "announcing blob");
 
     for _ in 0..20 {
@@ -245,12 +245,17 @@ pub async fn announce_blob(
         write_msg(&mut send, &msg).await.ok();
         send.finish().ok();
         let mut recv = BufReader::new(recv);
-        let confirmed =
-            tokio::time::timeout(std::time::Duration::from_secs(120), read_msg(&mut recv)).await;
-        tracing::debug!(peer = %peer.id, ok = confirmed.is_ok(), "announce confirmed");
-        return;
+        // The peer answers once the file has fully landed, which on a slow
+        // link takes as long as the transfer; a dead link ends the read.
+        // ponytail: capped at an hour so a wedged peer can't pin us forever.
+        let reply =
+            tokio::time::timeout(std::time::Duration::from_secs(3600), read_msg(&mut recv)).await;
+        let confirmed = matches!(reply, Ok(Some(WireMsg::End)));
+        tracing::debug!(peer = %peer.id, confirmed, "announce answered");
+        return confirmed;
     }
-    tracing::warn!(peer = %peer.id, "no live link to announce blob, peer will export on next sync");
+    tracing::warn!(peer = %peer.id, "no live link to announce blob");
+    false
 }
 
 pub async fn pull(shared: &Arc<Shared>, peer: &PeerInfo, conn: &Connection) -> Result<(), ()> {

@@ -192,13 +192,15 @@ pub async fn send(
                 }
             }
             PushProgressItem::Done(_) => {
-                progress_note(100);
+                // "Done" = queued on our side; on a slow link the bytes are
+                // still in flight, and closing now would discard them. The
+                // receiver answers the announce once the file has landed.
                 let peer = PeerInfo {
                     id: contact.id.clone(),
                     name: contact.name.clone(),
                     master: contact.master_pub,
                 };
-                crate::sync::announce_blob(
+                let confirmed = crate::sync::announce_blob(
                     &shared,
                     &peer,
                     &hash.to_string(),
@@ -209,6 +211,10 @@ pub async fn send(
                 )
                 .await;
                 conn_keepalive.close(0u32.into(), b"done");
+                if !confirmed {
+                    return fail(format!("{} never confirmed receiving it", contact.name));
+                }
+                progress_note(100);
                 shared.transfer_update(&transfer_id, |t| {
                     t.state = "done";
                     t.sent = out.size;
@@ -258,10 +264,13 @@ pub fn safe_rel(rel: &str) -> Option<Vec<&str>> {
     parts.iter().all(ok).then_some(parts)
 }
 
-/// Wait (up to 30s) until a pushed blob is fully in our store. The sender
-/// closes its blob connection as soon as we answer its announce, which
-/// discards anything we haven't imported yet, so every announce must wait
-/// here before replying, whatever the file policy says.
+/// Wait until a pushed blob is fully in our store. The sender closes its
+/// blob connection as soon as we answer its announce, which discards
+/// anything we haven't imported yet, so every announce waits here before
+/// replying, whatever the file policy says. The sender's push "finishing"
+/// only means its bytes are queued locally: on a slow link they keep landing
+/// for minutes, so wait as long as the push is still arriving, and give up
+/// after 30s only if no push for this blob is (or ever got) under way.
 pub async fn wait_complete(shared: &Shared, hash: &str, collection: bool) {
     let Ok(hash) = hash.parse::<Hash>() else {
         return;
@@ -271,18 +280,23 @@ pub async fn wait_complete(shared: &Shared, hash: &str, collection: bool) {
     } else {
         HashAndFormat::raw(hash)
     };
-    for i in 0..100 {
+    let mut idle_since = std::time::Instant::now();
+    loop {
         match shared.blobs.remote().local(content).await {
             Ok(info) if info.is_complete() => {
-                tracing::debug!(%hash, tries = i, "blob complete locally");
+                tracing::debug!(%hash, "blob complete locally");
                 return;
             }
-            Ok(_) => tokio::time::sleep(Duration::from_millis(300)).await,
-            Err(e) => {
-                tracing::debug!(%hash, "local check failed: {e}");
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(%hash, "local check failed: {e}"),
         }
+        if shared.landing.lock().unwrap().contains_key(&hash) {
+            idle_since = std::time::Instant::now();
+        } else if idle_since.elapsed() > Duration::from_secs(30) {
+            tracing::debug!(%hash, "blob incomplete and nothing arriving; giving up");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 
@@ -434,12 +448,23 @@ pub fn spawn_push_pins(
             };
             let pin = shared.blobs.tags().temp_tag(content).await.ok();
             shared.pushes_in_flight.fetch_add(1, Ordering::SeqCst);
+            let hash = req.hash;
+            *shared.landing.lock().unwrap().entry(hash).or_insert(0) += 1;
             let mut updates = msg.rx;
-            let in_flight = shared.pushes_in_flight.clone();
+            let shared2 = shared.clone();
             tokio::spawn(async move {
                 // The update stream closes when the request ends, either way.
                 while let Ok(Some(_)) = updates.recv().await {}
-                in_flight.fetch_sub(1, Ordering::SeqCst);
+                shared2.pushes_in_flight.fetch_sub(1, Ordering::SeqCst);
+                {
+                    let mut landing = shared2.landing.lock().unwrap();
+                    if let Some(n) = landing.get_mut(&hash) {
+                        *n -= 1;
+                        if *n == 0 {
+                            landing.remove(&hash);
+                        }
+                    }
+                }
                 tokio::time::sleep(push_grace).await;
                 drop(pin);
             });

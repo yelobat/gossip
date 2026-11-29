@@ -71,6 +71,10 @@ fn warn_ignored_transport(cfg: &Config, client: &Client) {
     }
 }
 
+fn s_of(v: &serde_json::Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -94,7 +98,10 @@ fn chat_entry(from: String, from_id: String, msg_id: &str, body: &str, ts: f64) 
 
 fn push_channel(out: &Out, e: &Entry) {
     let id = e.msg_id.clone().unwrap_or_default();
-    if e.files.is_empty() {
+    if e.from_id.is_empty() {
+        // From gossip itself (e.g. a failed transfer), not from a contact.
+        out.channel(&e.text, &[("from", &e.from), ("kind", "transfer_failed")]);
+    } else if e.files.is_empty() {
         out.channel(&e.text, &[("from", &e.from), ("from_id", &e.from_id), ("msg_id", &id)]);
     } else {
         out.channel(
@@ -168,6 +175,29 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, out: Out)
                     text: format!("sent you files: {}", names.join(", ")),
                     ts: now(),
                     files,
+                    pushed: true,
+                };
+                push_channel(&out, &e);
+                ctx.inbox.push(e);
+            }
+            "transfer/failed" => {
+                // Otherwise the agent would believe its file arrived.
+                let to = s("to");
+                let who = ctx
+                    .client
+                    .request("contact/list", json!({}))
+                    .ok()
+                    .and_then(|cs| {
+                        cs.as_array()?.iter().find(|c| c["id"] == to.as_str()).map(|c| s_of(&c["name"]))
+                    })
+                    .unwrap_or(to);
+                let e = Entry {
+                    msg_id: None,
+                    from: "gossip".into(),
+                    from_id: String::new(),
+                    text: format!("sending {} to {who} failed: {}", s("name"), s("error")),
+                    ts: now(),
+                    files: vec![],
                     pushed: true,
                 };
                 push_channel(&out, &e);

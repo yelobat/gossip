@@ -30,6 +30,9 @@ pub struct Shared {
     pub conns: Mutex<HashMap<String, iroh::endpoint::Connection>>,
     pub inbound_seen: Mutex<bool>,
     pub pending_files: Mutex<HashMap<String, PendingFile>>,
+    /// Incoming pushes still transferring, per blob: an announce waits for
+    /// these instead of a fixed timeout (slow links take minutes).
+    pub landing: Mutex<HashMap<iroh_blobs::Hash, usize>>,
     /// Incoming pushes still transferring; GC waits while this is non-zero.
     pub pushes_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub transfers: Mutex<Vec<Transfer>>,
