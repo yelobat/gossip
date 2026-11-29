@@ -687,3 +687,55 @@ fn transport_flags_ignored_by_a_running_daemon_are_warned_about() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("already running") && err.contains("relay") && err.contains("tor"), "{err}");
 }
+
+/// Run a one-shot gossip-mcp command for the agent at `dir`.
+fn mcp_cmd(dir: &Path, name: &str, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+        .args(["--name", name, "--data-dir"])
+        .arg(dir)
+        .args(args)
+        .env("GOSSIPD", gossipd_bin())
+        .env("GOSSIPD_NO_DISCOVERY", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn stdout(o: &std::process::Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn trust_and_revoke_commands() {
+    let (_a, b, _) = paired("trustcmd");
+    let o = mcp_cmd(&b.dir, "b", &["trust", "a", "--for", "1h"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(stdout(&o).contains("trusted a"), "{}", stdout(&o));
+    let l = mcp_cmd(&b.dir, "b", &["trust", "--list"]);
+    assert!(stdout(&l).contains("a ("), "{}", stdout(&l));
+    let r = mcp_cmd(&b.dir, "b", &["revoke", "a"]);
+    assert!(r.status.success() && stdout(&r).contains("revoked a"), "{}", stdout(&r));
+    let l = mcp_cmd(&b.dir, "b", &["trust", "--list"]);
+    assert!(!stdout(&l).contains("a ("), "{}", stdout(&l));
+    let again = mcp_cmd(&b.dir, "b", &["revoke", "a"]);
+    assert!(stdout(&again).contains("was not trusted"), "{}", stdout(&again));
+}
+
+#[test]
+fn trust_unknown_contact_fails() {
+    let (_a, b, _) = paired("trustunknown");
+    let o = mcp_cmd(&b.dir, "b", &["trust", "carol", "--for", "1h"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no contact"), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn trust_is_per_agent() {
+    let (_a, b, base) = paired("trustper");
+    let other = Agent::spawn("y", &base.join("y"), fresh_port());
+    let o = mcp_cmd(&b.dir, "b", &["trust", "a", "--for", "1h"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let l = mcp_cmd(&other.dir, "y", &["trust", "--list"]);
+    assert!(l.status.success());
+    assert!(!stdout(&l).contains("a ("), "trust leaked to another agent: {}", stdout(&l));
+}

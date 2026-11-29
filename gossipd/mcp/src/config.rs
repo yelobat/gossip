@@ -2,6 +2,18 @@
 
 use serde_json::{json, Value};
 
+/// What this invocation does.
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    /// Run the MCP server (the default).
+    Serve,
+    PrintTicket,
+    /// Grant or extend trust for a contact (name or id), for `secs`.
+    Trust { contact: String, secs: f64 },
+    TrustList,
+    Revoke { contact: String },
+}
+
 #[derive(Debug)]
 pub struct Config {
     pub name: String,
@@ -10,7 +22,7 @@ pub struct Config {
     pub relays: Vec<String>,
     pub tor: bool,
     pub advertise: Vec<String>,
-    pub print_ticket: bool,
+    pub command: Command,
 }
 
 impl Config {
@@ -73,6 +85,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
     let mut advertise = list(env("GOSSIP_AGENT_ADVERTISE"));
     let mut print_ticket = false;
     let (mut flag_relays, mut flag_adv) = (Vec::new(), Vec::new());
+    let (mut words, mut for_secs, mut list) = (Vec::new(), None, false);
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -84,8 +97,29 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
             "--advertise" => flag_adv.push(value()?),
             "--tor" => tor = true,
             "--print-ticket" => print_ticket = true,
+            "--for" => for_secs = Some(crate::trust::parse_duration(&value()?)?),
+            "--list" => list = true,
+            other if !other.starts_with('-') => words.push(other.to_string()),
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    let command = match (words.as_slice(), for_secs, list) {
+        ([], None, false) if print_ticket => Command::PrintTicket,
+        ([], None, false) => Command::Serve,
+        ([t], None, true) if t == "trust" => Command::TrustList,
+        ([t, c], Some(secs), false) if t == "trust" => Command::Trust { contact: c.clone(), secs },
+        ([t, _], None, false) if t == "trust" => {
+            return Err("trust needs --for <duration>, e.g. --for 2h (at most 30d)".into())
+        }
+        ([r, c], None, false) if r == "revoke" => Command::Revoke { contact: c.clone() },
+        _ => {
+            return Err("usage: gossip-mcp [options] [trust <contact> --for <duration> | \
+                        trust --list | revoke <contact>]"
+                .into())
+        }
+    };
+    if print_ticket && command != Command::PrintTicket {
+        return Err("--print-ticket can't be combined with trust/revoke".into());
     }
     if !flag_relays.is_empty() {
         relays = flag_relays;
@@ -114,7 +148,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         relays,
         tor,
         advertise,
-        print_ticket,
+        command,
     })
 }
 
@@ -230,6 +264,30 @@ mod tests {
 
     #[test]
     fn print_ticket_flag() {
-        assert!(parse(&["--print-ticket".into()], &|_| None).unwrap().print_ticket);
+        assert_eq!(parse(&["--print-ticket".into()], &|_| None).unwrap().command, Command::PrintTicket);
+    }
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn trust_subcommands() {
+        let none = |_: &str| None;
+        assert_eq!(parse(&argv(&[]), &none).unwrap().command, Command::Serve);
+        assert_eq!(
+            parse(&argv(&["trust", "luke", "--for", "2h"]), &none).unwrap().command,
+            Command::Trust { contact: "luke".into(), secs: 7200.0 }
+        );
+        let c = parse(&argv(&["--name", "bot", "revoke", "luke"]), &none).unwrap();
+        assert_eq!((c.name.as_str(), c.command), ("bot", Command::Revoke { contact: "luke".into() }));
+        assert_eq!(parse(&argv(&["trust", "--list"]), &none).unwrap().command, Command::TrustList);
+        let c = parse(&argv(&["trust", "luke", "--for", "1h", "--name", "bot"]), &none).unwrap();
+        assert_eq!(c.name, "bot", "options after the subcommand still apply");
+        let e = parse(&argv(&["trust", "luke"]), &none).unwrap_err();
+        assert!(e.contains("--for"), "{e}");
+        assert!(parse(&argv(&["trust", "luke", "--for", "9d9"]), &none).is_err());
+        assert!(parse(&argv(&["revoke"]), &none).is_err());
+        assert!(parse(&argv(&["trust", "--for", "1h"]), &none).is_err(), "trust needs a contact");
     }
 }

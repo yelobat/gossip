@@ -14,7 +14,7 @@ use std::sync::Arc;
 use gossip_client::{Client, Notification};
 use serde_json::json;
 
-use crate::config::Config;
+use crate::config::{Command, Config};
 use crate::inbox::{cap, Entry, Inbox};
 use crate::mcp::Out;
 use crate::seen::{seq_of, Seen};
@@ -240,6 +240,74 @@ fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>) {
     }
 }
 
+/// `2026-11-29 09:15 UTC` for unix seconds (no date crate).
+fn utc(ts: f64) -> String {
+    let secs = ts.max(0.0) as i64;
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60)
+}
+
+fn left(secs: f64) -> String {
+    let m = (secs.max(0.0) / 60.0).round() as i64;
+    match m {
+        0..=59 => format!("{m}m left"),
+        60..=2879 => format!("{}h{:02}m left", m / 60, m % 60),
+        _ => format!("{}d left", m / 1440),
+    }
+}
+
+/// `trust --list`: the file only, no daemon needed.
+fn trust_list(cfg: &Config) {
+    let grants = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir)).load();
+    if grants.is_empty() {
+        println!("nobody is trusted by {}", cfg.name);
+    }
+    let now = now();
+    let mut rows: Vec<_> = grants.into_iter().collect();
+    rows.sort_by(|a, b| a.1.until.total_cmp(&b.1.until));
+    for (id, g) in rows {
+        let state = if now < g.until { left(g.until - now) } else { "expired".into() };
+        println!("{} ({id}) until {} ({state})", g.name, utc(g.until));
+    }
+}
+
+/// `trust <contact> --for <d>` (secs = Some) or `revoke <contact>` (None).
+fn trust_cmd(cfg: &Config, client: &Client, query: &str, secs: Option<f64>) {
+    let list = client.request("contact/list", json!({})).unwrap_or_else(|e| fatal(&e));
+    let contacts: Vec<tools::Contact> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| tools::Contact {
+            id: c["id"].as_str().unwrap_or_default().into(),
+            name: c["name"].as_str().unwrap_or_default().into(),
+            online: c["online"].as_bool().unwrap_or(false),
+        })
+        .collect();
+    let c = tools::resolve_contact(&contacts, query).unwrap_or_else(|e| fatal(&e));
+    let file = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir));
+    match secs {
+        Some(secs) => {
+            let g = file.grant(&c.id, &c.name, secs, now()).unwrap_or_else(|e| fatal(&e));
+            println!("trusted {} ({}) until {} ({})", c.name, c.id, utc(g.until), left(g.until - now()));
+        }
+        None => match file.revoke(&c.id).unwrap_or_else(|e| fatal(&e)) {
+            true => println!("revoked {} ({})", c.name, c.id),
+            false => println!("{} was not trusted", c.name),
+        },
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = config::parse(&args, &|k| std::env::var(k).ok()).unwrap_or_else(|e| fatal(&e));
@@ -247,10 +315,15 @@ fn main() {
         // Still single-threaded here; inherited by the daemon we may spawn.
         std::env::set_var("GOSSIPD_IDLE_EXIT_MS", IDLE_EXIT_MS);
     }
+    if cfg.command == Command::TrustList {
+        return trust_list(&cfg);
+    }
     let (client, notes) = start(&cfg).unwrap_or_else(|e| fatal(&e));
-    if cfg.print_ticket {
-        print_ticket(&cfg, &client, &notes);
-        return;
+    match &cfg.command {
+        Command::PrintTicket => return print_ticket(&cfg, &client, &notes),
+        Command::Trust { contact, secs } => return trust_cmd(&cfg, &client, contact, Some(*secs)),
+        Command::Revoke { contact } => return trust_cmd(&cfg, &client, contact, None),
+        Command::Serve | Command::TrustList => {}
     }
     let ctx = Arc::new(Ctx { client, inbox: Inbox::new() });
     let out = Out::new(Box::new(std::io::stdout()));
