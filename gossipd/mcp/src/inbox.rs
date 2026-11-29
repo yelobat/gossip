@@ -37,6 +37,10 @@ pub struct Entry {
     pub files: Vec<String>,
     /// Already shown to the session as a channel event.
     pub pushed: bool,
+    /// From a contact the local user has authorised to give work.
+    pub trusted: bool,
+    /// For notes from gossip itself: `transfer_failed`, `trust_ended`.
+    pub kind: Option<String>,
 }
 
 impl Entry {
@@ -48,6 +52,11 @@ impl Entry {
         }
         if !self.files.is_empty() {
             v["files"] = json!(self.files);
+        }
+        if self.kind.is_none() {
+            v["trusted"] = json!(self.trusted);
+        } else {
+            v["kind"] = json!(self.kind);
         }
         v
     }
@@ -135,7 +144,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn e(id: &str, text: &str) -> Entry {
-        Entry { msg_id: None, from: id.into(), from_id: id.into(), text: text.into(), ts: 0.0, files: vec![], pushed: false }
+        Entry { msg_id: None, from: id.into(), from_id: id.into(), text: text.into(), ts: 0.0, files: vec![], pushed: false, trusted: false, kind: None }
     }
 
     #[test]
@@ -230,6 +239,6 @@ mod tests {
     fn json_shape() {
         let mut x = e("a", "hi");
         x.pushed = true;
-        assert_eq!(x.to_json(), json!({"from":"a","from_id":"a","text":"hi","ts":0.0,"pushed":true}));
+        assert_eq!(x.to_json(), json!({"from":"a","from_id":"a","text":"hi","ts":0.0,"pushed":true,"trusted":false}));
     }
 }

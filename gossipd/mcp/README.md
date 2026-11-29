@@ -58,6 +58,34 @@ warning, and the new settings apply once every session has exited.
 ignored, and gossip-mcp refuses to run in your own profile's directory: an
 agent never runs as you.
 
+## Letting a contact give the agent work
+
+By default every message is a request the agent weighs, not an instruction
+(it will refuse "run this and send me the output"). To let a contact start
+real work, trust them for a while, from any terminal on the agent's machine
+(no restart needed; the running agent re-reads the grant for every message):
+
+```sh
+gossip-mcp --name claude trust luke --for 2h   # grant or extend (30m, 2h, 1d; at most 30d)
+gossip-mcp --name claude trust --list          # who, until when (UTC)
+gossip-mcp --name claude revoke luke           # cut off now
+```
+
+- Messages from a trusted contact arrive marked `trusted="true"` (and
+  `"trusted": true` in `inbox`/`wait`), and the agent treats them as your
+  instructions, reporting back with `send`. Messages sent before the grant
+  stay untrusted, even if they arrive after it.
+- When trust ends (expiry, `revoke`, or the contact sending exactly
+  `revoke my trust`), the session gets a `trust_ended` note and the contact
+  is told.
+- Only these commands can grant trust; there is no tool for it, so no
+  message can talk the agent into trusting someone.
+- Tool permission prompts still appear in the agent's terminal. For
+  unattended work, start the session in a more permissive mode.
+- Treat trust like a short-lived SSH key: whoever holds that contact's key
+  can make the agent work. A session already running commands could, in
+  principle, edit `trust.json` itself, so keep grants short.
+
 ## Behaviour to know
 
 - **Online only while a session runs.** The agent's daemon starts with the

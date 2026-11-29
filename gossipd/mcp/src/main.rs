@@ -84,8 +84,10 @@ fn now() -> f64 {
 }
 
 /// Show a message to the session: inbox now, channel push now or later.
-fn chat_entry(from: String, from_id: String, msg_id: &str, body: &str, ts: f64) -> Entry {
+fn chat_entry(from: String, from_id: String, msg_id: &str, body: &str, ts: f64, trusted: bool) -> Entry {
     Entry {
+        trusted,
+        kind: None,
         // Daemon ids repeat across contacts (per-pair sequence numbers).
         msg_id: Some(format!("{from_id}/{msg_id}")),
         from,
@@ -99,23 +101,96 @@ fn chat_entry(from: String, from_id: String, msg_id: &str, body: &str, ts: f64) 
 
 fn push_channel(out: &Out, e: &Entry) {
     let id = e.msg_id.clone().unwrap_or_default();
-    if e.from_id.is_empty() {
-        // From gossip itself (e.g. a failed transfer), not from a contact.
-        out.channel(&e.text, &[("from", &e.from), ("kind", "transfer_failed")]);
+    let trusted = if e.trusted { "true" } else { "false" };
+    if let Some(kind) = &e.kind {
+        // From gossip itself (a failed transfer, trust ending), not a contact.
+        out.channel(&e.text, &[("from", &e.from), ("kind", kind)]);
     } else if e.files.is_empty() {
-        out.channel(&e.text, &[("from", &e.from), ("from_id", &e.from_id), ("msg_id", &id)]);
+        out.channel(
+            &e.text,
+            &[("from", &e.from), ("from_id", &e.from_id), ("msg_id", &id), ("trusted", trusted)],
+        );
     } else {
         out.channel(
             &format!("sent you files: {}", e.files.join(", ")),
-            &[("from", &e.from), ("from_id", &e.from_id), ("kind", "files")],
+            &[("from", &e.from), ("from_id", &e.from_id), ("kind", "files"), ("trusted", trusted)],
         );
     }
+}
+
+/// A note from gossip itself to the session (channel + inbox).
+fn note(ctx: &Ctx, out: &Out, kind: &str, text: String) {
+    let e = Entry {
+        msg_id: None,
+        from: "gossip".into(),
+        from_id: String::new(),
+        text,
+        ts: now(),
+        files: vec![],
+        pushed: true,
+        trusted: false,
+        kind: Some(kind.into()),
+    };
+    push_channel(out, &e);
+    ctx.inbox.push(e);
+}
+
+/// Who the local user trusts right now, and noticing when that ends.
+struct TrustWatch {
+    file: trust::TrustFile,
+    agent: String,
+    /// Grants active at the last check, to tell when one ends.
+    active: std::sync::Mutex<std::collections::HashMap<String, trust::Grant>>,
+}
+
+impl TrustWatch {
+    fn new(data_dir: &str, agent: &str) -> Self {
+        let file = trust::TrustFile::new(std::path::Path::new(data_dir));
+        let now = now();
+        let active = file.load().into_iter().filter(|(_, g)| now < g.until).collect();
+        Self { file, agent: agent.into(), active: std::sync::Mutex::new(active) }
+    }
+
+    fn trusted(&self, id: &str, msg_ts: f64) -> bool {
+        trust::is_trusted(&self.file.load(), id, msg_ts, now())
+    }
+
+    /// Grants that ended since the last check: (id, name, reason).
+    fn ended(&self) -> Vec<(String, String, &'static str)> {
+        let now = now();
+        let current = self.file.load();
+        let mut active = self.active.lock().unwrap();
+        let mut out = Vec::new();
+        for (id, g) in active.iter() {
+            match current.get(id) {
+                None => out.push((id.clone(), g.name.clone(), "revoked")),
+                Some(c) if now >= c.until => out.push((id.clone(), g.name.clone(), "expired")),
+                Some(_) => {}
+            }
+        }
+        *active = current.into_iter().filter(|(_, g)| now < g.until).collect();
+        out
+    }
+
+    /// Tell the session and the contact about every grant that ended.
+    fn announce(&self, ctx: &Ctx, out: &Out) {
+        for (id, name, why) in self.ended() {
+            note(ctx, out, "trust_ended", format!("trust for {name} ended: {why}"));
+            let body = format!("Your trust with {} ended ({why}).", self.agent);
+            ctx.client.request("msg/send", json!({"to": id, "kind": "chat", "body": body})).ok();
+        }
+    }
+}
+
+/// Exactly what a trusted contact sends to drop its own trust.
+fn is_self_revoke(body: &str) -> bool {
+    body.trim().eq_ignore_ascii_case("revoke my trust")
 }
 
 /// Chat messages from contacts newer than what `seen` recorded, oldest
 /// first, marking them seen. A brand-new agent records the current state
 /// instead of replaying old history.
-fn catch_up(ctx: &Ctx, seen: &Seen) -> Vec<Entry> {
+fn catch_up(ctx: &Ctx, seen: &Seen, watch: &TrustWatch) -> Vec<Entry> {
     let fresh = !seen.known();
     let contacts = ctx.client.request("contact/list", json!({})).unwrap_or_default();
     let mut backlog = Vec::new();
@@ -133,7 +208,8 @@ fn catch_up(ctx: &Ctx, seen: &Seen) -> Vec<Entry> {
             let Some(seq) = seq_of(msg_id) else { continue };
             if seen.mark(id, seq) && !fresh {
                 let body = m["body"].as_str().unwrap_or_default();
-                backlog.push(chat_entry(name.into(), id.into(), msg_id, body, m["ts"].as_f64().unwrap_or(0.0)));
+                let ts = m["ts"].as_f64().unwrap_or(0.0);
+                backlog.push(chat_entry(name.into(), id.into(), msg_id, body, ts, watch.trusted(id, ts)));
             }
         }
     }
@@ -142,8 +218,9 @@ fn catch_up(ctx: &Ctx, seen: &Seen) -> Vec<Entry> {
 }
 
 /// Daemon notifications → inbox entries + channel pushes.
-fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, out: Out) {
+fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Arc<TrustWatch>, out: Out) {
     for n in notes {
+        watch.announce(&ctx, &out);
         let p = &n.params;
         let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
         let (from, from_id) = (s("from-name"), s("from"));
@@ -154,7 +231,15 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, out: Out)
                 if seq_of(&msg_id).is_some_and(|seq| !seen.mark(&from_id, seq)) {
                     continue;
                 }
-                let e = chat_entry(from, from_id, &msg_id, &s("body"), p["ts"].as_f64().unwrap_or(0.0));
+                let (body, ts) = (s("body"), p["ts"].as_f64().unwrap_or(0.0));
+                let trusted = watch.trusted(&from_id, ts);
+                if trusted && is_self_revoke(&body) {
+                    // Only ever drops access; not passed on as an instruction.
+                    watch.file.revoke(&from_id).ok();
+                    watch.announce(&ctx, &out);
+                    continue;
+                }
+                let e = chat_entry(from, from_id, &msg_id, &body, ts, trusted);
                 push_channel(&out, &e);
                 ctx.inbox.push(e);
             }
@@ -169,6 +254,7 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, out: Out)
                     .iter()
                     .map(|f| std::path::Path::new(f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into()))
                     .collect();
+                let trusted = watch.trusted(&from_id, now());
                 let e = Entry {
                     msg_id: None,
                     from,
@@ -177,6 +263,8 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, out: Out)
                     ts: now(),
                     files,
                     pushed: true,
+                    trusted,
+                    kind: None,
                 };
                 push_channel(&out, &e);
                 ctx.inbox.push(e);
@@ -192,17 +280,7 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, out: Out)
                         cs.as_array()?.iter().find(|c| c["id"] == to.as_str()).map(|c| s_of(&c["name"]))
                     })
                     .unwrap_or(to);
-                let e = Entry {
-                    msg_id: None,
-                    from: "gossip".into(),
-                    from_id: String::new(),
-                    text: format!("sending {} to {who} failed: {}", s("name"), s("error")),
-                    ts: now(),
-                    files: vec![],
-                    pushed: true,
-                };
-                push_channel(&out, &e);
-                ctx.inbox.push(e);
+                note(&ctx, &out, "transfer_failed", format!("sending {} to {who} failed: {}", s("name"), s("error")));
             }
             _ => {}
         }
@@ -329,14 +407,28 @@ fn main() {
     let out = Out::new(Box::new(std::io::stdout()));
     let seen = Arc::new(Seen::load(std::path::Path::new(&cfg.data_dir).join("mcp-seen.json")));
     // Before the pump starts, so its duplicate check covers the backlog.
-    let backlog = catch_up(&ctx, &seen);
+    let watch = Arc::new(TrustWatch::new(&cfg.data_dir, &cfg.name));
+    let backlog = catch_up(&ctx, &seen, &watch);
     for e in &backlog {
         // Not pushed yet: that waits for the client's `initialized`.
         ctx.inbox.push(Entry { pushed: false, ..e.clone() });
     }
     {
-        let (ctx, seen, out) = (ctx.clone(), seen.clone(), out.clone());
-        std::thread::spawn(move || pump(notes, ctx, seen, out));
+        let (ctx, seen, watch, out) = (ctx.clone(), seen.clone(), watch.clone(), out.clone());
+        std::thread::spawn(move || pump(notes, ctx, seen, watch, out));
+    }
+    {
+        // Notice trust ending even when no message arrives.
+        let every = std::env::var("GOSSIP_AGENT_TRUST_CHECK_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30u64)
+            .max(1);
+        let (ctx, watch, out) = (ctx.clone(), watch.clone(), out.clone());
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(every));
+            watch.announce(&ctx, &out);
+        });
     }
     let call_ctx = ctx.clone();
     let (ready_out, ready_ctx) = (out.clone(), ctx.clone());
