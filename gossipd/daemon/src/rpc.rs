@@ -262,11 +262,9 @@ impl Daemon {
                 .await
                 .map_err(|e| (-32603, format!("cannot open blob store: {e}")))?;
         let blobs: iroh_blobs::api::Store = blob_store.deref().clone();
-        // ponytail: gossip never wants a persistent tag; older builds tagged
-        // every sent file forever, so clearing them lets GC reclaim that.
-        if let Err(e) = blobs.tags().delete_all().await {
-            tracing::warn!("cannot clear old blob tags: {e}");
-        }
+        // Older builds tagged every sent file forever; clear those so GC can
+        // reclaim them, but keep resume state (our pending sends, partials).
+        clear_legacy_tags(&blobs).await;
 
         let (push_tx, push_rx) = tokio::sync::mpsc::channel(32);
         let events = {
@@ -303,6 +301,7 @@ impl Daemon {
             pending_files: Mutex::new(Default::default()),
             pushes_in_flight,
             landing: Mutex::new(Default::default()),
+            blob_conns: Mutex::new(Default::default()),
             transfers: Mutex::new(Vec::new()),
             pushing: Mutex::new(Default::default()),
             tor: Mutex::new(None),
@@ -538,6 +537,10 @@ impl Daemon {
                 p.pin,
             ));
         } else {
+            if let Ok(h) = p.hash.parse() {
+                let shared = s.shared.clone();
+                tokio::spawn(async move { crate::blob::forget_partial(&shared, &h).await });
+            }
             s.shared.notifier.notify(
                 "file/declined",
                 json!({"from": p.peer.id, "from-name": p.peer.name, "name": p.name}),
@@ -914,6 +917,21 @@ fn gc_guard(
         }
         Box::pin(async { ProtectOutcome::Continue })
     })
+}
+
+async fn clear_legacy_tags(blobs: &iroh_blobs::api::Store) {
+    use futures_lite::StreamExt;
+    let Ok(mut tags) = blobs.tags().list().await else { return };
+    let mut legacy = Vec::new();
+    while let Some(Ok(t)) = tags.next().await {
+        let name = t.name.to_string();
+        if !name.starts_with("xfer:") && !name.starts_with("partial:") {
+            legacy.push(t.name);
+        }
+    }
+    for name in legacy {
+        blobs.tags().delete(name).await.ok();
+    }
 }
 
 fn whoami() -> String {

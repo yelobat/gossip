@@ -271,9 +271,9 @@ pub fn safe_rel(rel: &str) -> Option<Vec<&str>> {
 /// only means its bytes are queued locally: on a slow link they keep landing
 /// for minutes, so wait as long as the push is still arriving, and give up
 /// after 30s only if no push for this blob is (or ever got) under way.
-pub async fn wait_complete(shared: &Shared, hash: &str, collection: bool) {
+pub async fn wait_complete(shared: &Shared, hash: &str, collection: bool) -> bool {
     let Ok(hash) = hash.parse::<Hash>() else {
-        return;
+        return false;
     };
     let content = if collection {
         HashAndFormat::hash_seq(hash)
@@ -285,7 +285,7 @@ pub async fn wait_complete(shared: &Shared, hash: &str, collection: bool) {
         match shared.blobs.remote().local(content).await {
             Ok(info) if info.is_complete() => {
                 tracing::debug!(%hash, "blob complete locally");
-                return;
+                return true;
             }
             Ok(_) => {}
             Err(e) => tracing::debug!(%hash, "local check failed: {e}"),
@@ -294,7 +294,7 @@ pub async fn wait_complete(shared: &Shared, hash: &str, collection: bool) {
             idle_since = std::time::Instant::now();
         } else if idle_since.elapsed() > Duration::from_secs(30) {
             tracing::debug!(%hash, "blob incomplete and nothing arriving; giving up");
-            return;
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
@@ -389,6 +389,8 @@ pub async fn received(
             failed += 1;
         }
     }
+    // The blob is complete and we've done what we can with it.
+    forget_partial(&shared, &hash).await;
     order.retain(|p| p.symlink_metadata().is_ok());
     if order.is_empty() {
         return warn(format!("nothing from {} ({name}) could be saved", peer.name));
@@ -449,6 +451,23 @@ pub fn spawn_push_pins(
             let pin = shared.blobs.tags().temp_tag(content).await.ok();
             shared.pushes_in_flight.fetch_add(1, Ordering::SeqCst);
             let hash = req.hash;
+            // Keep the partial across restarts so the sender can resume it,
+            // owned by this pusher only if we held nothing of it before (so
+            // a contact can't push-request a hash and ask what we have).
+            let pusher = shared.blob_conns.lock().unwrap().get(&msg.inner.connection_id).cloned();
+            let held_nothing = shared
+                .blobs
+                .remote()
+                .local(content)
+                .await
+                .is_ok_and(|i| i.local_bytes() == 0);
+            if let (Some(pusher), true) = (pusher, held_nothing) {
+                let key = partial_key(&hash);
+                if shared.blobs.tags().set(&key, content).await.is_ok() {
+                    let record = json!({"peer": pusher, "started": crate::state::now_ts()});
+                    shared.store.lock().unwrap().meta_set(&key, &record.to_string());
+                }
+            }
             *shared.landing.lock().unwrap().entry(hash).or_insert(0) += 1;
             let mut updates = msg.rx;
             let shared2 = shared.clone();
@@ -473,6 +492,88 @@ pub fn spawn_push_pins(
     });
 }
 
+/// What a resuming sender is told it still needs to send.
+#[derive(Debug, PartialEq)]
+pub enum NeedAnswer {
+    Nothing,
+    Everything,
+    Ranges(ChunkRangesSeq),
+}
+
+/// `saved`: this transfer (peer + seq) was already saved. `owner`: the peer
+/// that started our partial copy of the blob, if one exists. `missing`: what
+/// that partial lacks (only computed when the asker owns it). Anyone else
+/// gets "everything", so a contact can't learn what we hold.
+pub fn answer_need(
+    saved: bool,
+    owner: Option<&str>,
+    asker: &str,
+    missing: Option<ChunkRangesSeq>,
+) -> NeedAnswer {
+    if saved {
+        return NeedAnswer::Nothing;
+    }
+    match (owner, missing) {
+        (Some(o), Some(r)) if o == asker => NeedAnswer::Ranges(r),
+        _ => NeedAnswer::Everything,
+    }
+}
+
+/// Tag name and meta key for a receiver's partial copy of `hash`.
+pub fn partial_key(hash: &Hash) -> String {
+    format!("partial:{hash}")
+}
+
+fn content(hash: Hash, collection: bool) -> HashAndFormat {
+    if collection {
+        HashAndFormat::hash_seq(hash)
+    } else {
+        HashAndFormat::raw(hash)
+    }
+}
+
+/// Everything, in the request shape for this format.
+pub fn all_ranges(collection: bool) -> ChunkRangesSeq {
+    if collection {
+        ChunkRangesSeq::all()
+    } else {
+        ChunkRangesSeq::root()
+    }
+}
+
+/// Answer a resuming sender's `Need`.
+pub async fn need_reply(shared: &Shared, peer: &PeerInfo, hash: &str, collection: bool, seq: u64) -> ChunkRangesSeq {
+    let Ok(h) = hash.parse::<Hash>() else {
+        return all_ranges(collection);
+    };
+    let (saved, owner) = {
+        let store = shared.store.lock().unwrap();
+        let saved = store.meta_get(&recv_key(&peer.id, Some(seq), "")).is_some();
+        let owner = store
+            .meta_get(&partial_key(&h))
+            .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
+            .and_then(|v| v["peer"].as_str().map(String::from));
+        (saved, owner)
+    };
+    let missing = if owner.as_deref() == Some(peer.id.as_str()) {
+        shared.blobs.remote().local(content(h, collection)).await.ok().map(|i| i.missing().ranges)
+    } else {
+        None
+    };
+    match answer_need(saved, owner.as_deref(), &peer.id, missing) {
+        NeedAnswer::Nothing => ChunkRangesSeq::empty(),
+        NeedAnswer::Everything => all_ranges(collection),
+        NeedAnswer::Ranges(r) => r,
+    }
+}
+
+/// Drop our record and pin of a partial (saved, declined, or expired).
+pub async fn forget_partial(shared: &Shared, hash: &Hash) {
+    let key = partial_key(hash);
+    shared.store.lock().unwrap().meta_del(&key);
+    shared.blobs.tags().delete(&key).await.ok();
+}
+
 pub fn file_key(dir: &str, peer_id: &str, tail: &str) -> String {
     format!("file:{dir}:{peer_id}:{tail}")
 }
@@ -487,6 +588,30 @@ pub fn recv_key(peer_id: &str, seq: Option<u64>, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn need_for_saved_file_is_nothing() {
+        assert_eq!(answer_need(true, None, "a", None), NeedAnswer::Nothing);
+    }
+
+    #[test]
+    fn need_for_own_partial_returns_its_ranges() {
+        let r = ChunkRangesSeq::root();
+        assert_eq!(answer_need(false, Some("a"), "a", Some(r.clone())), NeedAnswer::Ranges(r));
+    }
+
+    #[test]
+    fn need_for_someone_elses_partial_reveals_nothing() {
+        assert_eq!(
+            answer_need(false, Some("b"), "a", Some(ChunkRangesSeq::root())),
+            NeedAnswer::Everything
+        );
+    }
+
+    #[test]
+    fn need_without_a_partial_is_everything() {
+        assert_eq!(answer_need(false, None, "a", None), NeedAnswer::Everything);
+    }
 
     #[test]
     fn plan_names_collisions_and_paths() {

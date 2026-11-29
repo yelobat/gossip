@@ -26,6 +26,17 @@ pub enum WireMsg {
         entry: LogEntry,
     },
     End,
+    /// Sender → receiver, to resume a transfer: which pieces of this blob
+    /// do you still need? `seq` is the transfer's chat log seq.
+    Need {
+        hash: String,
+        collection: bool,
+        seq: u64,
+    },
+    /// Receiver → sender: the missing pieces (`encode_ranges`).
+    Missing {
+        ranges: String,
+    },
     Ack {
         upto: u64,
     },
@@ -68,6 +79,14 @@ pub struct PeerInfo {
     pub id: String,
     pub name: String,
     pub master: [u8; 32],
+}
+
+pub fn encode_ranges(r: &iroh_blobs::protocol::ChunkRangesSeq) -> String {
+    serde_json::to_string(r).unwrap_or_default()
+}
+
+pub fn decode_ranges(s: &str) -> Option<iroh_blobs::protocol::ChunkRangesSeq> {
+    serde_json::from_str(s).ok()
 }
 
 pub async fn write_msg<W: AsyncWriteExt + Unpin>(w: &mut W, msg: &WireMsg) -> std::io::Result<()> {
@@ -165,12 +184,36 @@ async fn serve_first<W, R>(
             let upto = receive_entries(shared, peer, recv).await;
             write_msg(send, &WireMsg::Ack { upto }).await.ok();
         }
+        Some(WireMsg::Need { hash, collection, seq }) => {
+            let ranges = crate::blob::need_reply(shared, peer, &hash, collection, seq).await;
+            let msg = WireMsg::Missing { ranges: encode_ranges(&ranges) };
+            if write_msg(send, &msg).await.is_ok() {
+                write_msg(send, &WireMsg::End).await.ok();
+            }
+        }
         Some(
             WireMsg::Blob { hash, name, size, seq } | WireMsg::Files { hash, name, size, seq },
         ) => {
+            // Already saved (a resumed announce whose first `End` was lost):
+            // confirm again without saving a second copy.
+            let saved = seq.is_some()
+                && shared
+                    .store
+                    .lock()
+                    .unwrap()
+                    .meta_get(&crate::blob::recv_key(&peer.id, seq, &name))
+                    .is_some();
+            if saved {
+                write_msg(send, &WireMsg::End).await.ok();
+                return;
+            }
             // Rejecting drops the pin, so GC reclaims the pushed bytes.
             let pin = shared.pin(&hash, collection).await;
-            crate::blob::wait_complete(shared, &hash, collection).await;
+            // `End` means "complete here": otherwise close without it, and
+            // the sender resumes the transfer later.
+            if !crate::blob::wait_complete(shared, &hash, collection).await {
+                return;
+            }
             match shared.file_decision(&peer.id) {
                 FileDecision::Accept => {
                     crate::blob::received(
@@ -185,10 +228,15 @@ async fn serve_first<W, R>(
                     )
                     .await
                 }
-                FileDecision::Reject => shared.notifier.notify(
-                    "file/declined",
-                    json!({"from": peer.id, "from-name": peer.name, "name": name}),
-                ),
+                FileDecision::Reject => {
+                    if let Ok(h) = hash.parse() {
+                        crate::blob::forget_partial(shared, &h).await;
+                    }
+                    shared.notifier.notify(
+                        "file/declined",
+                        json!({"from": peer.id, "from-name": peer.name, "name": name}),
+                    )
+                }
                 FileDecision::Ask => {
                     let id = format!("f{}", hex_id());
                     shared.pending_files.lock().unwrap().insert(
@@ -442,5 +490,18 @@ fn handle_ack(shared: &Arc<Shared>, peer: &PeerInfo, upto: u64) {
             "msg/delivered",
             json!({"msg-id": msg_id(seq), "to": peer.id, "ts": now_ts()}),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh_blobs::protocol::ChunkRangesSeq;
+
+    #[test]
+    fn ranges_encoding_roundtrips() {
+        for r in [ChunkRangesSeq::root(), ChunkRangesSeq::all(), ChunkRangesSeq::empty()] {
+            assert_eq!(decode_ranges(&encode_ranges(&r)), Some(r));
+        }
     }
 }

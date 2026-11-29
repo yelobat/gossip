@@ -33,6 +33,9 @@ pub struct Shared {
     /// Incoming pushes still transferring, per blob: an announce waits for
     /// these instead of a fixed timeout (slow links take minutes).
     pub landing: Mutex<HashMap<iroh_blobs::Hash, usize>>,
+    /// Blobs-protocol connections being served → the contact on the other
+    /// end (iroh-blobs events only carry the connection's stable id).
+    pub blob_conns: Mutex<HashMap<u64, String>>,
     /// Incoming pushes still transferring; GC waits while this is non-zero.
     pub pushes_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub transfers: Mutex<Vec<Transfer>>,

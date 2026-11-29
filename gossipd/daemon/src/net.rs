@@ -86,7 +86,10 @@ pub fn spawn_accept_loop(shared: Arc<Shared>) {
                         *shared.inbound_seen.lock().unwrap() = true;
                         if conn.alpn() == iroh_blobs::protocol::ALPN {
                             use iroh::protocol::ProtocolHandler;
+                            let id = conn.stable_id() as u64;
+                            shared.blob_conns.lock().unwrap().insert(id, c.id.clone());
                             shared.blobs_proto.accept(conn).await.ok();
+                            shared.blob_conns.lock().unwrap().remove(&id);
                         } else {
                             let tx = ensure_peer(&shared, &c.id);
                             tx.send(PeerCmd::Inbound(conn)).ok();
