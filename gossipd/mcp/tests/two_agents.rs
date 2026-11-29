@@ -670,3 +670,20 @@ fn returning_agent_gets_queued_messages_promptly() {
     let b2 = Agent::spawn("b", &dir, port);
     assert_eq!(b2.next_channel(Duration::from_secs(6))["content"], "welcome back");
 }
+
+#[test]
+fn transport_flags_ignored_by_a_running_daemon_are_warned_about() {
+    let (_a, b, _) = paired("flagwarn");
+    let out = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+        .args(["--print-ticket", "--name", "b", "--relay", "https://relay.example", "--tor", "--data-dir"])
+        .arg(&b.dir)
+        .env("GOSSIPD", gossipd_bin())
+        .env("GOSSIPD_NO_DISCOVERY", "1")
+        .env("GOSSIPD_BIND", format!("127.0.0.1:{}", b.port))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("already running") && err.contains("relay") && err.contains("tor"), "{err}");
+}

@@ -50,6 +50,10 @@ case) or id. Pushed messages also stay in the inbox, marked `pushed: true`.
 | `--advertise <addr>` (repeat) | `GOSSIP_AGENT_ADVERTISE` (comma-separated) | none |
 | | `GOSSIPD` | `gossipd` |
 
+Transport settings belong to the agent's running daemon: a second session
+(or `--print-ticket`) started with different flags while one is up gets a
+warning, and the new settings apply once every session has exited.
+
 `GOSSIP_DATA_DIR` (your own profile, used by the TUI) is deliberately
 ignored, and gossip-mcp refuses to run in your own profile's directory: an
 agent never runs as you.

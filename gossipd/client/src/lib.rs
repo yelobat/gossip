@@ -178,8 +178,6 @@ impl Drop for Client {
     }
 }
 
-/// Unpack a profile archive into `data_dir` (identity keys + database), before
-/// any daemon opens it. Returns the profile's node id.
 /// The human's default gossip profile directory (TUI, bevy, agents' parent).
 pub fn default_data_dir() -> String {
     if cfg!(windows) {
@@ -196,6 +194,8 @@ pub fn default_data_dir() -> String {
     format!("{home}/.local/share/gossip")
 }
 
+/// Unpack a profile archive into `data_dir` (identity keys + database), before
+/// any daemon opens it. Returns the profile's node id.
 pub fn import_profile(archive_path: &str, data_dir: &str) -> Result<String, String> {
     let bytes = std::fs::read(archive_path)
         .map_err(|e| format!("cannot read {archive_path}: {e}"))?;

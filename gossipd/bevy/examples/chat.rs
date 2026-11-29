@@ -73,6 +73,12 @@ fn print_events(mut events: MessageReader<GossipEvent>, mut peer: ResMut<LastPee
             GossipEvent::FileDeclined { from_name, name, .. } => {
                 println!("   declined file {name} from {from_name}")
             }
+            GossipEvent::FileReceived { from_name, name, path, .. } => {
+                println!("   saved {name} from {from_name} to {path}")
+            }
+            GossipEvent::TransferFailed { name, to, error, .. } => {
+                println!("   ! sending {name} to {to} failed: {error}")
+            }
             GossipEvent::ContactAdded { id, name } => {
                 println!("   added contact {name}");
                 peer.0 = Some(id.clone());

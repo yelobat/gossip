@@ -40,10 +40,35 @@ fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>), String> {
         "init",
         json!({"data-dir": cfg.data_dir, "display-name": cfg.name, "transport": cfg.transport_json()}),
     )?;
-    client.request("identity/setName", json!({"name": cfg.name}))?;
     // No human sits beside the agent to answer offers; senders are mutual contacts.
     client.request("config/setFilePolicy", json!({"default": "accept"}))?;
+    warn_ignored_transport(cfg, &client);
     Ok((client, notes))
+}
+
+/// `init` on a daemon that is already up keeps its transport, so flags given
+/// to a later session would silently do nothing. Say so.
+fn warn_ignored_transport(cfg: &Config, client: &Client) {
+    let Ok(st) = client.request("status", json!({})) else { return };
+    let mut differ = Vec::new();
+    let relays_on = !st["relay"].as_str().unwrap_or("").starts_with("disabled");
+    if relays_on != !cfg.relays.is_empty() {
+        differ.push("relay");
+    }
+    if (st["tor"] != "off") != cfg.tor {
+        differ.push("tor");
+    }
+    if st["advertised-addrs"] != json!(cfg.advertise) {
+        differ.push("advertise");
+    }
+    if !differ.is_empty() {
+        eprintln!(
+            "gossip-mcp: this agent's daemon is already running with different {} settings; \
+             they apply once every session of {} has exited",
+            differ.join("/"),
+            cfg.name
+        );
+    }
 }
 
 fn now() -> f64 {
@@ -160,14 +185,11 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, out: Out)
 /// `--print-ticket`: bring the identity up and print its ticket. The daemon
 /// stops by itself once nothing else is attached.
 fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>) {
-    // A daemon that was already up bootstrapped Tor long ago and won't
-    // announce it again, so ask first.
-    let tor_ready = || {
-        client.request("status", json!({})).ok().is_some_and(|s| {
-            s["tor"].as_str().is_some_and(|t| t != "off" && t != "bootstrapping")
-        })
-    };
-    if cfg.tor && !tor_ready() {
+    // Wait only while this daemon's Tor is actually bootstrapping: one that
+    // was already up either finished long ago (and won't announce it again)
+    // or runs without Tor (already warned about in `start`).
+    let tor_state = client.request("status", json!({})).map(|s| s["tor"].clone()).unwrap_or_default();
+    if cfg.tor && tor_state == "bootstrapping" {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
             let left = end.saturating_duration_since(std::time::Instant::now());
