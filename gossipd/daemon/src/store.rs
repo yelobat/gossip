@@ -21,6 +21,21 @@ pub struct QueueRow {
     pub next_at: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransferRow {
+    pub id: String,
+    pub contact_id: String,
+    pub name: String,
+    pub files: u64,
+    pub size: u64,
+    pub hash: String,
+    pub collection: bool,
+    pub seq: u64,
+    pub started: f64,
+    pub state: String,
+    pub error: Option<String>,
+}
+
 pub struct DocRow {
     pub id: String,
     pub name: String,
@@ -71,7 +86,19 @@ impl Store {
                seq INTEGER PRIMARY KEY AUTOINCREMENT,
                doc_id TEXT NOT NULL,
                bytes BLOB NOT NULL);
-             CREATE INDEX IF NOT EXISTS doc_updates_doc ON doc_updates(doc_id);",
+             CREATE INDEX IF NOT EXISTS doc_updates_doc ON doc_updates(doc_id);
+             CREATE TABLE IF NOT EXISTS transfers(
+               id TEXT PRIMARY KEY,
+               contact_id TEXT NOT NULL,
+               name TEXT NOT NULL,
+               files INTEGER NOT NULL,
+               size INTEGER NOT NULL,
+               hash TEXT NOT NULL,
+               collection INTEGER NOT NULL,
+               seq INTEGER NOT NULL,
+               started REAL NOT NULL,
+               state TEXT NOT NULL,
+               error TEXT);",
         )?;
 
         let _ = conn.execute("ALTER TABLE contacts ADD COLUMN onion TEXT", []);
@@ -97,6 +124,77 @@ impl Store {
         self.conn
             .execute("DELETE FROM meta WHERE key = ?1", params![key])
             .ok();
+    }
+
+    pub fn meta_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1")
+            .expect("meta prefix query");
+        stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// A file transfer we're sending; survives restarts until done or given up.
+    pub fn transfer_insert(&self, t: &TransferRow) {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO transfers
+                 (id, contact_id, name, files, size, hash, collection, seq, started, state, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    t.id, t.contact_id, t.name, t.files as i64, t.size as i64, t.hash,
+                    t.collection, t.seq as i64, t.started, t.state, t.error
+                ],
+            )
+            .expect("transfer write");
+    }
+
+    pub fn transfer_set_state(&self, id: &str, state: &str, error: Option<&str>) {
+        self.conn
+            .execute(
+                "UPDATE transfers SET state = ?2, error = ?3 WHERE id = ?1",
+                params![id, state, error],
+            )
+            .expect("transfer update");
+    }
+
+    pub fn transfers(&self) -> Vec<TransferRow> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, contact_id, name, files, size, hash, collection, seq, started, state, error
+                 FROM transfers ORDER BY started, id",
+            )
+            .expect("transfers query");
+        stmt.query_map([], |r| {
+            Ok(TransferRow {
+                id: r.get(0)?,
+                contact_id: r.get(1)?,
+                name: r.get(2)?,
+                files: r.get::<_, i64>(3)? as u64,
+                size: r.get::<_, i64>(4)? as u64,
+                hash: r.get(5)?,
+                collection: r.get(6)?,
+                seq: r.get::<_, i64>(7)? as u64,
+                started: r.get(8)?,
+                state: r.get(9)?,
+                error: r.get(10)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// Forget finished (done/failed) transfers started before `finished_before`.
+    pub fn transfer_prune(&self, finished_before: f64) -> usize {
+        self.conn
+            .execute(
+                "DELETE FROM transfers WHERE state IN ('done', 'failed') AND started < ?1",
+                params![finished_before],
+            )
+            .unwrap_or(0)
     }
 
     pub fn meta_set(&self, key: &str, value: &str) {
@@ -460,6 +558,60 @@ mod tests {
         assert_eq!(s.queued().len(), 3);
         assert_eq!(s.dequeue_up_to(&peer, 2), vec![1, 2]);
         assert_eq!(s.queued().len(), 1);
+    }
+
+    fn row(id: &str, state: &str, started: f64) -> TransferRow {
+        TransferRow {
+            id: id.into(),
+            contact_id: "gsp1-c".into(),
+            name: "f.bin".into(),
+            files: 1,
+            size: 10,
+            hash: "abc".into(),
+            collection: false,
+            seq: 7,
+            started,
+            state: state.into(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn transfer_rows_roundtrip_and_update() {
+        let dir = tempdir();
+        let s = Store::open(&dir).unwrap();
+        let t = row("t1", "waiting", 1.5);
+        s.transfer_insert(&t);
+        assert_eq!(s.transfers(), vec![t.clone()]);
+        s.transfer_set_state("t1", "failed", Some("x"));
+        let got = &s.transfers()[0];
+        assert_eq!((got.state.as_str(), got.error.as_deref()), ("failed", Some("x")));
+        drop(s);
+        let again = Store::open(&dir).unwrap();
+        assert_eq!(again.transfers()[0].state, "failed");
+    }
+
+    #[test]
+    fn transfer_prune_drops_only_old_finished() {
+        let s = store();
+        s.transfer_insert(&row("a", "done", 10.0));
+        s.transfer_insert(&row("b", "failed", 20.0));
+        s.transfer_insert(&row("c", "waiting", 5.0));
+        s.transfer_insert(&row("d", "done", 100.0));
+        assert_eq!(s.transfer_prune(50.0), 2);
+        let ids: Vec<_> = s.transfers().into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["c", "d"]);
+    }
+
+    #[test]
+    fn meta_with_prefix_lists_matching_keys() {
+        let s = store();
+        s.meta_set("partial:aa", "1");
+        s.meta_set("partial:bb", "2");
+        s.meta_set("other", "3");
+        let mut got = s.meta_with_prefix("partial:");
+        got.sort();
+        assert_eq!(got, vec![("partial:aa".into(), "1".into()), ("partial:bb".into(), "2".into())]);
     }
 
     #[test]
