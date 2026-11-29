@@ -33,6 +33,8 @@ pub struct Shared {
     /// Incoming pushes still transferring; GC waits while this is non-zero.
     pub pushes_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub transfers: Mutex<Vec<Transfer>>,
+    /// Peers with a push running; the flag asks it to run once more.
+    pub pushing: Mutex<HashMap<String, bool>>,
     pub tor: Mutex<Option<std::sync::Arc<crate::tor::TorState>>>,
     pub docs: Mutex<crate::docs::Docs>,
 }

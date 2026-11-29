@@ -4,6 +4,7 @@
 mod config;
 mod inbox;
 mod mcp;
+mod seen;
 mod tools;
 
 use std::sync::mpsc::Receiver;
@@ -15,6 +16,7 @@ use serde_json::json;
 use crate::config::Config;
 use crate::inbox::{cap, Entry, Inbox};
 use crate::mcp::Out;
+use crate::seen::{seq_of, Seen};
 use crate::tools::Ctx;
 
 fn fatal(msg: &str) -> ! {
@@ -22,19 +24,18 @@ fn fatal(msg: &str) -> ! {
     std::process::exit(1);
 }
 
-/// Reach (or start) this agent's daemon and bring its session up. The flag
-/// says whether the daemon was already running (another session owns it).
-fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>, bool), String> {
+/// How long the agent's daemon outlives its last session (so a restart can
+/// reattach) before it shuts down and the agent shows offline.
+const IDLE_EXIT_MS: &str = "1500";
+
+/// Reach (or start) this agent's daemon and bring its session up. The daemon
+/// stops by itself once no session is attached (GOSSIPD_IDLE_EXIT_MS), so no
+/// session ever has to decide whether it may stop a daemon others use.
+fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>), String> {
     std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("cannot create {}: {e}", cfg.data_dir))?;
     let control = format!("{}/gossip.port", cfg.data_dir);
-    let (attached, (client, notes)) = match Client::connect(&control) {
-        Ok(c) => (true, c),
-        Err(_) => (
-            false,
-            Client::connect_or_spawn(&control, &cfg.daemon_cmd)
-                .map_err(|e| format!("cannot reach or start daemon {:?}: {e}", cfg.daemon_cmd[0]))?,
-        ),
-    };
+    let (client, notes) = Client::connect_or_spawn(&control, &cfg.daemon_cmd)
+        .map_err(|e| format!("cannot reach or start daemon {:?}: {e}", cfg.daemon_cmd[0]))?;
     client.request(
         "init",
         json!({"data-dir": cfg.data_dir, "display-name": cfg.name, "transport": cfg.transport_json()}),
@@ -42,7 +43,7 @@ fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>, bool), String>
     client.request("identity/setName", json!({"name": cfg.name}))?;
     // No human sits beside the agent to answer offers; senders are mutual contacts.
     client.request("config/setFilePolicy", json!({"default": "accept"}))?;
-    Ok((client, notes, attached))
+    Ok((client, notes))
 }
 
 fn now() -> f64 {
@@ -52,25 +53,77 @@ fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Show a message to the session: inbox now, channel push now or later.
+fn chat_entry(from: String, from_id: String, msg_id: &str, body: &str, ts: f64) -> Entry {
+    Entry {
+        // Daemon ids repeat across contacts (per-pair sequence numbers).
+        msg_id: Some(format!("{from_id}/{msg_id}")),
+        from,
+        from_id,
+        text: cap(body),
+        ts,
+        files: vec![],
+        pushed: true,
+    }
+}
+
+fn push_channel(out: &Out, e: &Entry) {
+    let id = e.msg_id.clone().unwrap_or_default();
+    if e.files.is_empty() {
+        out.channel(&e.text, &[("from", &e.from), ("from_id", &e.from_id), ("msg_id", &id)]);
+    } else {
+        out.channel(
+            &format!("sent you files: {}", e.files.join(", ")),
+            &[("from", &e.from), ("from_id", &e.from_id), ("kind", "files")],
+        );
+    }
+}
+
+/// Chat messages from contacts newer than what `seen` recorded, oldest
+/// first, marking them seen. A brand-new agent records the current state
+/// instead of replaying old history.
+fn catch_up(ctx: &Ctx, seen: &Seen) -> Vec<Entry> {
+    let fresh = !seen.known();
+    let contacts = ctx.client.request("contact/list", json!({})).unwrap_or_default();
+    let mut backlog = Vec::new();
+    for c in contacts.as_array().into_iter().flatten() {
+        let (id, name) = (c["id"].as_str().unwrap_or_default(), c["name"].as_str().unwrap_or_default());
+        let history = ctx
+            .client
+            .request("msg/history", json!({"peer-id": id, "limit": 1000}))
+            .unwrap_or_default();
+        for m in history.as_array().into_iter().flatten() {
+            let msg_id = m["id"].as_str().unwrap_or_default();
+            if m["from"] != id || m["kind"] != "chat" {
+                continue;
+            }
+            let Some(seq) = seq_of(msg_id) else { continue };
+            if seen.mark(id, seq) && !fresh {
+                let body = m["body"].as_str().unwrap_or_default();
+                backlog.push(chat_entry(name.into(), id.into(), msg_id, body, m["ts"].as_f64().unwrap_or(0.0)));
+            }
+        }
+    }
+    seen.touch();
+    backlog
+}
+
 /// Daemon notifications → inbox entries + channel pushes.
-fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, out: Out) {
+fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, out: Out) {
     for n in notes {
         let p = &n.params;
         let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
         let (from, from_id) = (s("from-name"), s("from"));
         match n.method.as_str() {
             "msg/received" if p["kind"] == "chat" => {
-                let (msg_id, text) = (s("id"), cap(&s("body")));
-                out.channel(&text, &[("from", &from), ("from_id", &from_id), ("msg_id", &msg_id)]);
-                ctx.inbox.push(Entry {
-                    msg_id: Some(msg_id),
-                    from,
-                    from_id,
-                    text,
-                    ts: p["ts"].as_f64().unwrap_or(0.0),
-                    files: vec![],
-                    pushed: true,
-                });
+                let msg_id = s("id");
+                // Skip what catch-up already delivered.
+                if seq_of(&msg_id).is_some_and(|seq| !seen.mark(&from_id, seq)) {
+                    continue;
+                }
+                let e = chat_entry(from, from_id, &msg_id, &s("body"), p["ts"].as_f64().unwrap_or(0.0));
+                push_channel(&out, &e);
+                ctx.inbox.push(e);
             }
             "file/received" => {
                 let files: Vec<String> = p["paths"]
@@ -79,60 +132,56 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, out: Out) {
                     .flatten()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect();
-                out.channel(
-                    &format!("sent you files: {}", files.join(", ")),
-                    &[("from", &from), ("from_id", &from_id), ("kind", "files")],
-                );
-                ctx.inbox.push(Entry {
+                let names: Vec<String> = files
+                    .iter()
+                    .map(|f| std::path::Path::new(f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into()))
+                    .collect();
+                let e = Entry {
                     msg_id: None,
                     from,
                     from_id,
-                    text: format!("sent you files: {}", s("name")),
+                    text: format!("sent you files: {}", names.join(", ")),
                     ts: now(),
                     files,
                     pushed: true,
-                });
+                };
+                push_channel(&out, &e);
+                ctx.inbox.push(e);
             }
             _ => {}
         }
     }
-    // The daemon went away (crashed, or another session on this data-dir
-    // shut it down). Every later request would hang, so end the session.
+    // The daemon went away (crashed or was killed). Every later request
+    // would hang, so end the session.
     eprintln!("gossip-mcp: daemon exited; ending this session");
     std::process::exit(1);
 }
 
-/// `--print-ticket`: bring the identity up, print its ticket, and stop the
-/// daemon again unless a running session owns it.
-fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>, attached: bool) {
-    let stop = || {
-        if !attached {
-            let _ = client.request("shutdown", json!({}));
-        }
+/// `--print-ticket`: bring the identity up and print its ticket. The daemon
+/// stops by itself once nothing else is attached.
+fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>) {
+    // A daemon that was already up bootstrapped Tor long ago and won't
+    // announce it again, so ask first.
+    let tor_ready = || {
+        client.request("status", json!({})).ok().is_some_and(|s| {
+            s["tor"].as_str().is_some_and(|t| t != "off" && t != "bootstrapping")
+        })
     };
-    // A running daemon bootstrapped Tor long ago and won't announce it again.
-    if cfg.tor && !attached {
-        // The ticket only carries the onion address once Tor is ready.
+    if cfg.tor && !tor_ready() {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
             let left = end.saturating_duration_since(std::time::Instant::now());
             match notes.recv_timeout(left) {
                 Ok(n) if n.method == "tor/status" && n.params["state"] == "done" => break,
                 Ok(n) if n.method == "tor/status" && n.params["state"] == "failed" => {
-                    stop();
-                    fatal("tor failed to bootstrap");
+                    fatal("tor failed to bootstrap")
                 }
                 Ok(_) => {}
-                Err(_) => {
-                    stop();
-                    fatal("tor did not bootstrap within 120s");
-                }
+                Err(_) => fatal("tor did not bootstrap within 120s"),
             }
         }
     }
-    let ticket = client.request("contact/makeTicket", json!({}));
-    stop();
-    match ticket {
+    match client.request("contact/makeTicket", json!({})) {
         Ok(t) => println!("{}", t["ticket"].as_str().unwrap_or_default()),
         Err(e) => fatal(&e),
     }
@@ -141,28 +190,43 @@ fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>, a
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = config::parse(&args, &|k| std::env::var(k).ok()).unwrap_or_else(|e| fatal(&e));
-    let (client, notes, attached) = start(&cfg).unwrap_or_else(|e| fatal(&e));
+    if std::env::var_os("GOSSIPD_IDLE_EXIT_MS").is_none() {
+        // Still single-threaded here; inherited by the daemon we may spawn.
+        std::env::set_var("GOSSIPD_IDLE_EXIT_MS", IDLE_EXIT_MS);
+    }
+    let (client, notes) = start(&cfg).unwrap_or_else(|e| fatal(&e));
     if cfg.print_ticket {
-        print_ticket(&cfg, &client, &notes, attached);
+        print_ticket(&cfg, &client, &notes);
         return;
     }
     let ctx = Arc::new(Ctx { client, inbox: Inbox::new() });
     let out = Out::new(Box::new(std::io::stdout()));
+    let seen = Arc::new(Seen::load(std::path::Path::new(&cfg.data_dir).join("mcp-seen.json")));
+    // Before the pump starts, so its duplicate check covers the backlog.
+    let backlog = catch_up(&ctx, &seen);
+    for e in &backlog {
+        // Not pushed yet: that waits for the client's `initialized`.
+        ctx.inbox.push(Entry { pushed: false, ..e.clone() });
+    }
     {
-        let (ctx, out) = (ctx.clone(), out.clone());
-        std::thread::spawn(move || pump(notes, ctx, out));
+        let (ctx, seen, out) = (ctx.clone(), seen.clone(), out.clone());
+        std::thread::spawn(move || pump(notes, ctx, seen, out));
     }
     let call_ctx = ctx.clone();
+    let (ready_out, ready_ctx) = (out.clone(), ctx.clone());
     mcp::serve(
         std::io::stdin().lock(),
         out,
         tools::tool_list(),
         Arc::new(move |name, args| tools::call(&call_ctx, name, args)),
+        Box::new(move || {
+            backlog.iter().for_each(|e| push_channel(&ready_out, e));
+            let ids: Vec<String> = backlog.iter().filter_map(|e| e.msg_id.clone()).collect();
+            ready_ctx.inbox.mark_pushed(&ids);
+        }),
     );
-    // stdin closed: the session is over, so the agent goes offline with it and
-    // peers queue for the next session. ponytail: no signal handling; MCP
-    // clients close stdin first, and a SIGKILLed session leaves the daemon up
-    // for the next session to attach to.
-    let _ = ctx.client.request("shutdown", json!({}));
+    // stdin closed: the session is over. Exiting drops our control
+    // connection; the daemon then goes offline by itself after the idle grace
+    // (the same happens if we're killed), and peers queue for the next session.
     std::process::exit(0); // even if a `wait` call is still blocked
 }

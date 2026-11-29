@@ -59,6 +59,12 @@ impl Daemon {
     /// where GC can never find them.
     pub async fn close(&self) {
         if let Some(s) = &self.session {
+            // Close peer links gracefully so contacts see us go offline now,
+            // not after the QUIC idle timeout (and queue instead of "sent").
+            let quiet = s.shared.endpoint.close();
+            if tokio::time::timeout(std::time::Duration::from_secs(3), quiet).await.is_err() {
+                tracing::warn!("endpoint did not close within 3s");
+            }
             let done = s.shared.blobs.shutdown();
             if tokio::time::timeout(std::time::Duration::from_secs(5), done).await.is_err() {
                 tracing::warn!("blob store did not shut down within 5s");
@@ -163,6 +169,11 @@ impl Daemon {
             }
             "status" => Ok(self.status()),
             "shutdown" => {
+                // Gone first, so a daemon starting meanwhile waits for our lock
+                // instead of trusting a control file nobody will answer.
+                if let Ok(control) = std::env::var("GOSSIPD_CONTROL") {
+                    std::fs::remove_file(control).ok();
+                }
                 origin.respond(id, json!({"ok": true}));
                 tracing::info!("shutdown");
                 self.close().await;
@@ -289,6 +300,7 @@ impl Daemon {
             pending_files: Mutex::new(Default::default()),
             pushes_in_flight,
             transfers: Mutex::new(Vec::new()),
+            pushing: Mutex::new(Default::default()),
             tor: Mutex::new(None),
             docs: Mutex::new(Default::default()),
         });

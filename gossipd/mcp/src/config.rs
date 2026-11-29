@@ -30,29 +30,34 @@ fn list(v: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether two directory paths name the same place: resolved through the
-/// filesystem (symlinks) when both exist, else by lexically removing `.`,
-/// `..` and repeated or trailing slashes from absolute forms.
+/// Whether two directory paths name the same place. Resolves the way the
+/// kernel will when we later create and use the dir: component by
+/// component, following symlinks as far as the path exists, so
+/// `<link-to-human>/missing/..` still lands on the human's dir.
 fn same_dir(a: &str, b: &str) -> bool {
+    resolve(a) == resolve(b)
+}
+
+fn resolve(p: &str) -> std::path::PathBuf {
     use std::path::{Component, Path, PathBuf};
-    if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        return x == y;
-    }
-    let lexical = |p: &str| {
-        let p = std::path::absolute(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p));
-        let mut out = PathBuf::new();
-        for c in p.components() {
-            match c {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    out.pop();
+    let abs = std::path::absolute(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p));
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out = std::fs::canonicalize(&out).unwrap_or(out);
+                out.pop();
+            }
+            other => {
+                out.push(other);
+                if let Ok(real) = std::fs::canonicalize(&out) {
+                    out = real;
                 }
-                other => out.push(other),
             }
         }
-        out
-    };
-    lexical(a) == lexical(b)
+    }
+    out
 }
 
 /// `env` is a lookup so tests don't touch the process environment.
@@ -60,7 +65,11 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
     let mut name = env("GOSSIP_AGENT_NAME").unwrap_or_else(|| "agent".into());
     let mut data_dir = env("GOSSIP_AGENT_DATA_DIR");
     let mut relays = list(env("GOSSIP_AGENT_RELAYS"));
-    let mut tor = env("GOSSIP_AGENT_TOR").is_some_and(|v| v == "1");
+    let mut tor = match env("GOSSIP_AGENT_TOR").map(|v| v.to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "false" | "no" | "off") => false,
+        Some("1" | "true" | "yes" | "on") => true,
+        Some(other) => return Err(format!("GOSSIP_AGENT_TOR={other:?}: use 1 or 0")),
+    };
     let mut advertise = list(env("GOSSIP_AGENT_ADVERTISE"));
     let mut print_ticket = false;
     let (mut flag_relays, mut flag_adv) = (Vec::new(), Vec::new());
@@ -185,6 +194,38 @@ mod tests {
             let args: Vec<String> = vec!["--data-dir".into(), spelled.clone()];
             assert!(parse(&args, &|_| None).is_err(), "{spelled} accepted");
         }
+    }
+
+    #[test]
+    fn refuses_symlink_to_human_dir_through_a_missing_component() {
+        let tmp = std::env::temp_dir().join(format!("gossip-mcp-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let human = tmp.join("human");
+        std::fs::create_dir_all(&human).unwrap();
+        let link = tmp.join("link");
+        std::os::unix::fs::symlink(&human, &link).unwrap();
+        let h = human.to_string_lossy().to_string();
+        let env = move |k: &str| (k == "GOSSIP_DATA_DIR").then(|| h.clone());
+        for spelled in [link.clone(), link.join("agents/.."), link.join("missing/../.")] {
+            let args = vec!["--data-dir".to_string(), spelled.to_string_lossy().into()];
+            assert!(parse(&args, &env).is_err(), "{} accepted", spelled.display());
+        }
+        let fine = vec!["--data-dir".to_string(), link.join("agents/bot").to_string_lossy().into()];
+        assert!(parse(&fine, &env).is_ok());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn tor_env_accepts_common_truthy_words_and_rejects_junk() {
+        for yes in ["1", "true", "yes", "on", "YES"] {
+            let c = parse(&[], &|k| (k == "GOSSIP_AGENT_TOR").then(|| yes.to_string())).unwrap();
+            assert!(c.tor, "{yes}");
+        }
+        for no in ["0", "false", "no", "off", ""] {
+            let c = parse(&[], &|k| (k == "GOSSIP_AGENT_TOR").then(|| no.to_string())).unwrap();
+            assert!(!c.tor, "{no}");
+        }
+        assert!(parse(&[], &|k| (k == "GOSSIP_AGENT_TOR").then(|| "banana".to_string())).is_err());
     }
 
     #[test]

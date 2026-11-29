@@ -52,7 +52,13 @@ impl Client {
         let auth = encode_frame(json!({"auth": token}).to_string().as_bytes());
         stream.write_all(&auth)?;
         stream.flush()?;
-        Ok(Self::from_io(reader, Box::new(stream), None))
+        let (client, notes) = Self::from_io(reader, Box::new(stream), None);
+        // A TCP accept proves nothing: a stale control file may point at a
+        // port some other program (or another profile's daemon) now owns.
+        client
+            .request_timeout("identity/get", json!({}), Duration::from_secs(2))
+            .map_err(|e| std::io::Error::other(format!("no gossipd answering on port {port}: {e}")))?;
+        Ok((client, notes))
     }
 
     /// Attach to the shared daemon for this profile, starting it as a background
@@ -64,20 +70,45 @@ impl Client {
         if let Ok(c) = Self::connect(control_file) {
             return Ok(c);
         }
-        Command::new(&command[0])
+        let mut child = Command::new(&command[0])
             .args(&command[1..])
             .env("GOSSIPD_CONTROL", control_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()?;
-        for _ in 0..100 {
+        // Up to 15s: a previous daemon for this profile may still be shutting
+        // down, and ours waits for its lock before it listens.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut exited = None;
+        loop {
             if let Ok(c) = Self::connect(control_file) {
+                std::thread::spawn(move || child.wait());
                 return Ok(c);
+            }
+            if exited.is_none() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    if !status.success() {
+                        return Err(std::io::Error::other(format!(
+                            "{} exited ({status}) before it was ready",
+                            command[0]
+                        )));
+                    }
+                    // exit 0: another daemon owns the profile; keep trying it.
+                    exited = Some(status);
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                if exited.is_none() {
+                    std::thread::spawn(move || child.wait());
+                }
+                return Err(std::io::Error::other(format!(
+                    "{} started but never answered on {control_file}",
+                    command[0]
+                )));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        Self::connect(control_file)
     }
 
     fn from_io(
@@ -101,6 +132,15 @@ impl Client {
     }
 
     pub fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_with(method, params, None)
+    }
+
+    /// Like `request`, giving up after `timeout`.
+    pub fn request_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_with(method, params, Some(timeout))
+    }
+
+    fn request_with(&self, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -116,8 +156,16 @@ impl Client {
                 .and_then(|_| writer.flush())
                 .map_err(|e| e.to_string())?;
         }
-        rx.recv()
-            .map_err(|_| "daemon closed connection".to_string())?
+        match timeout {
+            None => rx.recv().map_err(|_| "daemon closed connection".to_string())?,
+            Some(t) => {
+                let reply = rx.recv_timeout(t);
+                if reply.is_err() {
+                    self.pending.lock().unwrap().remove(&id);
+                }
+                reply.map_err(|_| format!("no reply to {method} within {t:?}"))?
+            }
+        }
     }
 }
 

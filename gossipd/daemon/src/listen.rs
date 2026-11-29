@@ -81,13 +81,7 @@ pub async fn serve_control(control_file: PathBuf, requests: Requests, notifier: 
             return tracing::error!("cannot create {}: {e}", parent.display());
         }
     }
-    let lock = match acquire_lock(&control_file.with_extension("lock")) {
-        Some(l) => l,
-        None => {
-            tracing::info!("another gossipd already owns this profile, exiting");
-            std::process::exit(0);
-        }
-    };
+    let lock = wait_for_lock(&control_file).await;
     let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
         Ok(l) => l,
         Err(e) => return tracing::error!("cannot bind control port: {e}"),
@@ -100,6 +94,7 @@ pub async fn serve_control(control_file: PathBuf, requests: Requests, notifier: 
     restrict(&control_file);
     tracing::info!(port, "listening for clients");
 
+    let idle = IdleExit::from_env(control_file.clone(), requests.clone(), notifier.clone());
     tokio::spawn(async move {
         let _lock = lock;
         loop {
@@ -111,6 +106,7 @@ pub async fn serve_control(control_file: PathBuf, requests: Requests, notifier: 
                         requests.clone(),
                         notifier.clone(),
                         token.clone(),
+                        idle.clone(),
                     ));
                 }
                 Err(e) => tracing::warn!("accept failed: {e}"),
@@ -119,12 +115,86 @@ pub async fn serve_control(control_file: PathBuf, requests: Requests, notifier: 
     });
 }
 
-async fn serve_conn(stream: TcpStream, requests: Requests, notifier: Notifier, token: Arc<String>) {
+/// Take the profile lock. If it's held but no control file exists, the owner
+/// is shutting down (it removes the file first): wait for it rather than
+/// leaving the client that started us with no daemon at all.
+async fn wait_for_lock(control_file: &Path) -> std::fs::File {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Some(l) = acquire_lock(&control_file.with_extension("lock")) {
+            return l;
+        }
+        if control_file.exists() || tokio::time::Instant::now() > deadline {
+            tracing::info!("another gossipd already owns this profile, exiting");
+            std::process::exit(0);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// `GOSSIPD_IDLE_EXIT_MS=<ms>` (set by gossip-mcp): once the last control
+/// client disconnects and none reconnects within that grace, remove the
+/// control file and shut down. Ties an agent's presence to its sessions,
+/// however they end (even SIGKILL). Off for Emacs/TUI.
+#[derive(Clone)]
+struct IdleExit {
+    grace: Option<std::time::Duration>,
+    clients: Arc<std::sync::atomic::AtomicUsize>,
+    control_file: PathBuf,
+    requests: Requests,
+    notifier: Notifier,
+}
+
+impl IdleExit {
+    fn from_env(control_file: PathBuf, requests: Requests, notifier: Notifier) -> Self {
+        let grace = std::env::var("GOSSIPD_IDLE_EXIT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(std::time::Duration::from_millis);
+        Self { grace, clients: Arc::default(), control_file, requests, notifier }
+    }
+
+    fn joined(&self) {
+        self.clients.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn left(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(grace) = self.grace else { return };
+        if self.clients.fetch_sub(1, SeqCst) != 1 {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            if me.clients.load(SeqCst) != 0 {
+                return; // someone came back
+            }
+            // ponytail: a client connecting in the instant between this check
+            // and exit loses the daemon and reports it; new starts after this
+            // point find no control file and wait for our lock instead.
+            std::fs::remove_file(&me.control_file).ok();
+            tracing::info!("last client gone, shutting down");
+            let (handle, _rx) = make_handle(&me.notifier);
+            let req = serde_json::json!({"jsonrpc": "2.0", "id": null, "method": "shutdown"});
+            me.requests.send((req, handle)).await.ok();
+        });
+    }
+}
+
+async fn serve_conn(
+    stream: TcpStream,
+    requests: Requests,
+    notifier: Notifier,
+    token: Arc<String>,
+    idle: IdleExit,
+) {
     let (mut read, mut write) = stream.into_split();
     let mut decoder = FrameDecoder::new();
     if !authenticate(&mut read, &mut decoder, &token).await {
         return;
     }
+    idle.joined();
 
     let (handle, mut rx) = make_handle(&notifier);
     tokio::spawn(async move {
@@ -158,6 +228,7 @@ async fn serve_conn(stream: TcpStream, requests: Requests, notifier: Notifier, t
     }
     let gone = serde_json::json!({"jsonrpc": "2.0", "method": "client/gone"});
     requests.send((gone, handle)).await.ok();
+    idle.left();
 }
 
 async fn authenticate<R>(read: &mut R, decoder: &mut FrameDecoder, token: &str) -> bool

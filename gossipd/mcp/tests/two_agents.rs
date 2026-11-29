@@ -48,6 +48,12 @@ pub struct Agent {
 
 impl Agent {
     pub fn spawn(name: &str, dir: &Path, port: u16) -> Self {
+        Self::spawn_opts(name, dir, port, true)
+    }
+
+    /// `initialized: false` mimics a client that never sends
+    /// notifications/initialized (so it never gets catch-up pushes).
+    pub fn spawn_opts(name: &str, dir: &Path, port: u16, initialized: bool) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
             .args(["--name", name, "--data-dir"])
             .arg(dir)
@@ -90,6 +96,12 @@ impl Agent {
         };
         let init = agent.request("initialize", json!({}), Duration::from_secs(30));
         assert!(init["result"]["capabilities"].is_object(), "{init}");
+        if initialized {
+            let mut stdin = agent.stdin.lock().unwrap();
+            let w = stdin.as_mut().unwrap();
+            w.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").unwrap();
+            w.flush().unwrap();
+        }
         agent
     }
 
@@ -165,6 +177,16 @@ impl Agent {
             assert!(Instant::now() < end, "{}: gossip-mcp did not exit", self.name);
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    pub fn alive(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    /// SIGKILL the session process (its daemon is left to fend for itself).
+    pub fn kill(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
     }
 
     pub fn wait_online(&self, contact: &str, online: bool) {
@@ -317,7 +339,9 @@ fn print_ticket_prints_and_stops() {
     let ticket = String::from_utf8(out.stdout).unwrap();
     let ticket = ticket.trim();
     assert!(!ticket.is_empty() && !ticket.contains(' '), "{ticket:?}");
-    assert!(daemon_gone(control_port(&dir)), "daemon still running after --print-ticket");
+    // The daemon removes its control file when it idles out.
+    let port_file = dir.join("gossip.port");
+    assert!(!port_file.exists() || daemon_gone(control_port(&dir)), "daemon still running after --print-ticket");
 }
 
 #[test]
@@ -348,13 +372,96 @@ fn missing_daemon_binary_fails_fast() {
 
 #[test]
 fn harness_exits_when_its_daemon_goes_away() {
-    // Two sessions on one data-dir share a daemon; the first to exit stops it.
-    let (_a, mut b, _) = paired("shared");
-    let mut b2 = Agent::spawn("b", &b.dir.clone(), b.port);
+    let (_a, mut b, _) = paired("daemondies");
+    let pid = daemon_pid(&b.dir);
+    Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+    let status = b.wait_exit(Duration::from_secs(15));
+    assert!(!status.success(), "session should report its daemon died");
+}
+
+#[test]
+fn shared_data_dir_stays_online_until_the_last_session_exits() {
+    let (a, mut b, _) = paired("shared");
+    let b2 = Agent::spawn("b", &b.dir.clone(), b.port);
     b.close_stdin();
     assert!(b.wait_exit(Duration::from_secs(15)).success());
-    let status = b2.wait_exit(Duration::from_secs(15));
-    assert!(!status.success(), "second session should report its daemon died");
+    std::thread::sleep(Duration::from_secs(3)); // past the idle grace
+    a.call("send", json!({"to": "b", "text": "for the survivor"}));
+    assert_eq!(b2.next_channel(Duration::from_secs(20))["content"], "for the survivor");
+}
+
+#[test]
+fn peer_sees_a_stopped_agent_offline_promptly() {
+    let (a, mut b, _) = paired("prompt");
+    b.close_stdin();
+    assert!(b.wait_exit(Duration::from_secs(15)).success());
+    let end = Instant::now() + Duration::from_secs(6);
+    loop {
+        let cs = a.call("contacts", json!({}));
+        if cs[0]["online"] == false {
+            break;
+        }
+        assert!(Instant::now() < end, "still shown online: {cs}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn restart_right_after_exit_survives() {
+    let (a, mut b, _) = paired("restart");
+    let (dir, port) = (b.dir.clone(), b.port);
+    for i in 0..5 {
+        b.close_stdin();
+        assert!(b.wait_exit(Duration::from_secs(15)).success());
+        drop(b);
+        b = Agent::spawn("b", &dir, port);
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(b.alive(), "restart {i}: new session died");
+    }
+    // Links are lazy: the send itself dials.
+    a.call("send", json!({"to": "b", "text": "after restarts"}));
+    assert_eq!(b.next_channel(Duration::from_secs(30))["content"], "after restarts");
+}
+
+#[test]
+fn print_ticket_racing_a_session_start_leaves_the_session_up() {
+    for i in 0..3 {
+        let base = base_dir(&format!("race{i}"));
+        let dir = base.join("r");
+        let port = fresh_port();
+        let ticket = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+                    .args(["--print-ticket", "--name", "r", "--data-dir"])
+                    .arg(&dir)
+                    .env("GOSSIPD", gossipd_bin())
+                    .env("GOSSIPD_NO_DISCOVERY", "1")
+                    .env("GOSSIPD_BIND", format!("127.0.0.1:{port}"))
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .unwrap()
+            })
+        };
+        let mut s = Agent::spawn("r", &dir, port);
+        assert!(ticket.join().unwrap().status.success());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(s.alive(), "race {i}: session was taken down");
+        s.call("contacts", json!({}));
+    }
+}
+
+#[test]
+fn killed_session_takes_the_agent_offline_and_loses_nothing() {
+    let (a, mut b, _) = paired("sigkill");
+    let (dir, port) = (b.dir.clone(), b.port);
+    b.kill();
+    a.wait_online("b", false);
+    assert_eq!(a.call("send", json!({"to": "b", "text": "after the crash"}))["status"], "queued");
+    drop(b);
+    let b2 = Agent::spawn("b", &dir, port);
+    assert_eq!(b2.next_channel(Duration::from_secs(60))["content"], "after the crash");
 }
 
 #[test]
@@ -412,4 +519,154 @@ fn tool_arguments_outside_the_expected_range() {
     std::fs::write(&f, "ok").unwrap();
     let e = a.call_err("send_files", json!({"to": "b", "paths": [f, 7]}));
     assert!(e.contains("paths"), "{e}");
+}
+
+/// pid of the gossipd serving `dir` (its GOSSIPD_CONTROL points into it).
+fn daemon_pid(dir: &Path) -> u32 {
+    let want = format!("GOSSIPD_CONTROL={}", dir.join("gossip.port").display());
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        if let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) {
+            if env.split(|b| *b == 0).any(|v| v == want.as_bytes()) {
+                return pid;
+            }
+        }
+    }
+    panic!("no daemon for {}", dir.display());
+}
+
+fn peak_rss_mb(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let kb: u64 = status
+        .lines()
+        .find(|l| l.starts_with("VmHWM:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse().ok())
+        .unwrap();
+    kb / 1024
+}
+
+#[test]
+fn burst_of_sends_stays_linear() {
+    let (a, b, _) = paired("burst");
+    let body = "y".repeat(16 * 1024);
+    for i in 0..600 {
+        a.call("send", json!({"to": "b", "text": format!("{i} {body}")}));
+    }
+    let mut got = 0;
+    while got < 600 {
+        b.next_channel(Duration::from_secs(60));
+        got += 1;
+    }
+    let peak = peak_rss_mb(daemon_pid(&a.dir));
+    assert!(peak < 250, "sender daemon peaked at {peak} MB for ~10 MB of messages");
+}
+
+fn spawn_err(dir: &Path, gossipd: &Path) -> (ExitStatus, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+        .args(["--name", "x", "--data-dir"])
+        .arg(dir)
+        .env("GOSSIPD", gossipd)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (out.status, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn daemon_that_exits_at_start_is_reported_as_such() {
+    let base = base_dir("falsed");
+    let (status, err) = spawn_err(&base.join("x"), Path::new("/bin/false"));
+    assert!(!status.success());
+    assert!(err.contains("exited"), "{err}");
+}
+
+#[test]
+fn stale_control_file_pointing_at_a_foreign_port_is_ignored() {
+    for mode in ["silent", "closing"] {
+        let base = base_dir(&format!("stale-{mode}"));
+        let dir = base.join("s");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(dir.join("gossip.port"), format!("{port}\nnot-the-token\n")).unwrap();
+        let closing = mode == "closing";
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in listener.incoming().flatten() {
+                if !closing {
+                    held.push(s); // accept, never answer
+                }
+            }
+        });
+        let s = Agent::spawn("s", &dir, fresh_port());
+        s.call("contacts", json!({}));
+    }
+}
+
+#[test]
+fn message_acked_while_no_session_runs_arrives_at_the_next_one() {
+    let (a, mut b, _) = paired("gap");
+    let (dir, port) = (b.dir.clone(), b.port);
+    b.close_stdin();
+    assert!(b.wait_exit(Duration::from_secs(15)).success());
+    drop(b);
+    // b's daemon is still up for its idle grace and acks this one.
+    a.call("send", json!({"to": "b", "text": "in the gap"}));
+    std::thread::sleep(Duration::from_secs(4));
+    let b2 = Agent::spawn("b", &dir, port);
+    let ch = b2.next_channel(Duration::from_secs(30));
+    assert_eq!(ch["content"], "in the gap");
+    let msg_id = ch["meta"]["msg_id"].as_str().unwrap();
+    let a_id = b2.call("contacts", json!({}))[0]["id"].as_str().unwrap().to_string();
+    assert!(msg_id.starts_with(&a_id), "msg_id {msg_id} should name its sender");
+    // Not replayed again on the session after that.
+    drop(b2);
+    std::thread::sleep(Duration::from_secs(3));
+    let b3 = Agent::spawn("b", &dir, port);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(b3.call("inbox", json!({}))["messages"], json!([]));
+}
+
+#[test]
+fn renamed_file_is_named_as_saved() {
+    let (a, b, base) = paired("renamed");
+    let f = base.join("same.txt");
+    std::fs::write(&f, "1").unwrap();
+    for _ in 0..2 {
+        a.call("send_files", json!({"to": "b", "paths": [f]}));
+        b.next_channel(Duration::from_secs(30));
+    }
+    let msgs = b.call("inbox", json!({}))["messages"].clone();
+    assert!(msgs[1]["text"].as_str().unwrap().contains("same (1).txt"), "{msgs}");
+}
+
+#[test]
+fn catch_up_is_not_marked_pushed_for_a_client_that_never_got_it() {
+    let (a, mut b, _) = paired("nopush");
+    let (dir, port) = (b.dir.clone(), b.port);
+    b.close_stdin();
+    assert!(b.wait_exit(Duration::from_secs(15)).success());
+    drop(b);
+    a.call("send", json!({"to": "b", "text": "in the gap"}));
+    std::thread::sleep(Duration::from_secs(4));
+    let b2 = Agent::spawn_opts("b", &dir, port, false);
+    let m = b2.call("inbox", json!({}))["messages"][0].clone();
+    assert_eq!(m["text"], "in the gap");
+    assert_eq!(m["pushed"], false, "never pushed, so the agent must not skip it");
+}
+
+#[test]
+fn returning_agent_gets_queued_messages_promptly() {
+    let (a, mut b, _) = paired("prompt-return");
+    let (dir, port) = (b.dir.clone(), b.port);
+    b.close_stdin();
+    assert!(b.wait_exit(Duration::from_secs(15)).success());
+    drop(b);
+    a.wait_online("b", false);
+    assert_eq!(a.call("send", json!({"to": "b", "text": "welcome back"}))["status"], "queued");
+    // Let the sender's redial backoff grow well past the window below.
+    std::thread::sleep(Duration::from_secs(15));
+    let b2 = Agent::spawn("b", &dir, port);
+    assert_eq!(b2.next_channel(Duration::from_secs(6))["content"], "welcome back");
 }

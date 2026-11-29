@@ -70,7 +70,10 @@ impl InFlight {
 /// Reads requests until EOF. Each tools/call runs on its own thread so a
 /// blocking `wait` never stalls other requests. On EOF, waits (up to 30s)
 /// for running tool calls other than `wait` to answer, then returns.
-pub fn serve(mut input: impl BufRead, out: Out, tools: Value, call: ToolFn) {
+/// `on_ready` runs once, when the client says it finished initializing
+/// (`notifications/initialized`): the earliest it will accept our pushes.
+pub fn serve(mut input: impl BufRead, out: Out, tools: Value, call: ToolFn, on_ready: Box<dyn FnOnce() + Send>) {
+    let mut on_ready = Some(on_ready);
     let in_flight = Arc::new(InFlight::default());
     let mut raw = Vec::new();
     loop {
@@ -97,6 +100,11 @@ pub fn serve(mut input: impl BufRead, out: Out, tools: Value, call: ToolFn) {
             continue;
         }
         let Some(id) = msg.get("id").cloned() else {
+            if msg["method"] == "notifications/initialized" {
+                if let Some(ready) = on_ready.take() {
+                    ready();
+                }
+            }
             continue; // notifications need no reply
         };
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -203,7 +211,7 @@ mod tests {
 
     fn run_bytes(input: &[u8]) -> Buf {
         let buf = Buf::default();
-        serve(Cursor::new(input.to_vec()), Out::new(Box::new(buf.clone())), json!([]), tools_fn());
+        serve(Cursor::new(input.to_vec()), Out::new(Box::new(buf.clone())), json!([]), tools_fn(), Box::new(|| {}));
         buf
     }
 
@@ -258,7 +266,7 @@ mod tests {
         let (reader, mut writer) = std::io::pipe().unwrap();
         let buf = Buf::default();
         let out = Out::new(Box::new(buf.clone()));
-        let server = std::thread::spawn(move || serve(BufReader::new(reader), out, json!([]), tools_fn()));
+        let server = std::thread::spawn(move || serve(BufReader::new(reader), out, json!([]), tools_fn(), Box::new(|| {})));
         writer.write_all(req(1, "tools/call", json!({"name": "wait", "arguments": {}})).as_bytes()).unwrap();
         writer.write_all(req(2, "ping", json!({})).as_bytes()).unwrap();
         let lines = buf.wait_lines(2);

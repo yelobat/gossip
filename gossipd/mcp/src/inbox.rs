@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 /// up to 64 MiB; the rest stays in `history`.
 pub const MAX_TEXT: usize = 16 * 1024;
 
+/// Most unread entries kept; the oldest go first. A session in push mode may
+/// never read its inbox, and a chatty contact shouldn't grow it forever.
+pub const MAX_ENTRIES: usize = 1000;
+
 pub fn cap(text: &str) -> String {
     if text.len() <= MAX_TEXT {
         return text.to_string();
@@ -61,7 +65,13 @@ impl Inbox {
     }
 
     pub fn push(&self, e: Entry) {
-        self.entries.lock().unwrap().push((e, false));
+        let mut all = self.entries.lock().unwrap();
+        all.push((e, false));
+        if all.len() > MAX_ENTRIES {
+            let extra = all.len() - MAX_ENTRIES;
+            all.drain(..extra);
+        }
+        drop(all);
         self.arrived.notify_all();
     }
 
@@ -78,6 +88,15 @@ impl Inbox {
             .collect();
         all.retain(|(_, read)| !read);
         taken
+    }
+
+    /// The session has now been shown these (by `msg_id`) as channel events.
+    pub fn mark_pushed(&self, ids: &[String]) {
+        for (e, read) in self.entries.lock().unwrap().iter_mut() {
+            if !*read && e.msg_id.as_ref().is_some_and(|id| ids.contains(id)) {
+                e.pushed = true;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -182,6 +201,29 @@ mod tests {
         assert!(c.len() < MAX_TEXT + 200, "{}", c.len());
         assert!(c.contains("truncated"), "{c}");
         assert_eq!(cap("short"), "short");
+    }
+
+    #[test]
+    fn unread_backlog_is_capped_dropping_the_oldest() {
+        let i = Inbox::new();
+        for n in 0..MAX_ENTRIES + 10 {
+            i.push(e("a", &n.to_string()));
+        }
+        assert_eq!(i.stored(), MAX_ENTRIES);
+        assert_eq!(i.take_unread(None)[0].text, "10");
+    }
+
+    #[test]
+    fn mark_pushed_flips_matching_unread_entries() {
+        let i = Inbox::new();
+        let mut x = e("a", "1");
+        x.msg_id = Some("a/m1".into());
+        i.push(x);
+        i.push(e("b", "2"));
+        i.mark_pushed(&["a/m1".to_string()]);
+        let got = i.take_unread(None);
+        assert!(got[0].pushed);
+        assert!(!got[1].pushed);
     }
 
     #[test]

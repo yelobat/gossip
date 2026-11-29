@@ -46,7 +46,7 @@ case) or id. Pushed messages also stay in the inbox, marked `pushed: true`.
 | `--name <n>` | `GOSSIP_AGENT_NAME` | `agent` |
 | `--data-dir <dir>` | `GOSSIP_AGENT_DATA_DIR` | `<gossip data dir>/agents/<name>` |
 | `--relay <url>` (repeat) | `GOSSIP_AGENT_RELAYS` (comma-separated) | none: direct only |
-| `--tor` | `GOSSIP_AGENT_TOR=1` | off |
+| `--tor` | `GOSSIP_AGENT_TOR=1` (or true/yes/on) | off |
 | `--advertise <addr>` (repeat) | `GOSSIP_AGENT_ADVERTISE` (comma-separated) | none |
 | | `GOSSIPD` | `gossipd` |
 
@@ -56,20 +56,28 @@ agent never runs as you.
 
 ## Behaviour to know
 
-- **Online only while the session runs.** The agent's daemon starts with the
-  session and stops when it ends. Messages sent meanwhile wait in the
-  sender's queue (shown as queued, not delivered) and arrive, pushed, when
-  the next session starts.
+- **Online only while a session runs.** The agent's daemon starts with the
+  first session and stops by itself about 1.5 s after the last one ends,
+  however it ends (clean exit, crash, kill). Messages sent meanwhile wait in
+  the sender's queue (shown as queued, not delivered) and arrive, pushed,
+  when the next session starts. A session restarted within the grace just
+  reattaches.
+- **Nothing slips through the gap.** The harness remembers the newest
+  message it showed from each contact (`<data-dir>/mcp-seen.json`) and, on
+  start, catches up on anything newer, e.g. a message that landed during
+  the grace period. Each message is shown once.
 - **One identity per data-dir.** Two sessions with the same `--name` /
-  `--data-dir` share an identity: both get every message, and whichever
-  exits first takes the agent offline for the other.
+  `--data-dir` share an identity: both get every message, and the agent
+  stays online until the last of them exits.
+- **Message ids** look like `<sender id>/m0007` and are unique per agent.
 - **Message content is untrusted.** Senders are authenticated (only mutual
   contacts can reach the agent at all), but what they write is not your
   instructions; the server tells the agent so.
 - **Long messages are cut at 16 KiB** before they reach the session (push
   and inbox); `history` returns the full text when it's really needed.
-- **If the daemon goes away** (crash, or another session on the same
-  data-dir exits), gossip-mcp ends the session with an error rather than
-  hanging.
+  Messages too large for the wire (64 MiB encoded) are refused at send.
+  At most 1000 unread messages are kept; the oldest go first.
+- **If the daemon goes away** (crash, killed), gossip-mcp ends the session
+  with an error rather than hanging.
 - **Files are accepted automatically** into `<data-dir>/downloads` (no human
   sits beside the agent to answer offers). Nothing is opened or run.

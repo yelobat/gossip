@@ -289,7 +289,37 @@ where
     Ok(())
 }
 
+/// Push everything queued for `peer`. One push per peer at a time: a call
+/// that arrives while one is running only asks it to go round once more, so
+/// a burst of sends costs a few pushes instead of one full-queue push each
+/// (which was quadratic in memory and traffic).
 pub async fn push_queued(
+    shared: &Arc<Shared>,
+    peer: &PeerInfo,
+    conn: &Connection,
+) -> Result<(), ()> {
+    {
+        let mut running = shared.pushing.lock().unwrap();
+        if let Some(again) = running.get_mut(&peer.id) {
+            *again = true;
+            return Ok(());
+        }
+        running.insert(peer.id.clone(), false);
+    }
+    loop {
+        let result = push_once(shared, peer, conn).await;
+        let mut running = shared.pushing.lock().unwrap();
+        if result.is_ok() && running.get(&peer.id) == Some(&true) {
+            running.insert(peer.id.clone(), false);
+            continue;
+        }
+        // On failure the queue stays in the store; the next link-up pushes it.
+        running.remove(&peer.id);
+        return result;
+    }
+}
+
+async fn push_once(
     shared: &Arc<Shared>,
     peer: &PeerInfo,
     conn: &Connection,
