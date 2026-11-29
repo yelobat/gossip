@@ -2,8 +2,11 @@
 """The agent half of tests/agent-smoke.sh: a minimal MCP client driving
 gossip-mcp the way Claude Code would (initialize, initialized, tool calls,
 channel notifications), answering the human in agent-smoke.el."""
-import json, os, queue, subprocess, sys, threading, time
+import os, time
 from pathlib import Path
+
+import mcpclient
+from mcpclient import fail
 
 D = Path(os.environ["GOSSIP_DIR"])
 ENV = dict(os.environ, GOSSIPD=os.environ["GOSSIPD_BIN"], GOSSIPD_NO_DISCOVERY="1",
@@ -11,61 +14,9 @@ ENV = dict(os.environ, GOSSIPD=os.environ["GOSSIPD_BIN"], GOSSIPD_NO_DISCOVERY="
 MCP = os.environ["GOSSIP_MCP_BIN"]
 
 
-def fail(msg):
-    print(f"[agent] FAIL: {msg}", flush=True)
-    sys.exit(1)
-
-
-class Session:
-    def __init__(self):
-        self.p = subprocess.Popen([MCP, "--name", "bot", "--data-dir", str(D / "agent")],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=open(D / "agent-stderr.log", "ab"), env=ENV)
-        self.replies, self.events, self.n = {}, queue.Queue(), 0
-        self.cv = threading.Condition()
-        threading.Thread(target=self._read, daemon=True).start()
-        self.request("initialize", {})
-        self.send_line({"jsonrpc": "2.0", "method": "notifications/initialized"})
-
-    def _read(self):
-        for line in self.p.stdout:
-            m = json.loads(line)  # anything that isn't JSON is a bug
-            if m.get("method") == "notifications/claude/channel":
-                self.events.put(m["params"])
-            elif "id" in m:
-                with self.cv:
-                    self.replies[m["id"]] = m
-                    self.cv.notify_all()
-
-    def send_line(self, obj):
-        self.p.stdin.write((json.dumps(obj) + "\n").encode())
-        self.p.stdin.flush()
-
-    def request(self, method, params, timeout=60):
-        self.n += 1
-        i = self.n
-        self.send_line({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
-        with self.cv:
-            if not self.cv.wait_for(lambda: i in self.replies, timeout):
-                fail(f"no reply to {method}")
-            return self.replies.pop(i)
-
-    def tool(self, name, args):
-        r = self.request("tools/call", {"name": name, "arguments": args})["result"]
-        if r["isError"]:
-            fail(f"{name}: {r['content'][0]['text']}")
-        return json.loads(r["content"][0]["text"])
-
-    def next_event(self, timeout=60):
-        try:
-            return self.events.get(timeout=timeout)
-        except queue.Empty:
-            fail("no channel event")
-
-    def close(self):
-        self.p.stdin.close()
-        if self.p.wait(15) != 0:
-            fail(f"gossip-mcp exited {self.p.returncode}")
+def Session():
+    return mcpclient.Session([MCP, "--name", "bot", "--data-dir", str(D / "agent")],
+                             ENV, D / "agent-stderr.log", "agent")
 
 
 def wait_file(name, timeout=60):
