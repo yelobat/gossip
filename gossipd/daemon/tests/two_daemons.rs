@@ -895,3 +895,33 @@ fn resumed_transfer_already_saved_is_not_saved_twice() {
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn sending_a_file_drops_any_ownership_record_for_it() {
+    // A contact could push-request a hash (planting a partial record it owns)
+    // and later ask what we have once we import that same file ourselves.
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("planted", &[]);
+    let f = base.join("mine.bin");
+    std::fs::write(&f, vec![6u8; 120_000]).unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    wait_transfer_state(&mut a, "mine.bin", "done", 30);
+    a.shutdown();
+    let conn = rusqlite::Connection::open(base.join("a/gossip.db")).unwrap();
+    let hash: String = conn.query_row("SELECT hash FROM transfers LIMIT 1", [], |r| r.get(0)).unwrap();
+    let key = format!("partial:{hash}");
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+        [key.as_str(), r#"{"peer":"gsp1-someone","started":9999999999}"#],
+    )
+    .unwrap();
+    drop(conn);
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    std::thread::sleep(Duration::from_secs(1));
+    a.shutdown();
+    let conn = rusqlite::Connection::open(base.join("a/gossip.db")).unwrap();
+    let left: i64 = conn.query_row("SELECT COUNT(*) FROM meta WHERE key=?1", [key.as_str()], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0, "the planted ownership record survived our own import");
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}

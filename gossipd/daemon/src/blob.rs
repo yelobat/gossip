@@ -112,6 +112,7 @@ pub async fn prepare(
             Err(e) => return fail(format!("cannot read {}: {e}", path.display())),
         }
     }
+    let imported: Vec<Hash> = entries.iter().map(|(_, h)| *h).collect();
     let (hash, _root_tag) = if out.collection {
         let collection: Collection = entries.into_iter().collect();
         match collection.store(&shared.blobs).await {
@@ -121,6 +122,10 @@ pub async fn prepare(
     } else {
         (entries[0].1, None)
     };
+    // Anything we hold ourselves must not be answerable as someone's partial.
+    for h in imported.into_iter().chain(std::iter::once(hash)) {
+        forget_partial(shared, &h).await;
+    }
     if let Err(e) = shared.blobs.tags().set(xfer_tag(transfer_id), content(hash, out.collection)).await {
         return fail(format!("cannot keep a copy to send: {e}"));
     }
@@ -155,6 +160,10 @@ pub fn transfer_ttl() -> f64 {
 
 /// The only way a transfer fails: it can't be prepared, or it gave up.
 fn give_up(shared: &Shared, transfer_id: &str, contact_id: &str, name: &str, seq: u64, msg: &str) {
+    // Free our copy on every give-up path.
+    let blobs = shared.blobs.clone();
+    let tag = xfer_tag(transfer_id);
+    tokio::spawn(async move { blobs.tags().delete(tag).await.ok() });
     {
         let store = shared.store.lock().unwrap();
         store.meta_del(&file_key("sent", contact_id, &seq.to_string()));
@@ -173,37 +182,65 @@ pub fn spawn_transfer(shared: Arc<Shared>, row: TransferRow) {
     tokio::spawn(run_transfer(shared, row));
 }
 
-/// On startup: forget old finished transfers and expired partials, and
-/// resume every transfer that was still under way.
+/// On startup: prune, resume every transfer still under way, and keep
+/// pruning periodically (an always-on daemon must still bound its disk).
 pub fn resume_transfers(shared: &Arc<Shared>) {
-    let ttl = transfer_ttl();
-    let cutoff = crate::state::now_ts() - ttl;
-    let (rows, expired) = {
-        let store = shared.store.lock().unwrap();
-        store.transfer_prune(cutoff);
-        let expired: Vec<String> = store
-            .meta_with_prefix("partial:")
-            .into_iter()
-            .filter(|(_, v)| {
-                serde_json::from_str::<serde_json::Value>(v)
-                    .ok()
-                    .and_then(|v| v["started"].as_f64())
-                    .is_none_or(|t| t < cutoff)
-            })
-            .map(|(k, _)| k)
-            .collect();
-        (store.transfers(), expired)
-    };
-    for key in expired {
-        if let Some(h) = key.strip_prefix("partial:").and_then(|h| h.parse::<Hash>().ok()) {
-            let shared = shared.clone();
-            tokio::spawn(async move { forget_partial(&shared, &h).await });
-        }
-    }
+    let rows = shared.store.lock().unwrap().transfers();
     let pending: Vec<_> = rows.into_iter().filter(|r| r.state == "waiting" || r.state == "sending").collect();
     tracing::debug!(n = pending.len(), "resuming transfers");
     for row in pending {
         spawn_transfer(shared.clone(), row);
+    }
+    let every = Duration::from_secs(
+        std::env::var("GOSSIPD_PRUNE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600),
+    );
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        loop {
+            prune_once(&shared).await;
+            tokio::time::sleep(every).await;
+        }
+    });
+}
+
+/// Forget finished transfers and partials older than the TTL, and drop
+/// resume tags nothing refers to any more (left by a crash between steps).
+async fn prune_once(shared: &Shared) {
+    use futures_lite::StreamExt as _;
+    let cutoff = crate::state::now_ts() - transfer_ttl();
+    let (expired, partial_meta) = {
+        let store = shared.store.lock().unwrap();
+        store.transfer_prune(cutoff);
+        let entries = store.meta_with_prefix("partial:");
+        let expired = expired_partials(&entries, cutoff);
+        let keys: Vec<String> = entries.into_iter().map(|(k, _)| k).filter(|k| !expired.contains(k)).collect();
+        (expired, keys)
+    };
+    for key in &expired {
+        if let Some(h) = key.strip_prefix("partial:").and_then(|h| h.parse::<Hash>().ok()) {
+            forget_partial(shared, &h).await;
+        }
+    }
+    // In-memory list: includes transfers still being prepared (tag set,
+    // row not yet written), so a new send is never swept.
+    let live: Vec<String> = shared
+        .transfers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.state != "done" && t.state != "failed")
+        .map(|t| t.id.clone())
+        .collect();
+    let Ok(mut list) = shared.blobs.tags().list().await else { return };
+    let mut tags = Vec::new();
+    while let Some(Ok(t)) = list.next().await {
+        if let Ok(name) = std::str::from_utf8(t.name.as_ref()) {
+            tags.push(name.to_string());
+        }
+    }
+    for orphan in orphan_tags(&tags, &live, &partial_meta) {
+        tracing::debug!(tag = %orphan, "dropping orphaned resume tag");
+        shared.blobs.tags().delete(orphan.as_str()).await.ok();
     }
 }
 
@@ -437,6 +474,9 @@ pub async fn received(
     let Ok(hash) = hash.parse::<Hash>() else {
         return;
     };
+    // Complete by now (the announce waited for it): the partial record has
+    // done its job, whatever happens to the export below.
+    forget_partial(&shared, &hash).await;
     let dir = dir.unwrap_or_else(|| shared.downloads_dir.lock().unwrap().clone());
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return warn(format!("cannot create {}: {e}", dir.display()));
@@ -510,8 +550,6 @@ pub async fn received(
             failed += 1;
         }
     }
-    // The blob is complete and we've done what we can with it.
-    forget_partial(&shared, &hash).await;
     order.retain(|p| p.symlink_metadata().is_ok());
     if order.is_empty() {
         return warn(format!("nothing from {} ({name}) could be saved", peer.name));
@@ -583,11 +621,12 @@ pub fn spawn_push_pins(
                 .await
                 .is_ok_and(|i| i.local_bytes() == 0);
             if let (Some(pusher), true) = (pusher, held_nothing) {
+                // Record first, then pin: a pin without a record is an orphan
+                // the pruner may drop.
                 let key = partial_key(&hash);
-                if shared.blobs.tags().set(&key, content).await.is_ok() {
-                    let record = json!({"peer": pusher, "started": crate::state::now_ts()});
-                    shared.store.lock().unwrap().meta_set(&key, &record.to_string());
-                }
+                let record = json!({"peer": pusher, "started": crate::state::now_ts()});
+                shared.store.lock().unwrap().meta_set(&key, &record.to_string());
+                shared.blobs.tags().set(&key, content).await.ok();
             }
             *shared.landing.lock().unwrap().entry(hash).or_insert(0) += 1;
             let mut updates = msg.rx;
@@ -640,6 +679,45 @@ pub fn answer_need(
     }
 }
 
+/// For a folder (collection), only the index (root) resumes exactly; every
+/// file in it is reported missing. Otherwise a contact could push a made-up
+/// index listing files it wants to probe and learn which ones we hold.
+/// ponytail: interrupted folders resend their files; per-file ownership
+/// would need tracking iroh-blobs doesn't expose.
+pub fn collection_need(missing: ChunkRangesSeq) -> ChunkRangesSeq {
+    use iroh_blobs::protocol::ChunkRanges;
+    let root = missing.iter_infinite().next().cloned().unwrap_or_else(ChunkRanges::all);
+    ChunkRangesSeq::from_ranges_infinite([root, ChunkRanges::all()])
+}
+
+/// `xfer:`/`partial:` tags with nothing behind them: no live transfer
+/// (`live` = transfer ids still under way, including ones being prepared)
+/// or no ownership record (`partial_meta` = existing `partial:` meta keys).
+pub fn orphan_tags(tags: &[String], live: &[String], partial_meta: &[String]) -> Vec<String> {
+    tags.iter()
+        .filter(|t| match (t.strip_prefix("xfer:"), t.starts_with("partial:")) {
+            (Some(id), _) => !live.iter().any(|l| l == id),
+            (None, true) => !partial_meta.contains(t),
+            _ => false,
+        })
+        .cloned()
+        .collect()
+}
+
+/// `partial:` records older than `cutoff`, or unreadable.
+pub fn expired_partials(entries: &[(String, String)], cutoff: f64) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(_, v)| {
+            serde_json::from_str::<serde_json::Value>(v)
+                .ok()
+                .and_then(|v| v["started"].as_f64())
+                .is_none_or(|t| t < cutoff)
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 /// Tag name and meta key for a receiver's partial copy of `hash`.
 pub fn partial_key(hash: &Hash) -> String {
     format!("partial:{hash}")
@@ -684,6 +762,7 @@ pub async fn need_reply(shared: &Shared, peer: &PeerInfo, hash: &str, collection
     match answer_need(saved, owner.as_deref(), &peer.id, missing) {
         NeedAnswer::Nothing => ChunkRangesSeq::empty(),
         NeedAnswer::Everything => all_ranges(collection),
+        NeedAnswer::Ranges(r) if collection => collection_need(r),
         NeedAnswer::Ranges(r) => r,
     }
 }
@@ -727,6 +806,41 @@ mod tests {
             answer_need(false, Some("b"), "a", Some(ChunkRangesSeq::root())),
             NeedAnswer::Everything
         );
+    }
+
+    #[test]
+    fn collection_need_hides_which_children_we_hold() {
+        use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt};
+        let missing = ChunkRangesSeq::from_ranges([
+            ChunkRanges::chunks(5..),
+            ChunkRanges::empty(),
+            ChunkRanges::empty(),
+        ]);
+        let out = collection_need(missing);
+        let mut it = out.iter_infinite();
+        assert_eq!(it.next().unwrap(), &ChunkRanges::chunks(5..), "root resumes exactly");
+        for _ in 0..3 {
+            assert_eq!(it.next().unwrap(), &ChunkRanges::all(), "children never reveal what we hold");
+        }
+    }
+
+    #[test]
+    fn orphan_tags_are_swept() {
+        let tags: Vec<String> =
+            ["xfer:t1", "xfer:t2", "partial:aa", "partial:bb", "other"].map(String::from).to_vec();
+        let live = vec!["t1".to_string()];
+        let meta = vec!["partial:aa".to_string()];
+        assert_eq!(orphan_tags(&tags, &live, &meta), ["xfer:t2", "partial:bb"]);
+    }
+
+    #[test]
+    fn expired_partials_selects_old_and_unreadable() {
+        let entries = vec![
+            ("partial:a".to_string(), r#"{"peer":"x","started":10}"#.to_string()),
+            ("partial:b".to_string(), r#"{"peer":"x","started":100}"#.to_string()),
+            ("partial:c".to_string(), "garbage".to_string()),
+        ];
+        assert_eq!(expired_partials(&entries, 50.0), ["partial:a", "partial:c"]);
     }
 
     #[test]
