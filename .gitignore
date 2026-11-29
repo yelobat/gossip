@@ -1,2 +1,3 @@
 *.elc
 /gossipd/target/
+__pycache__/
