@@ -265,7 +265,12 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
             continue;
         }
         let peer = PeerInfo { id: contact.id.clone(), name: contact.name.clone(), master: contact.master_pub };
-        let ranges = crate::sync::ask_missing(&shared, &peer, &row.hash, collection, seq).await;
+        let Some(ranges) = crate::sync::ask_missing(&shared, &peer, &row.hash, collection, seq).await
+        else {
+            waiting(Some(format!("couldn't ask {} what's missing yet", contact.name)));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        };
         tracing::debug!(transfer = %id, missing = ?ranges, "resuming transfer");
         let mut blob_conn = None;
         if !ranges.is_empty() {

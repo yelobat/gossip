@@ -83,6 +83,12 @@ class Net:
         sh("tc", "qdisc", "add", "dev", port, "root", "netem", *netem)
         sh("tc", "qdisc", "add", "dev", dev, "root", "netem", *netem, ns=node)
 
+    def bytes(self, port):
+        """Bytes through a switch port so far (both directions)."""
+        import json as _json
+        st = _json.loads(sh("ip", "-s", "-j", "link", "show", "dev", port))[0]["stats64"]
+        return st["rx"]["bytes"] + st["tx"]["bytes"]
+
     def link(self, port, up):
         sh("ip", "link", "set", port, "up" if up else "down")
 
@@ -202,16 +208,18 @@ def scenario_lossy(net, work):
 
 def scenario_partition(net, work):
     """Cut the cable mid-transfer and while both sides keep sending, then
-    restore it: every message arrives exactly once, and the file either
-    arrives intact or the receiver gets nothing (no corrupt half-file)."""
+    restore it: every message arrives exactly once, and the file resumes
+    and arrives intact, resending only what was missing."""
     a, b, _, p2 = lan_pair(net, work, discovery=False, shape=("rate", "4mbit"))
     pair(a, b)
     a.tool("send", {"to": "bob", "text": "before"})
     expect_text(b, "before")
     f = work / "big.bin"
-    f.write_bytes(os.urandom(8_000_000))  # ~16 s at 4 mbit
+    size = 8_000_000  # ~16 s at 4 mbit
+    f.write_bytes(os.urandom(size))
+    before = net.bytes(p2)
     a.tool("send_files", {"to": "bob", "paths": [str(f)]})
-    time.sleep(3)
+    time.sleep(6)
     net.link(p2, up=False)
     during_a = [f"a during {i}" for i in range(5)]
     during_b = [f"b during {i}" for i in range(3)]
@@ -222,36 +230,85 @@ def scenario_partition(net, work):
     until(lambda: not a.online("bob"), 30, "alice to notice bob is gone")
     time.sleep(5)
     net.link(p2, up=True)
-    alice_other = []
-    got_b, got_a = [], collect(a, 3, 90, alice_other)
+    got_a = collect(a, 3, 90)
     check(sorted(got_a) == sorted(during_b), f"alice got {got_a}")
-    # bob: the 5 messages, plus possibly the file push, in any order
-    end = time.time() + 120
-    file_event = None
-    while len(got_b) < 5 or (file_event is None and time.time() < end):
-        try:
-            e = b.events.get(timeout=max(0.1, end - time.time()))
-        except Exception:
-            break
-        if e["meta"].get("kind") == "files":
-            file_event = e
-        else:
-            got_b.append(e["content"])
+    others = []
+    got_b = collect(b, 5, 120, others)
     check(sorted(got_b) == sorted(during_a), f"bob got {got_b}")
-    if file_event:
-        saved = b.tool("inbox", {})["messages"]
-        paths = [m["files"][0] for m in saved if m.get("files")]
-        check(paths and Path(paths[-1]).read_bytes() == f.read_bytes(), "file corrupted across the partition")
-        print("    (file survived the partition)")
-    else:
-        downloads = list((b.dir / "downloads").glob("*")) if (b.dir / "downloads").exists() else []
-        check(not downloads, f"half-written file left behind: {downloads}")
-        # ...and the sender is told, rather than believing it went through.
-        end = time.time() + 60
-        while not any(e["meta"].get("kind") == "transfer_failed" for e in alice_other):
-            check(time.time() < end, f"alice was never told her file failed: {alice_other}")
-            alice_other.append(a.next_event(max(0.1, end - time.time())))
-        print("    (file did not survive the partition; nothing half-written left; alice told)")
+    end = time.time() + 180
+    while not any(e["meta"].get("kind") == "files" for e in others):
+        check(time.time() < end, "the file never arrived after the partition healed")
+        others.append(b.next_event(max(0.1, end - time.time())))
+    saved = [m["files"][0] for m in b.tool("inbox", {})["messages"] if m.get("files")]
+    check(saved and Path(saved[-1]).read_bytes() == f.read_bytes(), "file corrupted across the partition")
+    moved = net.bytes(p2) - before
+    check(moved < 1.25 * size, f"{moved} bytes crossed the link for a {size}-byte file: not a resume")
+    print(f"    (file resumed; {moved / size:.2f}x its size crossed the link)")
+
+
+def daemon_pid(agent):
+    want = f"GOSSIPD_CONTROL={agent.dir}/gossip.port".encode()
+    for e in os.listdir("/proc"):
+        if e.isdigit():
+            try:
+                if want in open(f"/proc/{e}/environ", "rb").read().split(b"\0"):
+                    return int(e)
+            except OSError:
+                pass
+    return None
+
+
+def crash(agent):
+    """SIGKILL the session and its daemon (power loss / OOM kill)."""
+    pid = daemon_pid(agent)
+    agent.p.kill()
+    agent.p.wait()
+    if pid:
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+    time.sleep(1)
+
+
+def scenario_restart(net, work):
+    """Kill the sender mid-transfer and bring it back; then the receiver:
+    the file arrives intact both times, and a receiver restart resumes from
+    its partial instead of starting over."""
+    a, b, p1, p2 = lan_pair(net, work, discovery=False, shape=("rate", "4mbit"))
+    pair(a, b)
+    size = 8_000_000
+
+    f1 = work / "one.bin"
+    f1.write_bytes(os.urandom(size))
+    a.tool("send_files", {"to": "bob", "paths": [str(f1)]})
+    time.sleep(4)
+    crash(a)
+    time.sleep(3)
+    a = Agent(work, "h1", "alice")
+    e = b.next_event(180)
+    check(e["meta"].get("kind") == "files", f"expected the file, got {e}")
+    saved = b.tool("inbox", {})["messages"][-1]["files"][0]
+    check(Path(saved).read_bytes() == f1.read_bytes(), "file corrupted across a sender crash")
+    print("    (survived a sender crash)")
+
+    f2 = work / "two.bin"
+    f2.write_bytes(os.urandom(size))
+    before = net.bytes(p2)
+    a.tool("send_files", {"to": "bob", "paths": [str(f2)]})
+    time.sleep(6)
+    crash(b)
+    time.sleep(3)
+    b = Agent(work, "h2", "bob")
+    e = b.next_event(180)
+    check(e["meta"].get("kind") == "files", f"expected the file, got {e}")
+    saved = b.tool("inbox", {})["messages"][-1]["files"][0]
+    check(Path(saved).read_bytes() == f2.read_bytes(), "file corrupted across a receiver crash")
+    moved = net.bytes(p2) - before
+    # A crash also loses what was in flight (netem queue at 4 mbit) and not
+    # yet flushed; a resume lands well under a full resend (>= ~1.4x here).
+    check(moved < 1.3 * size, f"{moved} bytes for a {size}-byte file: the receiver started over")
+    print(f"    (survived a receiver crash; {moved / size:.2f}x its size crossed the link)")
 
 
 def scenario_routed(net, work):
@@ -309,6 +366,9 @@ def scenario_nat(net, work):
     pair(a, b)
     r = a.tool("send", {"to": "bob", "text": "can you hear me?"})
     check(r["status"] == "queued", f"send through two NATs said {r['status']}")
+    f = work / "pending.bin"
+    f.write_bytes(os.urandom(1_000_000))
+    a.tool("send_files", {"to": "bob", "paths": [str(f)]})  # stays pending; must not spin
     t0 = daemon_cpu_ticks(a)
     time.sleep(10)
     ticks = daemon_cpu_ticks(a) - t0
@@ -353,6 +413,7 @@ SCENARIOS = {
     "lan": scenario_lan,
     "lossy": scenario_lossy,
     "partition": scenario_partition,
+    "restart": scenario_restart,
     "routed": scenario_routed,
     "nat": scenario_nat,
     "nat_forward": scenario_nat_forward,
@@ -381,7 +442,10 @@ def main():
         try:
             SCENARIOS[name](net, work)
             results.append((name, "PASS", ""))
-            shutil.rmtree(work, ignore_errors=True)
+            if os.environ.get("NETSIM_KEEP"):
+                print(f"    logs kept in {work}")
+            else:
+                shutil.rmtree(work, ignore_errors=True)
         except Exception as e:
             detail = str(e) if isinstance(e, Failed) else traceback.format_exc()
             results.append((name, "FAIL", f"{detail}\n    logs kept in {work}"))

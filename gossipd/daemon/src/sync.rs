@@ -263,31 +263,28 @@ async fn serve_first<W, R>(
     }
 }
 
-/// What the receiver still needs of a blob we're resuming. An older peer
-/// (drops `Need`), no reply within 10s, or no live link: everything.
+/// What the receiver still needs of a blob we're resuming. `None` means we
+/// couldn't ask (no live link, the link died, no answer in time): retry
+/// later rather than resend everything. A peer that closes the stream
+/// without answering on a link that's still alive is an older version that
+/// doesn't know `Need`: everything.
 pub async fn ask_missing(
     shared: &Arc<Shared>,
     peer: &PeerInfo,
     hash: &str,
     collection: bool,
     seq: u64,
-) -> iroh_blobs::protocol::ChunkRangesSeq {
-    let everything = crate::blob::all_ranges(collection);
-    let Some(conn) = shared.live_connection(&peer.id) else {
-        return everything;
-    };
-    let Ok((mut send, recv)) = conn.open_bi().await else {
-        return everything;
-    };
+) -> Option<iroh_blobs::protocol::ChunkRangesSeq> {
+    let conn = shared.live_connection(&peer.id)?;
+    let (mut send, recv) = conn.open_bi().await.ok()?;
     let msg = WireMsg::Need { hash: hash.to_string(), collection, seq };
-    if write_msg(&mut send, &msg).await.is_err() {
-        return everything;
-    }
+    write_msg(&mut send, &msg).await.ok()?;
     send.finish().ok();
     let mut recv = BufReader::new(recv);
     match tokio::time::timeout(std::time::Duration::from_secs(10), read_msg(&mut recv)).await {
-        Ok(Some(WireMsg::Missing { ranges })) => decode_ranges(&ranges).unwrap_or(everything),
-        _ => everything,
+        Ok(Some(WireMsg::Missing { ranges })) => decode_ranges(&ranges),
+        Ok(_) if conn.close_reason().is_none() => Some(crate::blob::all_ranges(collection)),
+        _ => None,
     }
 }
 
