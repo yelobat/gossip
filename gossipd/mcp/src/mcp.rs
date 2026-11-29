@@ -47,25 +47,65 @@ fn error(out: &Out, id: &Value, code: i64, message: &str) {
     out.send(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}));
 }
 
+/// Tool calls still running, so EOF can let them answer first. `wait` calls
+/// are not counted: they may block for minutes and must not hold up exit.
+#[derive(Default)]
+struct InFlight {
+    count: Mutex<usize>,
+    done: std::sync::Condvar,
+}
+
+impl InFlight {
+    fn finish(&self) {
+        *self.count.lock().unwrap() -= 1;
+        self.done.notify_all();
+    }
+
+    fn drain(&self, limit: std::time::Duration) {
+        let count = self.count.lock().unwrap();
+        let _ = self.done.wait_timeout_while(count, limit, |n| *n > 0);
+    }
+}
+
 /// Reads requests until EOF. Each tools/call runs on its own thread so a
-/// blocking `wait` never stalls other requests. Returns on EOF.
-pub fn serve(input: impl BufRead, out: Out, tools: Value, call: ToolFn) {
-    for line in input.lines() {
-        let Ok(line) = line else { return };
-        if line.trim().is_empty() {
+/// blocking `wait` never stalls other requests. On EOF, waits (up to 30s)
+/// for running tool calls other than `wait` to answer, then returns.
+pub fn serve(mut input: impl BufRead, out: Out, tools: Value, call: ToolFn) {
+    let in_flight = Arc::new(InFlight::default());
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match input.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // Bytes, not str: one bad UTF-8 byte is a parse error, not the end.
+        let line = raw.trim_ascii();
+        if line.is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(&line) {
+        let msg: Value = match serde_json::from_slice(line) {
             Ok(m) => m,
             Err(e) => {
                 error(&out, &Value::Null, -32700, &format!("parse error: {e}"));
                 continue;
             }
         };
+        if !msg.is_object() {
+            // Batches were dropped from MCP; bare values aren't requests.
+            error(&out, &Value::Null, -32600, "invalid request: expected a single JSON-RPC object");
+            continue;
+        }
         let Some(id) = msg.get("id").cloned() else {
             continue; // notifications need no reply
         };
-        match msg["method"].as_str().unwrap_or("") {
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            if msg.get("result").is_none() && msg.get("error").is_none() {
+                error(&out, &id, -32600, "invalid request: missing method");
+            }
+            continue; // a response to us: never answer it
+        };
+        match method {
             "initialize" => reply(&out, &id, json!({
                 "protocolVersion": "2025-06-18",
                 "capabilities": {"tools": {}, "experimental": {"claude/channel": {}}},
@@ -75,19 +115,33 @@ pub fn serve(input: impl BufRead, out: Out, tools: Value, call: ToolFn) {
             "tools/list" => reply(&out, &id, json!({"tools": tools})),
             "ping" => reply(&out, &id, json!({})),
             "tools/call" => {
-                let (out, call) = (out.clone(), call.clone());
-                std::thread::spawn(move || {
-                    let name = msg["params"]["name"].as_str().unwrap_or("");
-                    let (text, is_error) = match call(name, &msg["params"]["arguments"]) {
+                let name = msg["params"]["name"].as_str().unwrap_or("").to_string();
+                let counted = name != "wait";
+                if counted {
+                    *in_flight.count.lock().unwrap() += 1;
+                }
+                let (out2, call, flight, id2) = (out.clone(), call.clone(), in_flight.clone(), id.clone());
+                let spawned = std::thread::Builder::new().spawn(move || {
+                    let (text, is_error) = match call(&name, &msg["params"]["arguments"]) {
                         Ok(v) => (v.to_string(), false),
                         Err(e) => (e, true),
                     };
-                    reply(&out, &id, json!({"content": [{"type": "text", "text": text}], "isError": is_error}));
+                    reply(&out2, &id2, json!({"content": [{"type": "text", "text": text}], "isError": is_error}));
+                    if counted {
+                        flight.finish();
+                    }
                 });
+                if spawned.is_err() {
+                    if counted {
+                        in_flight.finish();
+                    }
+                    error(&out, &id, -32603, "cannot start a thread for this call (too many running)");
+                }
             }
             other => error(&out, &id, -32601, &format!("unknown method {other}")),
         }
     }
+    in_flight.drain(std::time::Duration::from_secs(30));
 }
 
 #[cfg(test)]
@@ -131,6 +185,10 @@ mod tests {
     fn tools_fn() -> ToolFn {
         Arc::new(|name: &str, _args: &Value| match name {
             "a" => Ok(json!({"x": 1})),
+            "slow" => {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(json!("slow done"))
+            }
             "wait" => {
                 std::thread::sleep(Duration::from_secs(2));
                 Ok(json!("waited"))
@@ -140,8 +198,12 @@ mod tests {
     }
 
     fn run(input: &str) -> Buf {
+        run_bytes(input.as_bytes())
+    }
+
+    fn run_bytes(input: &[u8]) -> Buf {
         let buf = Buf::default();
-        serve(Cursor::new(input.to_string()), Out::new(Box::new(buf.clone())), json!([]), tools_fn());
+        serve(Cursor::new(input.to_vec()), Out::new(Box::new(buf.clone())), json!([]), tools_fn());
         buf
     }
 
@@ -215,5 +277,51 @@ mod tests {
         assert_eq!(n["params"]["content"], "hi");
         assert_eq!(n["params"]["meta"], json!({"from": "bob"}));
         assert!(n.get("id").is_none());
+    }
+
+    #[test]
+    fn invalid_utf8_gets_parse_error_and_session_continues() {
+        let mut input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"x\":\"\xff\xfe\"}}\n\xc3\n".to_vec();
+        input.extend_from_slice(req(2, "ping", json!({})).as_bytes());
+        let lines = run_bytes(&input).lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert_eq!(lines[1]["error"]["code"], -32700);
+        assert_eq!(lines[2]["id"], 2);
+    }
+
+    #[test]
+    fn responses_sent_to_us_are_not_answered() {
+        let input = json!({"jsonrpc": "2.0", "id": 12, "result": {}}).to_string()
+            + "\n"
+            + &json!({"jsonrpc": "2.0", "id": 13, "error": {"code": 1, "message": "x"}}).to_string()
+            + "\n";
+        assert!(run(&input).lines().is_empty());
+    }
+
+    #[test]
+    fn missing_method_batches_and_bare_values_are_invalid_requests() {
+        let input = json!({"jsonrpc": "2.0", "id": 5}).to_string()
+            + "\n[{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"}]\n5\n";
+        let lines = run(&input).lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.iter().all(|l| l["error"]["code"] == -32600), "{lines:?}");
+        assert_eq!(lines[0]["id"], 5);
+        assert_eq!(lines[1]["id"], Value::Null);
+    }
+
+    #[test]
+    fn tool_reply_is_not_lost_when_input_ends_right_after() {
+        // serve must not return before in-flight (non-wait) calls have answered.
+        let lines = run(&req(22, "tools/call", json!({"name": "slow", "arguments": {}}))).lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["id"], 22);
+    }
+
+    #[test]
+    fn blocked_wait_does_not_hold_up_eof() {
+        let t0 = Instant::now();
+        run(&req(1, "tools/call", json!({"name": "wait", "arguments": {}})));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
     }
 }

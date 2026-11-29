@@ -13,7 +13,7 @@ pub(crate) fn hex_id() -> String {
     format!("{:02x}{:02x}{:02x}{:02x}", n[0], n[1], n[2], n[3])
 }
 
-const MAX_LINE: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_LINE: usize = 64 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(tag = "t", rename_all = "lowercase")]

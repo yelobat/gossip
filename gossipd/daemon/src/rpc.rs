@@ -406,6 +406,16 @@ impl Daemon {
                 body,
                 now_ts(),
             );
+            // The peer drops any wire line over MAX_LINE, and a queued entry it
+            // can never read would block everything after it to that contact.
+            let wire = crate::sync::WireMsg::E { entry: entry.clone() };
+            let size = serde_json::to_vec(&wire).map_or(usize::MAX, |v| v.len() + 1);
+            if size > crate::sync::MAX_LINE {
+                return Err((
+                    -32602,
+                    format!("message too large ({size} bytes encoded, limit {}); send it as a file", crate::sync::MAX_LINE),
+                ));
+            }
             store.append(&entry);
             store.enqueue(&contact.master_pub, seq);
             (entry, s.shared.is_connected(&contact.id))

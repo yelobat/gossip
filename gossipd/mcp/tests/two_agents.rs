@@ -387,3 +387,29 @@ fn huge_message_is_truncated_for_the_session() {
     let w = b.call("inbox", json!({}));
     assert!(w["messages"][0]["text"].as_str().unwrap().len() < 20_000);
 }
+
+#[test]
+fn oversize_send_is_refused_and_the_contact_stays_reachable() {
+    let (a, b, _) = paired("oversize");
+    // Control chars JSON-escape to 6 bytes each: ~69 MB on the wire.
+    let e = a.call_err("send", json!({"to": "b", "text": "\u{1}".repeat(11_500_000)}));
+    assert!(e.contains("too large"), "{}", &e[..e.len().min(200)]);
+    a.call("send", json!({"to": "b", "text": "small after big"}));
+    assert_eq!(b.next_channel(Duration::from_secs(20))["content"], "small after big");
+}
+
+#[test]
+fn tool_arguments_outside_the_expected_range() {
+    let (a, b, base) = paired("argrange");
+    a.call("send", json!({"to": "b", "text": "h1"}));
+    b.next_channel(Duration::from_secs(20));
+    let h = b.call("history", json!({"with": "a", "limit": 4294967296u64}));
+    assert!(!h.as_array().unwrap().is_empty(), "huge limit wrapped to 0");
+    let t0 = Instant::now();
+    b.call("wait", json!({"timeout_secs": 1.5}));
+    assert!(t0.elapsed() < Duration::from_secs(10), "fractional timeout fell back to 60s");
+    let f = base.join("ok.txt");
+    std::fs::write(&f, "ok").unwrap();
+    let e = a.call_err("send_files", json!({"to": "b", "paths": [f, 7]}));
+    assert!(e.contains("paths"), "{e}");
+}

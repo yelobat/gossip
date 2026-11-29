@@ -53,10 +53,10 @@ pub fn tool_list() -> Value {
         tool("inbox", &format!("Return and mark read all unread messages, optionally only from one contact. {PUSHED_NOTE}"),
              json!({"from": who("only from this contact (name or id)")}), &[]),
         tool("wait", &format!("Block until an unread message arrives (or the timeout passes), return it and mark it read. {PUSHED_NOTE}"),
-             json!({"timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "default": 60},
+             json!({"timeout_secs": {"type": "number", "minimum": 1, "maximum": 600, "default": 60},
                     "from": who("only from this contact (name or id)")}), &[]),
         tool("history", "Recent messages with a contact, both directions, oldest first.",
-             json!({"with": who("contact name or id"), "limit": {"type": "integer", "default": 50}}), &["with"]),
+             json!({"with": who("contact name or id"), "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50}}), &["with"]),
         tool("send_files", "Send files and/or folders (local paths) to a contact.",
              json!({"to": who("contact name or id"), "paths": {"type": "array", "items": {"type": "string"}}}), &["to", "paths"]),
         tool("my_ticket", "Your gossip ticket. Give it to a person or agent so they can add you as a contact.", json!({}), &[]),
@@ -119,12 +119,17 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
         "inbox" => Ok(messages(ctx.inbox.take_unread(optional_from(ctx, args)?.as_deref()))),
         "wait" => {
             let from = optional_from(ctx, args)?;
-            let secs = args["timeout_secs"].as_u64().unwrap_or(60).clamp(1, 600);
-            Ok(messages(ctx.inbox.wait(Duration::from_secs(secs), from.as_deref()).into_iter().collect()))
+            let secs = match &args["timeout_secs"] {
+                Value::Null => 60.0,
+                v => v.as_f64().ok_or("timeout_secs must be a number of seconds")?,
+            };
+            let wait = Duration::from_secs_f64(secs.clamp(1.0, 600.0));
+            Ok(messages(ctx.inbox.wait(wait, from.as_deref()).into_iter().collect()))
         }
         "history" => {
             let with = who(ctx, args, "with")?;
-            let limit = args["limit"].as_u64().unwrap_or(50);
+            // ponytail: capped at 1000; the daemon reads limit as u32.
+            let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 1000);
             let h = ctx.client.request("msg/history", json!({"peer-id": with.id, "limit": limit}))?;
             Ok(json!(h
                 .as_array()
@@ -137,6 +142,9 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
         "send_files" => {
             let to = who(ctx, args, "to")?;
             let paths = args["paths"].as_array().filter(|p| !p.is_empty()).ok_or("missing paths")?;
+            if !paths.iter().all(Value::is_string) {
+                return Err("paths must all be strings".into());
+            }
             ctx.client.request("blob/send", json!({"to": to.id, "paths": paths}))
         }
         "my_ticket" => Ok(json!({"ticket": ctx.client.request("contact/makeTicket", json!({}))?["ticket"]})),
