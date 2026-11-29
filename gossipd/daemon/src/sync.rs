@@ -263,6 +263,34 @@ async fn serve_first<W, R>(
     }
 }
 
+/// What the receiver still needs of a blob we're resuming. An older peer
+/// (drops `Need`), no reply within 10s, or no live link: everything.
+pub async fn ask_missing(
+    shared: &Arc<Shared>,
+    peer: &PeerInfo,
+    hash: &str,
+    collection: bool,
+    seq: u64,
+) -> iroh_blobs::protocol::ChunkRangesSeq {
+    let everything = crate::blob::all_ranges(collection);
+    let Some(conn) = shared.live_connection(&peer.id) else {
+        return everything;
+    };
+    let Ok((mut send, recv)) = conn.open_bi().await else {
+        return everything;
+    };
+    let msg = WireMsg::Need { hash: hash.to_string(), collection, seq };
+    if write_msg(&mut send, &msg).await.is_err() {
+        return everything;
+    }
+    send.finish().ok();
+    let mut recv = BufReader::new(recv);
+    match tokio::time::timeout(std::time::Duration::from_secs(10), read_msg(&mut recv)).await {
+        Ok(Some(WireMsg::Missing { ranges })) => decode_ranges(&ranges).unwrap_or(everything),
+        _ => everything,
+    }
+}
+
 pub async fn announce_blob(
     shared: &Arc<Shared>,
     peer: &PeerInfo,

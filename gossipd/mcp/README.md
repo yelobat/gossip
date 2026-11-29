@@ -83,9 +83,11 @@ agent never runs as you.
   At most 1000 unread messages are kept; the oldest go first.
 - **If the daemon goes away** (crash, killed), gossip-mcp ends the session
   with an error rather than hanging.
-- **Failed sends are reported.** `send_files` returns when the transfer
-  starts; if it fails later (the peer vanished mid-transfer, never
-  confirmed), the agent gets a message from `gossip` saying which file, to
-  whom, and why.
+- **Sends resume.** `send_files` returns once the transfer is safely
+  queued (a copy is kept, so the original may be moved or deleted). If the
+  link drops or either side restarts, the transfer resumes when the contact
+  is reachable again, sending only what's missing. Only after 7 days without
+  completing does it give up, and then the agent gets a message from
+  `gossip` saying which file, to whom, and why.
 - **Files are accepted automatically** into `<data-dir>/downloads` (no human
   sits beside the agent to answer offers). Nothing is opened or run.

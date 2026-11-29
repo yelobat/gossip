@@ -154,7 +154,9 @@ async fn run(shared: Arc<Shared>, contact_id: String, mut rx: mpsc::UnboundedRec
 
                     Some(DialOutcome::Tor) => {
                         attempts = 0;
-                        if has_messages(&shared, &contact_id) {
+                        if has_messages(&shared, &contact_id)
+                            || crate::blob::pending_transfer_to(&shared, &contact_id)
+                        {
                             let delay = shared.backoff.delay_seconds(0, jitter_roll());
                             next_dial = Some(Instant::now() + Duration::from_secs_f64(delay));
                         }
@@ -176,7 +178,10 @@ fn backoff_or_give_up(
     next_dial: &mut Option<Instant>,
 ) {
     let queued = queued_rows(shared, contact_id);
-    let shares_doc = crate::docs::shares_doc_with(shared, contact_id);
+    // Shared docs and pending file transfers keep redialing (capped
+    // backoff, no attempt cap); plain messages pause at the cap.
+    let shares_doc = crate::docs::shares_doc_with(shared, contact_id)
+        || crate::blob::pending_transfer_to(shared, contact_id);
     if queued.1.is_empty() && !shares_doc {
         return;
     }
@@ -237,7 +242,9 @@ pub fn peer_info(shared: &Arc<Shared>, contact_id: &str) -> Option<PeerInfo> {
 }
 
 fn has_queue(shared: &Arc<Shared>, contact_id: &str) -> bool {
-    has_messages(shared, contact_id) || crate::docs::shares_doc_with(shared, contact_id)
+    has_messages(shared, contact_id)
+        || crate::docs::shares_doc_with(shared, contact_id)
+        || crate::blob::pending_transfer_to(shared, contact_id)
 }
 
 fn has_messages(shared: &Arc<Shared>, contact_id: &str) -> bool {

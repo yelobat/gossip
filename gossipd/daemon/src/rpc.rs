@@ -285,6 +285,19 @@ impl Daemon {
             )
         };
         let blobs_proto = iroh_blobs::BlobsProtocol::new(&blobs, Some(events));
+        // Transfers from before a restart: the view keeps listing them.
+        let initial_transfers: Vec<crate::state::Transfer> = {
+            let names: std::collections::HashMap<String, String> =
+                store.contacts().into_iter().map(|c| (c.id, c.name)).collect();
+            store
+                .transfers()
+                .iter()
+                .map(|r| {
+                    let to = names.get(&r.contact_id).cloned().unwrap_or_default();
+                    crate::state::Transfer::from_row(r, to)
+                })
+                .collect()
+        };
         let shared = Arc::new(Shared {
             notifier: self.notifier.clone(),
             store: Mutex::new(store),
@@ -302,13 +315,14 @@ impl Daemon {
             pushes_in_flight,
             landing: Mutex::new(Default::default()),
             blob_conns: Mutex::new(Default::default()),
-            transfers: Mutex::new(Vec::new()),
+            transfers: Mutex::new(initial_transfers),
             pushing: Mutex::new(Default::default()),
             tor: Mutex::new(None),
             docs: Mutex::new(Default::default()),
         });
         crate::blob::spawn_push_pins(shared.clone(), push_rx);
         net::spawn_accept_loop(shared.clone());
+        crate::blob::resume_transfers(&shared);
         if let Some(mdns) = mdns {
             net::spawn_discovery_nudges(shared.clone(), mdns);
         }
@@ -708,12 +722,18 @@ impl Daemon {
                 error: None,
                 started: ts,
             });
-            reply(Ok(json!({
-                "transfer-id": transfer_id,
-                "name": name,
-                "status": if online { "sending" } else { "waiting" },
-            })));
-            crate::blob::send(shared, contact.id, out, transfer_id, seq).await;
+            // Durable before we answer: a client may quit right after this.
+            match crate::blob::prepare(&shared, &contact.id, &out, &transfer_id, seq, ts).await {
+                Ok(row) => {
+                    reply(Ok(json!({
+                        "transfer-id": transfer_id,
+                        "name": name,
+                        "status": if online { "sending" } else { "waiting" },
+                    })));
+                    crate::blob::spawn_transfer(shared, row);
+                }
+                Err(e) => reply(Err((-32603, e))),
+            }
         });
         Ok(())
     }
@@ -924,8 +944,9 @@ async fn clear_legacy_tags(blobs: &iroh_blobs::api::Store) {
     let Ok(mut tags) = blobs.tags().list().await else { return };
     let mut legacy = Vec::new();
     while let Some(Ok(t)) = tags.next().await {
-        let name = t.name.to_string();
-        if !name.starts_with("xfer:") && !name.starts_with("partial:") {
+        // Raw bytes: Tag's Display wraps the name in quotes.
+        let name: &[u8] = t.name.as_ref();
+        if !name.starts_with(b"xfer:") && !name.starts_with(b"partial:") {
             legacy.push(t.name);
         }
     }

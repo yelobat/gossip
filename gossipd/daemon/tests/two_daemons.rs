@@ -49,8 +49,18 @@ impl Daemon {
     }
 
     fn spawn_with(data_dir: &std::path::Path, port: u16, extra_backoff: Value) -> Self {
+        Self::spawn_env(data_dir, port, extra_backoff, &[])
+    }
+
+    fn spawn_env(
+        data_dir: &std::path::Path,
+        port: u16,
+        extra_backoff: Value,
+        envs: &[(&str, &str)],
+    ) -> Self {
         std::fs::create_dir_all(data_dir).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_gossipd"))
+            .envs(envs.iter().copied())
             .env("GOSSIPD_NO_DISCOVERY", "1")
             // GC every second, so every file leg also proves its blobs stay pinned.
             .env("GOSSIPD_GC_SECS", "1")
@@ -59,7 +69,8 @@ impl Daemon {
             .env("GOSSIPD_CONTROL", data_dir.join("gossip.port"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            // GOSSIPD_TEST_STDERR=1 (with RUST_LOG) shows daemon logs when debugging a test.
+            .stderr(if std::env::var_os("GOSSIPD_TEST_STDERR").is_some() { Stdio::inherit() } else { Stdio::null() })
             .spawn()
             .expect("spawn gossipd");
         let stdin = child.stdin.take().unwrap();
@@ -734,5 +745,153 @@ fn shutdown_exits_right_after_its_reply_even_when_a_peer_vanished() {
     eprintln!("reply-to-exit gap: {gap:?}");
     // Under a third of Emacs' 0.3s, leaving it room to notice the exit.
     assert!(gap < Duration::from_millis(100), "daemon exited {gap:?} after replying to shutdown");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------- resume
+
+/// Two paired daemons in `<tmp>/gossipd-resume-<test>-<pid>`; returns
+/// (base, a, b, b_id, port_a, port_b).
+fn resume_pair(test: &str, envs: &[(&str, &str)]) -> (std::path::PathBuf, Daemon, Daemon, String, u16, u16) {
+    let base = std::env::temp_dir().join(format!("gossipd-resume-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let port = 24000 + (std::process::id() % 12000) as u16 + (test.len() as u16 * 7) % 500;
+    let mut a = Daemon::spawn_env(&base.join("a"), port, json!({}), envs);
+    let mut b = Daemon::spawn_env(&base.join("b"), port + 1, json!({}), envs);
+    let tb = b.request("contact/makeTicket", json!({}))["ticket"].clone();
+    let ta = a.request("contact/makeTicket", json!({}))["ticket"].clone();
+    let b_id = a.request("contact/addTicket", json!({"ticket": tb, "name": "b"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.request("contact/addTicket", json!({"ticket": ta, "name": "a"}));
+    (base, a, b, b_id, port, port + 1)
+}
+
+fn wait_offline(a: &mut Daemon, id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let contacts = a.request("contact/list", json!({}));
+        if contacts.as_array().unwrap().iter().any(|c| c["id"] == id && c["online"] == false) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "peer never went offline");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn wait_transfer_state(d: &mut Daemon, name: &str, state: &str, secs: u64) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let list = d.request("transfer/list", json!({}));
+        if let Some(t) = list.as_array().unwrap().iter().find(|t| t["name"] == name && t["state"] == state) {
+            return t.clone();
+        }
+        assert!(Instant::now() < deadline, "transfer {name} never reached {state}: {list}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn downloads(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir.join("downloads"))
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[test]
+fn pending_transfer_survives_a_sender_restart() {
+    let (base, mut a, mut b, b_id, pa, pb) = resume_pair("srestart", &[]);
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    let payload = vec![3u8; 400_000];
+    let f = base.join("f.bin");
+    std::fs::write(&f, &payload).unwrap();
+    assert_eq!(a.request("blob/send", json!({"to": b_id, "path": f}))["status"], "waiting");
+    a.shutdown();
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    let mut b = Daemon::spawn(&base.join("b"), pb);
+    b.wait_notification(Duration::from_secs(90), |m, p| m == "file/received" && p["name"] == "f.bin");
+    assert_eq!(std::fs::read(base.join("b/downloads/f.bin")).unwrap(), payload);
+    wait_transfer_state(&mut a, "f.bin", "done", 30);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn resumed_transfer_survives_source_deletion() {
+    let (base, mut a, mut b, b_id, _, pb) = resume_pair("srcgone", &[]);
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let f = base.join("gone.bin");
+    std::fs::write(&f, &payload).unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    wait_transfer_state(&mut a, "gone.bin", "waiting", 20);
+    std::fs::remove_file(&f).unwrap();
+    let mut b = Daemon::spawn(&base.join("b"), pb);
+    b.wait_notification(Duration::from_secs(90), |m, p| m == "file/received" && p["name"] == "gone.bin");
+    assert_eq!(std::fs::read(base.join("b/downloads/gone.bin")).unwrap(), payload);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn same_file_twice_both_arrive() {
+    let (base, mut a, mut b, b_id, _, pb) = resume_pair("twice", &[]);
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    let f = base.join("twice.bin");
+    std::fs::write(&f, vec![9u8; 200_000]).unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    let mut b = Daemon::spawn(&base.join("b"), pb);
+    for _ in 0..2 {
+        b.wait_notification(Duration::from_secs(90), |m, p| m == "file/received" && p["name"] == "twice.bin");
+    }
+    assert_eq!(downloads(&base.join("b")), ["twice (1).bin", "twice.bin"]);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn pending_transfer_gives_up_after_ttl_and_frees_its_copy() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("ttl", &[("GOSSIPD_TRANSFER_TTL_SECS", "3")]);
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    let f = base.join("late.bin");
+    std::fs::write(&f, vec![1u8; 300_000]).unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    let failed = a.wait_notification(Duration::from_secs(20), |m, p| m == "transfer/failed" && p["name"] == "late.bin");
+    assert!(failed["error"].as_str().unwrap().contains("gave up"), "{failed}");
+    wait_store_empty(&base.join("a"));
+    a.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn resumed_transfer_already_saved_is_not_saved_twice() {
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("dedupe", &[]);
+    let f = base.join("once.bin");
+    std::fs::write(&f, vec![4u8; 250_000]).unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    b.wait_notification(Duration::from_secs(60), |m, p| m == "file/received" && p["name"] == "once.bin");
+    wait_transfer_state(&mut a, "once.bin", "done", 30);
+    a.shutdown();
+    // As if a crashed after b saved it but before it heard b's confirmation.
+    let conn = rusqlite::Connection::open(base.join("a/gossip.db")).unwrap();
+    let changed = conn.execute("UPDATE transfers SET state='waiting' WHERE name='once.bin'", []).unwrap();
+    assert_eq!(changed, 1, "the transfer should be a persisted row");
+    drop(conn);
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    wait_transfer_state(&mut a, "once.bin", "done", 30);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(downloads(&base.join("b")), ["once.bin"]);
+    a.shutdown();
+    b.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }

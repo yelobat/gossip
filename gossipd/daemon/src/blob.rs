@@ -12,7 +12,9 @@ use iroh_blobs::{Hash, HashAndFormat};
 use serde_json::json;
 
 use crate::net;
+use crate::peer::ensure_peer;
 use crate::state::Shared;
+use crate::store::TransferRow;
 use crate::sync::PeerInfo;
 
 pub struct Outgoing {
@@ -82,27 +84,23 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) -> Result<()
     Ok(())
 }
 
-pub async fn send(
-    shared: Arc<Shared>,
-    contact_id: String,
-    out: Outgoing,
-    transfer_id: String,
+/// Make a transfer durable before anyone is told it started: pin a copy of
+/// `out` in the blob store under `xfer:<id>` and persist the transfer row.
+/// From then on it survives restarts and no longer needs the source files.
+/// On error the transfer is recorded as failed and the reason returned.
+pub async fn prepare(
+    shared: &Arc<Shared>,
+    contact_id: &str,
+    out: &Outgoing,
+    transfer_id: &str,
     seq: u64,
-) {
+    started: f64,
+) -> Result<TransferRow, String> {
     let name = out.label.clone();
     let fail = |msg: String| {
-        shared.store.lock().unwrap().meta_del(&file_key("sent", &contact_id, &seq.to_string()));
-        shared.transfer_update(&transfer_id, |t| {
-            t.state = "failed";
-            t.error = Some(msg.clone());
-        });
-        shared.notifier.notify(
-            "transfer/failed",
-            json!({"transfer-id": transfer_id, "to": contact_id, "name": name, "error": msg}),
-        );
+        give_up(shared, transfer_id, contact_id, &name, seq, &msg);
+        Err(msg)
     };
-    // Temp tags, not persistent ones: the copy in the store is only needed
-    // until this function returns (done or failed), then GC reclaims it.
     let mut entries = Vec::with_capacity(out.files.len());
     let mut _pins = Vec::with_capacity(out.files.len());
     for (rel, path) in &out.files {
@@ -114,117 +112,235 @@ pub async fn send(
             Err(e) => return fail(format!("cannot read {}: {e}", path.display())),
         }
     }
-    let total = out.size.max(1);
-    let (hash, ranges, _root_tag) = if out.collection {
+    let (hash, _root_tag) = if out.collection {
         let collection: Collection = entries.into_iter().collect();
         match collection.store(&shared.blobs).await {
-            Ok(tag) => (tag.hash(), ChunkRangesSeq::all(), Some(tag)),
+            Ok(tag) => (tag.hash(), Some(tag)),
             Err(e) => return fail(format!("cannot build collection: {e}")),
         }
     } else {
-        (entries[0].1, ChunkRangesSeq::root(), None)
+        (entries[0].1, None)
     };
-
-    let mut failures = 0;
-    let mut announced_wait = false;
-    let (conn, contact) = loop {
-        let Some(contact) = shared.store.lock().unwrap().contact(&contact_id) else {
-            return fail("contact was removed".into());
-        };
-        let addr = match net::endpoint_addr(&contact.endpoint_id, &contact.addrs) {
-            Ok(a) => a,
-            Err(e) => return fail(e),
-        };
-        let linked = shared.is_connected(&contact_id);
-        let dial = shared.endpoint.connect(addr, iroh_blobs::protocol::ALPN);
-        let err = match tokio::time::timeout(Duration::from_secs(if linked { 60 } else { 5 }), dial).await {
-            Ok(Ok(c)) => break (c, contact),
-            Ok(Err(e)) => e.to_string(),
-            Err(_) => "timed out".to_string(),
-        };
-        if shared.is_connected(&contact_id) {
-            failures += 1;
-            if failures >= 5 {
-                return fail(format!("cannot reach {}: {err}", contact.name));
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        }
-        if !announced_wait {
-            announced_wait = true;
-            shared.transfer_update(&transfer_id, |t| t.state = "waiting");
-            shared.notifier.notify(
-                "transfer/waiting",
-                json!({"transfer-id": transfer_id, "to": contact_id,
-                       "to-name": contact.name, "name": name}),
-            );
-        }
-        while !shared.is_connected(&contact_id) {
-            if shared.store.lock().unwrap().contact(&contact_id).is_none() {
-                return fail("contact was removed".into());
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
+    if let Err(e) = shared.blobs.tags().set(xfer_tag(transfer_id), content(hash, out.collection)).await {
+        return fail(format!("cannot keep a copy to send: {e}"));
+    }
+    let row = TransferRow {
+        id: transfer_id.to_string(),
+        contact_id: contact_id.to_string(),
+        name,
+        files: out.files.len() as u64,
+        size: out.size,
+        hash: hash.to_string(),
+        collection: out.collection,
+        seq,
+        started,
+        state: "waiting".into(),
+        error: None,
     };
+    shared.store.lock().unwrap().transfer_insert(&row);
+    Ok(row)
+}
 
-    shared.transfer_update(&transfer_id, |t| t.state = "sending");
-    let conn_keepalive = conn.clone();
-    let mut progress = shared
-        .blobs
-        .remote()
-        .execute_push(conn, PushRequest::new(hash, ranges))
-        .stream();
-    let mut last_percent = 0u64;
+fn xfer_tag(transfer_id: &str) -> String {
+    format!("xfer:{transfer_id}")
+}
+
+/// How long a transfer keeps trying (default 7 days).
+pub fn transfer_ttl() -> f64 {
+    std::env::var("GOSSIPD_TRANSFER_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7.0 * 86400.0)
+}
+
+/// The only way a transfer fails: it can't be prepared, or it gave up.
+fn give_up(shared: &Shared, transfer_id: &str, contact_id: &str, name: &str, seq: u64, msg: &str) {
+    {
+        let store = shared.store.lock().unwrap();
+        store.meta_del(&file_key("sent", contact_id, &seq.to_string()));
+    }
+    shared.transfer_update(transfer_id, |t| {
+        t.state = "failed";
+        t.error = Some(msg.to_string());
+    });
+    shared.notifier.notify(
+        "transfer/failed",
+        json!({"transfer-id": transfer_id, "to": contact_id, "name": name, "error": msg}),
+    );
+}
+
+pub fn spawn_transfer(shared: Arc<Shared>, row: TransferRow) {
+    tokio::spawn(run_transfer(shared, row));
+}
+
+/// On startup: forget old finished transfers and expired partials, and
+/// resume every transfer that was still under way.
+pub fn resume_transfers(shared: &Arc<Shared>) {
+    let ttl = transfer_ttl();
+    let cutoff = crate::state::now_ts() - ttl;
+    let (rows, expired) = {
+        let store = shared.store.lock().unwrap();
+        store.transfer_prune(cutoff);
+        let expired: Vec<String> = store
+            .meta_with_prefix("partial:")
+            .into_iter()
+            .filter(|(_, v)| {
+                serde_json::from_str::<serde_json::Value>(v)
+                    .ok()
+                    .and_then(|v| v["started"].as_f64())
+                    .is_none_or(|t| t < cutoff)
+            })
+            .map(|(k, _)| k)
+            .collect();
+        (store.transfers(), expired)
+    };
+    for key in expired {
+        if let Some(h) = key.strip_prefix("partial:").and_then(|h| h.parse::<Hash>().ok()) {
+            let shared = shared.clone();
+            tokio::spawn(async move { forget_partial(&shared, &h).await });
+        }
+    }
+    let pending: Vec<_> = rows.into_iter().filter(|r| r.state == "waiting" || r.state == "sending").collect();
+    tracing::debug!(n = pending.len(), "resuming transfers");
+    for row in pending {
+        spawn_transfer(shared.clone(), row);
+    }
+}
+
+pub fn pending_transfer_to(shared: &Shared, contact_id: &str) -> bool {
+    shared
+        .store
+        .lock()
+        .unwrap()
+        .transfers()
+        .iter()
+        .any(|t| t.contact_id == contact_id && (t.state == "waiting" || t.state == "sending"))
+}
+
+/// Deliver one persisted transfer: wait for a link, send what the receiver
+/// is missing, announce; repeat on any failure until confirmed or expired.
+async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
+    let TransferRow { id, contact_id, name, size, collection, seq, started, .. } = row.clone();
+    let Ok(hash) = row.hash.parse::<Hash>() else {
+        return give_up(&shared, &id, &contact_id, &name, seq, "corrupt transfer record");
+    };
+    let total = size.max(1);
     let progress_note = |percent: u64| {
         shared.notifier.notify(
             "transfer/progress",
-            json!({"transfer-id": transfer_id, "to": contact_id, "name": name, "percent": percent}),
+            json!({"transfer-id": id, "to": contact_id, "name": name, "percent": percent}),
         );
     };
-    while let Some(item) = progress.next().await {
-        match item {
-            PushProgressItem::Progress(bytes) => {
-                let percent = (bytes * 100 / total).min(99);
-                if percent > last_percent {
-                    last_percent = percent;
-                    shared.transfer_update(&transfer_id, |t| t.sent = bytes.min(out.size));
-                    progress_note(percent);
-                }
-            }
-            PushProgressItem::Done(_) => {
-                // "Done" = queued on our side; on a slow link the bytes are
-                // still in flight, and closing now would discard them. The
-                // receiver answers the announce once the file has landed.
-                let peer = PeerInfo {
-                    id: contact.id.clone(),
-                    name: contact.name.clone(),
-                    master: contact.master_pub,
-                };
-                let confirmed = crate::sync::announce_blob(
-                    &shared,
-                    &peer,
-                    &hash.to_string(),
-                    &name,
-                    total,
-                    out.collection,
-                    seq,
-                )
-                .await;
-                conn_keepalive.close(0u32.into(), b"done");
-                if !confirmed {
-                    return fail(format!("{} never confirmed receiving it", contact.name));
-                }
-                progress_note(100);
-                shared.transfer_update(&transfer_id, |t| {
-                    t.state = "done";
-                    t.sent = out.size;
-                });
-                return;
-            }
-            PushProgressItem::Error(e) => return fail(format!("push failed: {e}")),
+    let waiting = |error: Option<String>| {
+        if let Some(e) = &error {
+            tracing::debug!(transfer = %id, error = %e, "transfer waiting to retry");
         }
+        shared.transfer_update(&id, |t| {
+            t.state = "waiting";
+            t.error = error;
+        })
+    };
+    loop {
+        if crate::state::now_ts() > started + transfer_ttl() {
+            let days = (transfer_ttl() / 86400.0).round().max(1.0);
+            give_up(&shared, &id, &contact_id, &name, seq, &format!("gave up after {days} days"));
+            shared.blobs.tags().delete(xfer_tag(&id)).await.ok();
+            return;
+        }
+        let Some(contact) = shared.store.lock().unwrap().contact(&contact_id) else {
+            give_up(&shared, &id, &contact_id, &name, seq, "contact was removed");
+            shared.blobs.tags().delete(xfer_tag(&id)).await.ok();
+            return;
+        };
+        if !shared.is_connected(&contact_id) {
+            waiting(None);
+            shared.notifier.notify(
+                "transfer/waiting",
+                json!({"transfer-id": id, "to": contact_id, "to-name": contact.name, "name": name}),
+            );
+            ensure_peer(&shared, &contact_id).send(crate::state::PeerCmd::Nudge).ok();
+            while !shared.is_connected(&contact_id) && crate::state::now_ts() <= started + transfer_ttl() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            continue;
+        }
+        let peer = PeerInfo { id: contact.id.clone(), name: contact.name.clone(), master: contact.master_pub };
+        let ranges = crate::sync::ask_missing(&shared, &peer, &row.hash, collection, seq).await;
+        tracing::debug!(transfer = %id, missing = ?ranges, "resuming transfer");
+        let mut blob_conn = None;
+        if !ranges.is_empty() {
+            let addr = match net::endpoint_addr(&contact.endpoint_id, &contact.addrs) {
+                Ok(a) => a,
+                Err(e) => return give_up(&shared, &id, &contact_id, &name, seq, &e),
+            };
+            let dial = shared.endpoint.connect(addr, iroh_blobs::protocol::ALPN);
+            let conn = match tokio::time::timeout(Duration::from_secs(60), dial).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    waiting(Some(e.to_string()));
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                Err(_) => {
+                    waiting(Some("dial timed out".into()));
+                    continue;
+                }
+            };
+            shared.transfer_update(&id, |t| {
+                t.state = "sending";
+                t.error = None;
+            });
+            let mut progress =
+                shared.blobs.remote().execute_push(conn.clone(), PushRequest::new(hash, ranges)).stream();
+            let mut last_percent = 0u64;
+            let mut pushed = false;
+            while let Some(item) = progress.next().await {
+                match item {
+                    PushProgressItem::Progress(bytes) => {
+                        let percent = (bytes * 100 / total).min(99);
+                        if percent > last_percent {
+                            last_percent = percent;
+                            shared.transfer_update(&id, |t| t.sent = bytes.min(size));
+                            progress_note(percent);
+                        }
+                    }
+                    PushProgressItem::Done(_) => {
+                        pushed = true;
+                        break;
+                    }
+                    PushProgressItem::Error(e) => {
+                        waiting(Some(format!("push interrupted: {e}")));
+                        break;
+                    }
+                }
+            }
+            if !pushed {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            // "Done" = queued on our side; keep the connection until the
+            // receiver confirms the file has landed.
+            blob_conn = Some(conn);
+        }
+        let confirmed =
+            crate::sync::announce_blob(&shared, &peer, &row.hash, &name, total, collection, seq).await;
+        if let Some(c) = blob_conn {
+            c.close(0u32.into(), b"done");
+        }
+        if !confirmed {
+            waiting(Some(format!("{} hasn't confirmed receiving it yet", contact.name)));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+        progress_note(100);
+        shared.transfer_update(&id, |t| {
+            t.state = "done";
+            t.sent = size;
+            t.error = None;
+        });
+        shared.blobs.tags().delete(xfer_tag(&id)).await.ok();
+        return;
     }
-    fail("push ended without completing".into());
 }
 
 pub fn claim(dir: &Path, name: &str, as_dir: bool) -> std::io::Result<PathBuf> {

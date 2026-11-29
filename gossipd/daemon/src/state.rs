@@ -67,14 +67,19 @@ impl Shared {
     }
 
     pub fn transfer_update(&self, id: &str, f: impl FnOnce(&mut Transfer)) {
-        let snapshot = {
+        let (snapshot, changed) = {
             let mut all = self.transfers.lock().unwrap();
             let Some(t) = all.iter_mut().find(|t| t.id == id) else {
                 return;
             };
+            let before = (t.state, t.error.clone());
             f(t);
-            t.clone()
+            (t.clone(), before != (t.state, t.error.clone()))
         };
+        if changed {
+            // Persist state changes (not progress) for resuming after a restart.
+            self.store.lock().unwrap().transfer_set_state(id, snapshot.state, snapshot.error.as_deref());
+        }
         self.notifier
             .notify("transfer/update", serde_json::to_value(&snapshot).unwrap());
     }
@@ -118,6 +123,29 @@ pub struct Transfer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub started: f64,
+}
+
+impl Transfer {
+    /// The in-memory view of a persisted transfer (startup).
+    pub fn from_row(r: &crate::store::TransferRow, to_name: String) -> Self {
+        let state = match r.state.as_str() {
+            "done" => "done",
+            "failed" => "failed",
+            _ => "waiting",
+        };
+        Transfer {
+            id: r.id.clone(),
+            to: r.contact_id.clone(),
+            to_name,
+            name: r.name.clone(),
+            files: r.files as usize,
+            size: r.size,
+            sent: if state == "done" { r.size } else { 0 },
+            state,
+            error: r.error.clone(),
+            started: r.started,
+        }
+    }
 }
 
 pub enum FileDecision {
