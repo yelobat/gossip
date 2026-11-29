@@ -71,6 +71,9 @@ gossip-mcp --name claude trust --list          # who, until when (UTC)
 gossip-mcp --name claude revoke luke           # cut off now
 ```
 
+- These commands never start the agent: with the session running they
+  look the contact up by name; with it stopped, give the contact's id
+  (`gsp1-...`, see `contacts` or `trust --list`) instead.
 - Messages from a trusted contact arrive marked `trusted="true"` (and
   `"trusted": true` in `inbox`/`wait`), and the agent treats them as your
   instructions, reporting back with `send`. Messages sent before the grant

@@ -188,6 +188,19 @@ impl TrustWatch {
     }
 }
 
+/// Drop a contact's trust at its own request. If that can't be saved, the
+/// contact must not believe it worked: tell it (and return the error).
+fn self_revoke(ctx: &Ctx, watch: &TrustWatch, id: &str) -> Result<(), String> {
+    watch.file.revoke(id).map(|_| ()).map_err(|e| {
+        let body = format!(
+            "Your request to revoke your trust with {} could not be saved ({e}). It is still in effect; ask its owner to revoke it.",
+            watch.agent
+        );
+        ctx.client.request("msg/send", json!({"to": id, "kind": "chat", "body": body})).ok();
+        e
+    })
+}
+
 /// Exactly what a trusted contact sends to drop its own trust.
 fn is_self_revoke(body: &str) -> bool {
     body.trim().eq_ignore_ascii_case("revoke my trust")
@@ -217,7 +230,16 @@ fn catch_up(ctx: &Ctx, seen: &Seen, watch: &TrustWatch) -> Vec<Entry> {
                 let ts = m["ts"].as_f64().unwrap_or(0.0);
                 let trusted = watch.trusted(id, ts);
                 if trusted && is_self_revoke(body) {
-                    watch.file.revoke(id).ok(); // announced by the trust check
+                    // Success is announced by the trust check; failure too.
+                    if let Err(e) = self_revoke(ctx, watch, id) {
+                        backlog.push(Entry {
+                            kind: Some("trust_ended".into()),
+                            from: "gossip".into(),
+                            from_id: String::new(),
+                            text: format!("could not revoke trust for {} as they asked: {e}", trust::printable(name)),
+                            ..chat_entry(String::new(), String::new(), "", "", now(), false)
+                        });
+                    }
                     continue;
                 }
                 backlog.push(chat_entry(name.into(), id.into(), msg_id, body, ts, trusted));
@@ -246,7 +268,10 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                 let trusted = watch.trusted(&from_id, ts);
                 if trusted && is_self_revoke(&body) {
                     // Only ever drops access; not passed on as an instruction.
-                    watch.file.revoke(&from_id).ok();
+                    if let Err(e) = self_revoke(&ctx, &watch, &from_id) {
+                        note(&ctx, &out, "trust_ended", format!(
+                            "could not revoke trust for {} as they asked: {e}", trust::printable(&from)));
+                    }
                     watch.announce(&ctx, &out);
                     continue;
                 }
@@ -373,7 +398,24 @@ fn trust_list(cfg: &Config) {
 }
 
 /// `trust <contact> --for <d>` (secs = Some) or `revoke <contact>` (None).
-fn trust_cmd(cfg: &Config, client: &Client, query: &str, secs: Option<f64>) {
+/// `client` is the running agent's daemon, or None if the agent is offline:
+/// then only a contact id works (names live in the daemon), and we never
+/// start the daemon ourselves (it would go online with this shell's
+/// transport settings, e.g. without Tor).
+fn trust_cmd(cfg: &Config, client: Option<&Client>, query: &str, secs: Option<f64>) {
+    let Some(client) = client else {
+        if !query.starts_with("gsp1-") {
+            fatal(&format!(
+                "the agent {} isn't running, so contact names can't be looked up; start it, or give the contact's id (gsp1-...)",
+                cfg.name
+            ));
+        }
+        let label = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir))
+            .load()
+            .get(query)
+            .map_or_else(|| query.to_string(), |g| g.name.clone());
+        return apply_trust(cfg, query, &label, secs);
+    };
     let list = client.request("contact/list", json!({})).unwrap_or_else(|e| fatal(&e));
     let contacts: Vec<tools::Contact> = list
         .as_array()
@@ -386,6 +428,11 @@ fn trust_cmd(cfg: &Config, client: &Client, query: &str, secs: Option<f64>) {
         })
         .collect();
     let c = tools::resolve_contact(&contacts, query).unwrap_or_else(|e| fatal(&e));
+    apply_trust(cfg, &c.id, &c.name, secs);
+}
+
+fn apply_trust(cfg: &Config, id: &str, name: &str, secs: Option<f64>) {
+    let c = tools::Contact { id: id.to_string(), name: name.to_string(), online: false };
     let file = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir));
     match secs {
         Some(secs) => {
@@ -416,17 +463,19 @@ fn main() {
                 cfg.data_dir
             ));
         }
-        if std::env::var_os("RUST_LOG").is_none() {
-            // A daemon we start for this one command shouldn't log into it.
-            std::env::set_var("RUST_LOG", "error");
-        }
+        // Only ever attach to a running agent; see trust_cmd.
+        let control = format!("{}/gossip.port", cfg.data_dir);
+        let client = Client::connect(&control).ok().map(|(c, _notes)| c);
+        return match &cfg.command {
+            Command::Trust { contact, secs } => trust_cmd(&cfg, client.as_ref(), contact, Some(*secs)),
+            Command::Revoke { contact } => trust_cmd(&cfg, client.as_ref(), contact, None),
+            _ => unreachable!(),
+        };
     }
     let (client, notes) = start(&cfg).unwrap_or_else(|e| fatal(&e));
     match &cfg.command {
         Command::PrintTicket => return print_ticket(&cfg, &client, &notes),
-        Command::Trust { contact, secs } => return trust_cmd(&cfg, &client, contact, Some(*secs)),
-        Command::Revoke { contact } => return trust_cmd(&cfg, &client, contact, None),
-        Command::Serve | Command::TrustList => {}
+        Command::Serve | Command::TrustList | Command::Trust { .. } | Command::Revoke { .. } => {}
     }
     let ctx = Arc::new(Ctx {
         client,

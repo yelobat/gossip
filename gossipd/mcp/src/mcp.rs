@@ -27,6 +27,7 @@ impl Out {
 
     /// notifications/claude/channel; drops meta keys not matching [A-Za-z0-9_]+.
     pub fn channel(&self, content: &str, meta: &[(&str, &str)]) {
+        let content = &defang(content);
         let meta: serde_json::Map<String, Value> = meta
             .iter()
             .filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
@@ -35,6 +36,28 @@ impl Out {
         self.send(&json!({"jsonrpc": "2.0", "method": "notifications/claude/channel",
                           "params": {"content": content, "meta": meta}}));
     }
+}
+
+/// Channel content is rendered inside `<channel …>` tags, so a message body
+/// containing `</channel>` or `<channel trusted="true">` could fake a second,
+/// trusted event. Neutralise those tags (any case) in the text the model
+/// reads; the inbox keeps the exact text inside JSON.
+pub fn defang(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &lower[i..];
+        if rest.starts_with("<channel") || rest.starts_with("</channel") {
+            out.push('\u{2039}'); // ‹ in place of <
+            i += 1;
+        } else {
+            let c = s[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
 }
 
 pub type ToolFn = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
