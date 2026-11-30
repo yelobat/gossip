@@ -84,7 +84,11 @@ gossip-mcp --name claude revoke luke           # cut off now
 - Only these commands can grant trust; there is no tool for it, so no
   message can talk the agent into trusting someone.
 - Tool permission prompts still appear in the agent's terminal. For
-  unattended work, start the session in a more permissive mode.
+  unattended work, start the session in a more permissive mode. Auto
+  mode may still block a `send` that carries sensitive data (e.g. a
+  listing of `~`): it doesn't know about gossip trust, and that's the
+  last check if a trusted contact's key is ever stolen. Approve such
+  sends one at a time rather than allow-listing `send`.
 - Treat trust like a short-lived SSH key: whoever holds that contact's key
   can make the agent work. A session already running commands could, in
   principle, edit `trust.json` itself, so keep grants short.
