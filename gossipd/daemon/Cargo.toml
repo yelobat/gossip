@@ -12,10 +12,10 @@ getrandom = "0.3"
 ed25519-dalek.workspace = true
 postcard.workspace = true
 data-encoding.workspace = true
-iroh = "1.0.3"
-iroh-mainline-address-lookup = "0.5"
-iroh-mdns-address-lookup = "0.5"
-iroh-blobs = { version = "0.103", features = ["fs-store"] }
+iroh = "1.7"
+iroh-mainline-address-lookup = "0.6"
+iroh-mdns-address-lookup = "0.6"
+iroh-blobs = { version = "0.105", features = ["fs-store"] }
 futures-lite = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 tracing = "0.1"

@@ -465,8 +465,8 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
-            // "Done" = queued on our side; keep the connection until the
-            // receiver confirms the file has landed.
+            // Not every version waits for the bytes to be stored before saying
+            // so; keep the connection until the receiver confirms the file.
             blob_conn = Some(conn);
         }
         let confirmed =
@@ -702,7 +702,7 @@ pub fn spawn_push_pins(
     shared: Arc<Shared>,
     mut rx: tokio::sync::mpsc::Receiver<iroh_blobs::provider::events::ProviderMessage>,
 ) {
-    use iroh_blobs::provider::events::{AbortReason, ProviderMessage};
+    use iroh_blobs::provider::events::ProviderMessage;
     // ponytail: an announce arriving later than this finds nothing to save
     // and warns; the sender retries announcing for ~10s, so 5 min is ample.
     // Tests shorten it with GOSSIPD_PUSH_GRACE_SECS.
@@ -711,18 +711,7 @@ pub fn spawn_push_pins(
     );
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            let msg = match msg {
-                ProviderMessage::PushRequestReceived(msg) => msg,
-                ProviderMessage::GetRequestReceived(msg) => {
-                    msg.tx.send(Err(AbortReason::Permission)).await.ok();
-                    continue;
-                }
-                ProviderMessage::GetManyRequestReceived(msg) => {
-                    msg.tx.send(Err(AbortReason::Permission)).await.ok();
-                    continue;
-                }
-                _ => continue,
-            };
+            let ProviderMessage::PushRequestReceived(msg) = msg else { continue };
             let req = &msg.inner.request;
             let content = if req.ranges.is_blob() {
                 HashAndFormat::raw(req.hash)

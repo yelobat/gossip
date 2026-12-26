@@ -237,7 +237,7 @@ impl Daemon {
 }
 
 /// Files the blob store holds outside its db (blobs over the 16 KiB inline
-/// limit, plus any outboard iroh-blobs forgot to remove).
+/// limit, plus any sidecar left behind).
 fn store_files(data_dir: &std::path::Path) -> usize {
     std::fs::read_dir(data_dir.join("blobs/data")).map(|d| d.count()).unwrap_or(0)
 }
@@ -1195,4 +1195,21 @@ fn a_contact_who_has_not_added_us_does_not_flicker_online() {
     a.shutdown();
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Before 0.105 iroh-blobs left `.obao4` and friends behind for every received
+/// file, and later versions don't know about them.
+#[test]
+fn sidecar_files_of_an_older_version_are_removed() {
+    let dir = std::env::temp_dir().join(format!("gossipd-sidecar-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("blobs/data");
+    std::fs::create_dir_all(&data).unwrap();
+    for ext in ["obao4", "sizes4", "bitfield"] {
+        std::fs::write(data.join(format!("{}.{ext}", "5".repeat(64))), b"left over").unwrap();
+    }
+    let mut d = Daemon::spawn(&dir, 0);
+    wait_store_empty(&dir);
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

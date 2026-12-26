@@ -279,19 +279,21 @@ impl Daemon {
 
         let (push_tx, push_rx) = tokio::sync::mpsc::channel(32);
         let events = {
-            use iroh_blobs::provider::events::{EventMask, EventSender, RequestMode};
+            use iroh_blobs::provider::events::{
+                ConnectMode, EventMask, EventSender, ObserveMode, RequestMode, ThrottleMode,
+            };
             EventSender::new(
                 push_tx,
-                // ponytail: iroh-blobs 0.103 reads `mask.get` for get,
-                // get-many AND push requests (`EventSender::request`), so
-                // `get` is what actually routes pushes to spawn_push_pins.
-                // That handler also refuses gets: gossip only pushes, and
-                // nobody should fetch our blobs by hash. Set `push` too for
-                // when upstream fixes it.
+                // gossip only pushes; nobody may fetch our blobs by hash, or
+                // ask whether we have one. Every kind is spelled out because
+                // iroh-blobs allows both kinds of fetch by default.
                 EventMask {
-                    get: RequestMode::InterceptLog,
+                    connected: ConnectMode::None,
+                    get: RequestMode::Disabled,
+                    get_many: RequestMode::Disabled,
+                    observe: ObserveMode::Disabled,
                     push: RequestMode::InterceptLog,
-                    ..EventMask::DEFAULT
+                    throttle: ThrottleMode::None,
                 },
             )
         };
@@ -956,14 +958,11 @@ impl Daemon {
 /// race; the transfer then fails visibly and can be resent. Steady incoming
 /// traffic postpones GC until a quiet moment.
 ///
-/// Also works around an iroh-blobs 0.103 bug: a received blob goes through a
-/// "partial" phase with `.data`, `.obao4`, `.sizes4` and `.bitfield` files;
-/// on completion only `.data` stays referenced (small outboards are inlined)
-/// and the sidecars are never removed, not even on delete. A sidecar with no
-/// `.data` beside it is such an orphan: the store creates/moves `.data`
-/// first, and we only import with `ImportMode::Copy`, so any live entry with
-/// sidecars has its data file. Drop the sweep once upstream cleans up in
-/// `PartialFileStorage::into_complete`.
+/// Also removes what iroh-blobs before 0.105 left behind in stores that
+/// predate the upgrade: `.obao4`, `.sizes4` and `.bitfield` sidecars of
+/// received files, which outlive their `.data`. The store creates `.data`
+/// first, and we only import with `ImportMode::Copy`, so a sidecar with no
+/// `.data` beside it belongs to no live entry.
 fn gc_guard(
     data_dir: std::path::PathBuf,
     pushes: Arc<Mutex<crate::state::PushesLanding>>,

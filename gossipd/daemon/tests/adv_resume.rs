@@ -700,3 +700,36 @@ fn a_reannounced_offer_is_not_asked_twice() {
     assert_eq!(offers, 1, "asked {offers} times about one file");
     w.done();
 }
+
+/// gossip only pushes: a contact who knows the hash of a file we hold (here
+/// one on its way to someone else) can't fetch it, or learn that we have it.
+#[test]
+fn a_contact_cannot_fetch_our_files_by_hash() {
+    use iroh_blobs::protocol::{GetManyRequest, GetRequest, ObserveRequest};
+    let (mut w, atk) = world("fetch", 10, true);
+    w.carol.take().unwrap().shutdown();
+    let secret = rand_bytes(300_000, 33);
+    let f = w.base.join("secret.bin");
+    std::fs::write(&f, &secret).unwrap();
+    let cid = w.carol_id_at_v.clone().unwrap();
+    w.v.request("blob/send", json!({"to": cid, "path": f}));
+    std::thread::sleep(Duration::from_secs(2));
+    let h = Hash::new(&secret);
+    let limit = Duration::from_secs(5);
+    let (got, seen) = atk.rt.block_on(async {
+        let remote = atk.store.remote();
+        let conn = atk.ep.connect(atk.victim.clone(), iroh_blobs::protocol::ALPN).await.unwrap();
+        let many = GetManyRequest::new(vec![h], ChunkRangesSeq::root());
+        let _ = tokio::time::timeout(limit, remote.execute_get_many(conn.clone(), many)).await;
+        let got_many = atk.store.has(h).await.unwrap();
+        let conn = atk.ep.connect(atk.victim.clone(), iroh_blobs::protocol::ALPN).await.unwrap();
+        let _ = tokio::time::timeout(limit, remote.execute_get(conn.clone(), GetRequest::blob(h))).await;
+        let got_one = atk.store.has(h).await.unwrap();
+        let mut watch = std::pin::pin!(remote.observe(conn, ObserveRequest::new(h)));
+        let first = tokio::time::timeout(limit, futures_lite::StreamExt::next(&mut watch)).await;
+        ((got_many, got_one), matches!(first, Ok(Some(Ok(b))) if !b.is_empty()))
+    });
+    w.done();
+    assert_eq!(got, (false, false), "fetched the file by hash (get_many, get)");
+    assert!(!seen, "observing the hash tells them we hold the file");
+}
