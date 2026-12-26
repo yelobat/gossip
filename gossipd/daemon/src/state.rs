@@ -29,7 +29,8 @@ pub struct Shared {
     pub peers: Mutex<HashMap<String, mpsc::UnboundedSender<PeerCmd>>>,
     pub conns: Mutex<HashMap<String, iroh::endpoint::Connection>>,
     pub inbound_seen: Mutex<bool>,
-    pub pending_files: Mutex<HashMap<String, PendingFile>>,
+    /// Offers (`blob::Offer`) the user just answered, while that's carried out.
+    pub answering: Mutex<std::collections::HashSet<String>>,
     /// Incoming pushes still transferring, per blob: an announce waits for
     /// these instead of a fixed timeout (slow links take minutes).
     pub landing: Mutex<HashMap<iroh_blobs::Hash, usize>>,
@@ -45,8 +46,9 @@ pub struct Shared {
     /// instead of saving the file twice.
     pub announcing: Mutex<std::collections::HashSet<(String, u64)>>,
     pub transfers: Mutex<Vec<Transfer>>,
-    /// Peers with a push running; the flag asks it to run once more.
-    pub pushing: Mutex<HashMap<String, bool>>,
+    /// Links (by stable id) with a push running; the flag asks it to run
+    /// once more.
+    pub pushing: Mutex<HashMap<usize, bool>>,
     pub tor: Mutex<Option<std::sync::Arc<crate::tor::TorState>>>,
     pub docs: Mutex<crate::docs::Docs>,
 }
@@ -198,16 +200,6 @@ pub enum FileDecision {
     Accept,
     Reject,
     Ask,
-}
-
-pub struct PendingFile {
-    pub hash: String,
-    pub name: String,
-    pub peer: crate::sync::PeerInfo,
-    pub collection: bool,
-    pub seq: Option<u64>,
-    /// Keeps the bytes safe from GC until the user answers.
-    pub pin: Option<TempTag>,
 }
 
 pub fn now_ts() -> f64 {

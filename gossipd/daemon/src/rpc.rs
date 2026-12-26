@@ -115,7 +115,7 @@ impl Daemon {
         origin: &crate::ClientHandle,
     ) -> Result<Value, (i64, String)> {
         match method {
-            "init" => self.init(params).await,
+            "init" => self.init(params, origin).await,
             "identity/get" => Ok(self.identity()),
             "identity/setName" => {
                 if let Some(name) = params["name"].as_str() {
@@ -187,8 +187,10 @@ impl Daemon {
         }
     }
 
-    async fn init(&mut self, params: Value) -> Result<Value, (i64, String)> {
+    async fn init(&mut self, params: Value, origin: &crate::ClientHandle) -> Result<Value, (i64, String)> {
         if let Some(s) = &self.session {
+            let offers = crate::blob::offers(&s.shared.store.lock().unwrap());
+            self.announce_offers(&offers, origin);
             if let Some(name) = params["display-name"].as_str().filter(|n| !n.is_empty()) {
                 self.display_name = name.to_string();
                 s.shared
@@ -270,8 +272,10 @@ impl Daemon {
                 .map_err(|e| (-32603, format!("cannot open blob store: {e}")))?;
         let blobs: iroh_blobs::api::Store = blob_store.deref().clone();
         // Older builds tagged every sent file forever; clear those so GC can
-        // reclaim them, but keep resume state (our pending sends, partials).
-        clear_legacy_tags(&blobs).await;
+        // reclaim them, but keep resume state (our pending sends, partials)
+        // and files waiting for the user's answer.
+        let offers = crate::blob::offers(&store);
+        clear_legacy_tags(&blobs, &offers).await;
 
         let (push_tx, push_rx) = tokio::sync::mpsc::channel(32);
         let events = {
@@ -319,7 +323,7 @@ impl Daemon {
             peers: Mutex::new(Default::default()),
             conns: Mutex::new(Default::default()),
             inbound_seen: Mutex::new(false),
-            pending_files: Mutex::new(Default::default()),
+            answering: Mutex::new(Default::default()),
             pushes,
             delivered: Mutex::new(Default::default()),
             announcing: Mutex::new(Default::default()),
@@ -358,7 +362,15 @@ impl Daemon {
         self.session = Some(Session { keys: Arc::new(keys), shared });
         tracing::info!(node = %self.node_id(), backoff = ?self.backoff,
                        transport = ?self.transport, "init");
+        self.announce_offers(&offers, origin);
         Ok(self.identity())
+    }
+
+    /// Ask a client that just connected about files still waiting for an answer.
+    fn announce_offers(&self, offers: &[crate::blob::Offer], origin: &crate::ClientHandle) {
+        for offer in offers {
+            self.notifier.notify_client(origin.id(), "file/incoming", offer.note());
+        }
     }
 
     fn identity(&self) -> Value {
@@ -436,7 +448,7 @@ impl Daemon {
         let body = params["body"].as_str().unwrap_or("");
         let (entry, online) = {
             let store = s.shared.store.lock().unwrap();
-            let seq = store.frontier(&s.shared.my_master, &contact.master_pub) + 1;
+            let seq = store.next_seq(&s.shared.my_master, &contact.master_pub);
             let entry = LogEntry::sign(
                 &s.keys.master,
                 contact.master_pub,
@@ -545,31 +557,34 @@ impl Daemon {
             .as_str()
             .filter(|d| !d.is_empty())
             .map(|d| std::path::PathBuf::from(shellexpand_home(d)));
-        let pending = s.shared.pending_files.lock().unwrap().remove(id);
-        let Some(p) = pending else {
+        let offer = {
+            // Claimed under the store lock, so a second answer can't slip in
+            // as the first one finishes.
+            let store = s.shared.store.lock().unwrap();
+            let offer = crate::blob::offers(&store).into_iter().find(|o| o.id == id);
+            offer.filter(|_| s.shared.answering.lock().unwrap().insert(id.to_string()))
+        };
+        let Some(o) = offer else {
             return Err((-32602, format!("no pending file {id}")));
         };
-        if accept {
-            tokio::spawn(crate::blob::received(
-                s.shared.clone(),
-                p.peer,
-                p.hash,
-                p.name,
-                p.collection,
-                dir,
-                p.seq,
-                p.pin,
-            ));
-        } else {
-            if let Ok(h) = p.hash.parse() {
-                let shared = s.shared.clone();
-                tokio::spawn(async move { crate::blob::forget_partial(&shared, &h).await });
-            }
+        if !accept {
             s.shared.notifier.notify(
                 "file/declined",
-                json!({"from": p.peer.id, "from-name": p.peer.name, "name": p.name}),
+                json!({"from": o.from, "from-name": o.from_name, "name": o.name}),
             );
         }
+        let shared = s.shared.clone();
+        tokio::spawn(async move {
+            let peer = crate::peer::peer_info(&shared, &o.from).filter(|_| accept);
+            if let Some(peer) = peer {
+                crate::blob::received(shared.clone(), peer, o.hash, o.name, o.collection, dir, o.seq, None).await;
+            } else if let Ok(h) = o.hash.parse() {
+                crate::blob::forget_partial(&shared, &h).await;
+            }
+            // Only now: a crash while saving asks again instead of losing it.
+            crate::blob::drop_offer(&shared, &o.id).await;
+            shared.answering.lock().unwrap().remove(&o.id);
+        });
         Ok(json!({"id": id, "accepted": accept}))
     }
 
@@ -694,7 +709,7 @@ impl Daemon {
             let name = out.label.clone();
             let (seq, ts) = {
                 let store = shared.store.lock().unwrap();
-                let seq = store.frontier(&shared.my_master, &contact.master_pub) + 1;
+                let seq = store.next_seq(&shared.my_master, &contact.master_pub);
                 let ts = now_ts();
                 let entry = LogEntry::sign(&keys.master, contact.master_pub, seq, "file", &name, ts);
                 store.append(&entry);
@@ -821,6 +836,12 @@ impl Daemon {
         archive
             .unpack_into_dir(&dir)
             .map_err(|e| (-32603, format!("cannot write profile: {e}")))?;
+        // The backup doesn't know what was sent after it was taken, and
+        // contacts drop a reused message number as a duplicate. Number on
+        // from the time in ms: no count of sent messages has got that far.
+        Store::open(&dir)
+            .map_err(|e| (-32603, format!("cannot open the restored database: {e}")))?
+            .meta_set("seq_floor", &((now_ts() * 1000.0) as u64).to_string());
         let node = node_id_of(&archive.identity)
             .ok_or((-32602, "archive has an invalid identity key".to_string()))?;
         Ok(json!({"data-dir": dir.to_string_lossy(), "node-id": node}))
@@ -968,14 +989,15 @@ fn gc_guard(
     })
 }
 
-async fn clear_legacy_tags(blobs: &iroh_blobs::api::Store) {
+async fn clear_legacy_tags(blobs: &iroh_blobs::api::Store, offers: &[crate::blob::Offer]) {
     use futures_lite::StreamExt;
     let Ok(mut tags) = blobs.tags().list().await else { return };
     let mut legacy = Vec::new();
     while let Some(Ok(t)) = tags.next().await {
         // Raw bytes: Tag's Display wraps the name in quotes.
         let name: &[u8] = t.name.as_ref();
-        if !name.starts_with(b"xfer:") && !name.starts_with(b"partial:") {
+        let offered = offers.iter().any(|o| crate::blob::offer_key(&o.id).as_bytes() == name);
+        if !offered && !name.starts_with(b"xfer:") && !name.starts_with(b"partial:") {
             legacy.push(t.name);
         }
     }

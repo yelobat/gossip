@@ -1050,3 +1050,149 @@ fn half_finished_save_is_cleaned_up_on_start() {
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ---------------------------------------------------------- delivery bugs
+
+/// A restored backup doesn't know what was sent after it was taken. Reusing
+/// those message numbers would make the peer drop the new messages as
+/// duplicates and acknowledge them all the same.
+#[test]
+fn messages_sent_after_restoring_an_old_backup_arrive() {
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("restore", &[]);
+    let backup = base.join("backup.gossip");
+    let restored = base.join("a-restored");
+    let arrives = |a: &mut Daemon, b: &mut Daemon, body: &str| {
+        a.request("msg/send", json!({"to": b_id, "body": body}));
+        b.wait_notification(Duration::from_secs(30), |m, p| m == "msg/received" && p["body"] == body);
+    };
+    arrives(&mut a, &mut b, "before the backup");
+    a.request("profile/export", json!({"path": backup}));
+    arrives(&mut a, &mut b, "lost 1");
+    arrives(&mut a, &mut b, "lost 2");
+    a.request("profile/import", json!({"path": backup, "data-dir": restored}));
+    a.shutdown();
+
+    let mut a = Daemon::spawn(&restored, pa);
+    for body in ["after 1", "after 2", "after 3"] {
+        arrives(&mut a, &mut b, body);
+    }
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A contact behind NAT can reach us but we can't dial them, so after we
+/// restart only they can bring the link back, even with nothing to send.
+#[test]
+fn a_contact_we_cannot_dial_reconnects_after_we_restart() {
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("redial", &[]);
+    // b moves to a port a's record of it doesn't have.
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    let mut b = Daemon::spawn(&base.join("b"), 0);
+    a.request("msg/send", json!({"to": b_id, "body": "linked"}));
+    b.wait_notification(Duration::from_secs(30), |m, p| m == "msg/received" && p["body"] == "linked");
+
+    a.shutdown();
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    a.request("msg/send", json!({"to": b_id, "body": "after the restart"}));
+    b.wait_notification(Duration::from_secs(40), |m, p| {
+        m == "msg/received" && p["body"] == "after the restart"
+    });
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The sender is told the file arrived once we hold it, so an offer nobody
+/// has answered yet must outlive a crash (of us, right after saying so).
+#[test]
+fn unanswered_file_offers_survive_a_receiver_crash() {
+    let (base, mut a, mut b, b_id, _, pb) = resume_pair("offers", &[]);
+    let dir_b = base.join("b");
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    let (file, folder) = (base.join("f.bin"), base.join("folder"));
+    std::fs::write(&file, vec![9u8; 400_000]).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("inner.bin"), vec![8u8; 300_000]).unwrap();
+    let names = ["f.bin", "folder/ (1 file)"];
+    for path in [&file, &folder] {
+        a.request("blob/send", json!({"to": b_id, "path": path}));
+    }
+    for name in names {
+        wait_transfer_state(&mut a, name, "done", 60);
+    }
+    b.kill();
+
+    let offer = |d: &mut Daemon, name: &str| {
+        d.wait_notification(Duration::from_secs(5), |m, p| m == "file/incoming" && p["name"] == name)
+    };
+    let mut b = Daemon::spawn(&dir_b, pb);
+    let offers = names.map(|name| offer(&mut b, name));
+    // A client that attaches later is asked too.
+    let mut late = Daemon::attach(&dir_b);
+    late.request("init", json!({"data-dir": dir_b}));
+    for (name, o) in names.iter().zip(&offers) {
+        assert_eq!(&offer(&mut late, name), o);
+    }
+    std::thread::sleep(Duration::from_secs(3)); // GC runs every second
+    for o in &offers {
+        b.request("file/respond", json!({"id": o["id"], "accept": true}));
+        b.wait_notification(Duration::from_secs(20), |m, p| m == "file/received" && p["name"] == o["name"]);
+    }
+    assert_eq!(std::fs::read(dir_b.join("downloads/f.bin")).unwrap(), vec![9u8; 400_000]);
+    assert_eq!(std::fs::read(dir_b.join("downloads/folder/inner.bin")).unwrap(), vec![8u8; 300_000]);
+    b.request_err("file/respond", json!({"id": offers[0]["id"], "accept": true}));
+    wait_store_empty(&dir_b);
+    b.shutdown();
+
+    let mut b = Daemon::spawn(&dir_b, pb);
+    assert!(b.stash.iter().all(|m| m["method"] != "file/incoming"), "answered offers came back: {:?}", b.stash);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Offers are kept on disk, so ones nobody ever answers must not pile up.
+#[test]
+fn unanswered_file_offers_expire() {
+    let envs = [("GOSSIPD_TRANSFER_TTL_SECS", "8"), ("GOSSIPD_PRUNE_SECS", "1")];
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("offerttl", &envs);
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    let f = base.join("f.bin");
+    std::fs::write(&f, vec![7u8; 400_000]).unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    let offer = b.wait_notification(Duration::from_secs(30), |m, p| m == "file/incoming" && p["name"] == "f.bin");
+    wait_store_empty(&base.join("b"));
+    b.request_err("file/respond", json!({"id": offer["id"], "accept": true}));
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Someone who hasn't added us back drops every dial. We keep trying, but
+/// that isn't them coming online over and over.
+#[test]
+fn a_contact_who_has_not_added_us_does_not_flicker_online() {
+    let base = std::env::temp_dir().join(format!("gossipd-oneway-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let port = 21000 + (std::process::id() % 15000) as u16;
+    let mut a = Daemon::spawn_with(&base.join("a"), port, json!({"initial-seconds": 0.2, "max-seconds": 0.5}));
+    let mut b = Daemon::spawn(&base.join("b"), port + 1);
+    let tb = b.request("contact/makeTicket", json!({}))["ticket"].clone();
+    let b_id = a.request("contact/addTicket", json!({"ticket": tb, "name": "b"}))["id"].clone();
+    a.request("msg/send", json!({"to": b_id, "body": "add me"}));
+    for _ in 0..6 {
+        a.wait_notification(Duration::from_secs(20), |m, _| m == "queue/update");
+    }
+    let online = |m: &&Value| m["method"] == "peer/presence" && m["params"]["online"] == true;
+    let times = a.stash.iter().filter(online).count();
+    assert!(times <= 1, "showed online {times} times");
+
+    let ta = a.request("contact/makeTicket", json!({}))["ticket"].clone();
+    b.request("contact/addTicket", json!({"ticket": ta, "name": "a"}));
+    b.wait_notification(Duration::from_secs(20), |m, p| m == "msg/received" && p["body"] == "add me");
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}

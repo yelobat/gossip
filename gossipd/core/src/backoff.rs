@@ -7,6 +7,7 @@ pub struct BackoffCfg {
     pub max_seconds: f64,
     pub multiplier: f64,
     pub jitter: f64,
+    /// Stop dialing for queued messages after this many; 0 = never stop.
     pub max_attempts: u32,
 }
 
@@ -17,7 +18,7 @@ impl Default for BackoffCfg {
             max_seconds: 300.0,
             multiplier: 2.0,
             jitter: 0.2,
-            max_attempts: 12,
+            max_attempts: 0,
         }
     }
 }
@@ -62,5 +63,11 @@ mod tests {
         assert!(cfg.gave_up(9));
         let forever = BackoffCfg { max_attempts: 0, ..Default::default() };
         assert!(!forever.gave_up(1_000_000));
+    }
+
+    /// A contact offline overnight must still get its messages.
+    #[test]
+    fn keeps_trying_by_default() {
+        assert!(!BackoffCfg::default().gave_up(1_000_000));
     }
 }

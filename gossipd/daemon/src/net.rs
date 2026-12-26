@@ -67,6 +67,9 @@ pub async fn build_endpoint(
     Ok((endpoint, mdns))
 }
 
+/// Close reason for someone who isn't a contact.
+pub const UNKNOWN_PEER: &[u8] = b"unknown peer";
+
 pub fn spawn_accept_loop(shared: Arc<Shared>) {
     tokio::spawn(async move {
         while let Some(incoming) = shared.endpoint.accept().await {
@@ -97,7 +100,7 @@ pub fn spawn_accept_loop(shared: Arc<Shared>) {
                     }
                     None => {
                         tracing::warn!("closing connection from unknown endpoint");
-                        conn.close(0u32.into(), b"unknown peer");
+                        conn.close(0u32.into(), UNKNOWN_PEER);
                     }
                 }
             });

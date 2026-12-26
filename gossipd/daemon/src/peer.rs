@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, ConnectionError};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -11,6 +11,10 @@ use crate::{net, sync};
 use sync::PeerInfo;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A link that lasted this long worked: when it drops, redial promptly. One
+/// that drops sooner (a peer that keeps closing on us) keeps backing off.
+const LINK_HELD: Duration = Duration::from_secs(30);
 
 pub fn ensure_peer(shared: &Arc<Shared>, contact_id: &str) -> mpsc::UnboundedSender<PeerCmd> {
     let mut peers = shared.peers.lock().unwrap();
@@ -27,6 +31,7 @@ pub fn ensure_peer(shared: &Arc<Shared>, contact_id: &str) -> mpsc::UnboundedSen
 
 struct Link {
     conn: Connection,
+    since: Instant,
     outbound: bool,
     driver: tokio::task::JoinHandle<()>,
 }
@@ -46,6 +51,8 @@ enum Ev {
 async fn run(shared: Arc<Shared>, contact_id: String, mut rx: mpsc::UnboundedReceiver<PeerCmd>) {
     let mut link: Option<Link> = None;
     let mut attempts: u32 = 0;
+    // They closed the last link as "unknown peer": they haven't added us (yet).
+    let mut turned_away = false;
 
     let mut next_dial: Option<Instant> = Some(Instant::now());
 
@@ -116,6 +123,10 @@ async fn run(shared: Arc<Shared>, contact_id: String, mut rx: mpsc::UnboundedRec
                 let closed = link.take();
                 if let Some(l) = &closed {
                     l.driver.abort();
+                    if l.since.elapsed() > LINK_HELD {
+                        attempts = 0;
+                    }
+                    turned_away = is_unknown_peer(&l.conn);
                 }
 
                 {
@@ -130,11 +141,7 @@ async fn run(shared: Arc<Shared>, contact_id: String, mut rx: mpsc::UnboundedRec
                     "peer/presence",
                     json!({"peer-id": contact_id, "online": false}),
                 );
-                if has_queue(&shared, &contact_id) {
-                    backoff_or_give_up(&shared, &contact_id, &mut attempts, &mut next_dial);
-                } else {
-                    attempts = 0;
-                }
+                redial_later(&shared, &contact_id, &mut attempts, &mut next_dial);
             }
             Ev::DialTick => {
                 next_dial = None;
@@ -142,7 +149,7 @@ async fn run(shared: Arc<Shared>, contact_id: String, mut rx: mpsc::UnboundedRec
                 let shared = shared.clone();
                 let contact_id = contact_id.clone();
                 dialing = Some(tokio::spawn(
-                    async move { dial(&shared, &contact_id).await },
+                    async move { dial(&shared, &contact_id, turned_away).await },
                 ));
             }
             Ev::DialDone(result) => {
@@ -162,29 +169,29 @@ async fn run(shared: Arc<Shared>, contact_id: String, mut rx: mpsc::UnboundedRec
                         }
                     }
                     None if link.is_some() => {}
-                    None => {
-                        backoff_or_give_up(&shared, &contact_id, &mut attempts, &mut next_dial)
-                    }
+                    None => redial_later(&shared, &contact_id, &mut attempts, &mut next_dial),
                 }
             }
         }
     }
 }
 
-fn backoff_or_give_up(
+/// Dial again after a (capped) backoff, whether or not anything is queued: a
+/// contact who can't dial us (we're behind NAT) has no other way to reach us.
+fn redial_later(
     shared: &Arc<Shared>,
     contact_id: &str,
     attempts: &mut u32,
     next_dial: &mut Option<Instant>,
 ) {
-    let queued = queued_rows(shared, contact_id);
-    // Shared docs and pending file transfers keep redialing (capped
-    // backoff, no attempt cap); plain messages pause at the cap.
-    let shares_doc = crate::docs::shares_doc_with(shared, contact_id)
-        || crate::blob::pending_transfer_to(shared, contact_id);
-    if queued.1.is_empty() && !shares_doc {
-        return;
+    if peer_info(shared, contact_id).is_none() {
+        return; // removed
     }
+    let queued = queued_rows(shared, contact_id);
+    // Only queued messages pause, and only if the client set an attempt cap.
+    let may_pause = !queued.1.is_empty()
+        && !crate::docs::shares_doc_with(shared, contact_id)
+        && !crate::blob::pending_transfer_to(shared, contact_id);
     let delay = shared.backoff.delay_seconds(*attempts, jitter_roll());
     *attempts += 1;
     let (name, master) = queued.0;
@@ -195,7 +202,7 @@ fn backoff_or_give_up(
             .unwrap()
             .queue_set_attempt(&master, *attempts, now_ts() + delay);
     }
-    if !shares_doc && shared.backoff.gave_up(*attempts) {
+    if may_pause && shared.backoff.gave_up(*attempts) {
         give_up(shared, contact_id, *attempts);
         return;
     }
@@ -211,7 +218,7 @@ fn backoff_or_give_up(
             }),
         );
     }
-    tracing::debug!(peer = %contact_id, attempts = *attempts, delay, "delivery failed, backing off");
+    tracing::debug!(peer = %contact_id, attempts = *attempts, delay, "not connected, backing off");
     *next_dial = Some(Instant::now() + Duration::from_secs_f64(delay));
 }
 
@@ -241,10 +248,9 @@ pub fn peer_info(shared: &Arc<Shared>, contact_id: &str) -> Option<PeerInfo> {
     })
 }
 
-fn has_queue(shared: &Arc<Shared>, contact_id: &str) -> bool {
-    has_messages(shared, contact_id)
-        || crate::docs::shares_doc_with(shared, contact_id)
-        || crate::blob::pending_transfer_to(shared, contact_id)
+/// Did they close `conn` because we aren't among their contacts?
+fn is_unknown_peer(conn: &Connection) -> bool {
+    matches!(conn.close_reason(), Some(ConnectionError::ApplicationClosed(c)) if &c.reason[..] == net::UNKNOWN_PEER)
 }
 
 fn has_messages(shared: &Arc<Shared>, contact_id: &str) -> bool {
@@ -266,10 +272,16 @@ fn queued_rows(shared: &Arc<Shared>, contact_id: &str) -> ((String, [u8; 32]), V
     }
 }
 
-async fn dial(shared: &Arc<Shared>, contact_id: &str) -> Option<DialOutcome> {
+async fn dial(shared: &Arc<Shared>, contact_id: &str, turned_away: bool) -> Option<DialOutcome> {
     if std::env::var("GOSSIPD_TOR_ONLY").is_err() {
         if let Some(conn) = dial_direct(shared, contact_id).await {
-            return Some(DialOutcome::Direct(conn));
+            // They accept before turning us away; give them time to do it
+            // again before showing them online.
+            let again = turned_away
+                && tokio::time::timeout(Duration::from_secs(1), conn.closed()).await.is_ok();
+            if !again {
+                return Some(DialOutcome::Direct(conn));
+            }
         }
     }
 
@@ -313,7 +325,7 @@ fn adopt(
     outbound: bool,
 ) {
     let Some(peer) = peer_info(shared, contact_id) else {
-        conn.close(0u32.into(), b"unknown peer");
+        conn.close(0u32.into(), net::UNKNOWN_PEER);
         return;
     };
     if let Some(existing) = link.as_ref() {
@@ -351,6 +363,7 @@ fn adopt(
     crate::docs::open_links(shared, contact_id);
     *link = Some(Link {
         conn,
+        since: Instant::now(),
         outbound,
         driver,
     });

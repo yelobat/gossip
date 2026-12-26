@@ -298,6 +298,13 @@ impl Store {
             .unwrap_or(0) as u64
     }
 
+    /// The number for our next message to `recipient`: one up from the last,
+    /// and past `seq_floor` (set when a backup is restored).
+    pub fn next_seq(&self, me: &[u8; 32], recipient: &[u8; 32]) -> u64 {
+        let floor = self.meta_get("seq_floor").and_then(|v| v.parse().ok()).unwrap_or(0);
+        self.frontier(me, recipient).max(floor) + 1
+    }
+
     pub fn entries_after(
         &self,
         author: &[u8; 32],

@@ -201,16 +201,14 @@ async fn serve_first<W, R>(
                 Some(n) => Some(crate::blob::AnnounceSlot::take(shared, &peer.id, n).await),
                 None => None,
             };
-            // Already saved (a resumed announce whose first `End` was lost):
-            // confirm again without saving a second copy.
-            let saved = seq.is_some()
-                && shared
-                    .store
-                    .lock()
-                    .unwrap()
-                    .meta_get(&crate::blob::recv_key(&peer.id, seq, &name))
-                    .is_some();
-            if saved {
+            // Already saved, or offered to the user (a resumed announce whose
+            // first `End` was lost): confirm again, don't save or ask twice.
+            let handled = seq.is_some() && {
+                let store = shared.store.lock().unwrap();
+                store.meta_get(&crate::blob::recv_key(&peer.id, seq, &name)).is_some()
+                    || crate::blob::offers(&store).iter().any(|o| o.from == peer.id && o.seq == seq)
+            };
+            if handled {
                 write_msg(send, &WireMsg::End).await.ok();
                 return;
             }
@@ -252,23 +250,23 @@ async fn serve_first<W, R>(
                     )
                 }
                 FileDecision::Ask => {
-                    let id = format!("f{}", hex_id());
-                    shared.pending_files.lock().unwrap().insert(
-                        id.clone(),
-                        crate::state::PendingFile {
-                            hash,
-                            name: name.clone(),
-                            peer: peer.clone(),
-                            collection,
-                            seq,
-                            pin,
-                        },
-                    );
-                    shared.notifier.notify(
-                        "file/incoming",
-                        json!({"id": id, "from": peer.id, "from-name": peer.name,
-                               "name": name, "size": size}),
-                    );
+                    let offer = crate::blob::Offer {
+                        id: format!("f{}", hex_id()),
+                        from: peer.id.clone(),
+                        from_name: peer.name.clone(),
+                        name,
+                        size,
+                        hash,
+                        collection,
+                        seq,
+                        at: now_ts(),
+                    };
+                    // No `End` unless it's safely kept: the sender retries.
+                    if let Err(e) = crate::blob::keep_offer(shared, &offer).await {
+                        tracing::warn!("cannot keep an offered file: {e}");
+                        return;
+                    }
+                    shared.notifier.notify("file/incoming", offer.note());
                 }
             }
             write_msg(send, &WireMsg::End).await.ok();
@@ -381,33 +379,50 @@ where
     Ok(())
 }
 
-/// Push everything queued for `peer`. One push per peer at a time: a call
+/// Push everything queued for `peer`. One push per link at a time: a call
 /// that arrives while one is running only asks it to go round once more, so
 /// a burst of sends costs a few pushes instead of one full-queue push each
-/// (which was quadratic in memory and traffic).
+/// (which was quadratic in memory and traffic). Per link, not per peer: a
+/// push stuck on a dying link must not hold back the one that replaces it.
 pub async fn push_queued(
     shared: &Arc<Shared>,
     peer: &PeerInfo,
     conn: &Connection,
 ) -> Result<(), ()> {
+    let link = conn.stable_id();
     {
         let mut running = shared.pushing.lock().unwrap();
-        if let Some(again) = running.get_mut(&peer.id) {
+        if let Some(again) = running.get_mut(&link) {
             *again = true;
             return Ok(());
         }
-        running.insert(peer.id.clone(), false);
+        running.insert(link, false);
     }
+    let cancelled = PushSlot { shared, link };
     loop {
         let result = push_once(shared, peer, conn).await;
         let mut running = shared.pushing.lock().unwrap();
-        if result.is_ok() && running.get(&peer.id) == Some(&true) {
-            running.insert(peer.id.clone(), false);
+        if result.is_ok() && running.get(&link) == Some(&true) {
+            running.insert(link, false);
             continue;
         }
         // On failure the queue stays in the store; the next link-up pushes it.
-        running.remove(&peer.id);
+        running.remove(&link);
+        std::mem::forget(cancelled); // released above, under the lock
         return result;
+    }
+}
+
+/// Releases a link's push slot if the push is cancelled midway (the link's
+/// driver is aborted when the link closes or is replaced).
+struct PushSlot<'a> {
+    shared: &'a Shared,
+    link: usize,
+}
+
+impl Drop for PushSlot<'_> {
+    fn drop(&mut self) {
+        self.shared.pushing.lock().unwrap().remove(&self.link);
     }
 }
 

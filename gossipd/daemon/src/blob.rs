@@ -182,6 +182,57 @@ pub fn spawn_transfer(shared: Arc<Shared>, row: TransferRow) {
     tokio::spawn(run_transfer(shared, row));
 }
 
+/// A file its sender was told arrived, waiting for the user to accept or
+/// decline it. Recorded in the store, with its bytes pinned by a tag of the
+/// same name, so it outlives a restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Offer {
+    pub id: String,
+    pub from: String,
+    pub from_name: String,
+    pub name: String,
+    pub size: u64,
+    pub hash: String,
+    pub collection: bool,
+    pub seq: Option<u64>,
+    pub at: f64,
+}
+
+impl Offer {
+    /// The `file/incoming` notification.
+    pub fn note(&self) -> serde_json::Value {
+        json!({"id": self.id, "from": self.from, "from-name": self.from_name,
+               "name": self.name, "size": self.size})
+    }
+}
+
+/// Tag name and meta key of an offer.
+pub fn offer_key(id: &str) -> String {
+    format!("offer:{id}")
+}
+
+pub fn offers(store: &crate::store::Store) -> Vec<Offer> {
+    store.meta_with_prefix("offer:").iter().filter_map(|(_, v)| serde_json::from_str(v).ok()).collect()
+}
+
+/// Pin first, and wait until the pin is on disk: a record means the bytes
+/// are there. A pin a crash leaves without a record is dropped on startup.
+pub async fn keep_offer(shared: &Shared, offer: &Offer) -> Result<(), String> {
+    let hash: Hash = offer.hash.parse().map_err(|_| "bad hash".to_string())?;
+    let key = offer_key(&offer.id);
+    shared.blobs.tags().set(&key, content(hash, offer.collection)).await.map_err(|e| e.to_string())?;
+    shared.blobs.sync_db().await.map_err(|e| e.to_string())?;
+    let record = serde_json::to_string(offer).map_err(|e| e.to_string())?;
+    shared.store.lock().unwrap().meta_set(&key, &record);
+    Ok(())
+}
+
+pub async fn drop_offer(shared: &Shared, id: &str) {
+    let key = offer_key(id);
+    shared.store.lock().unwrap().meta_del(&key);
+    shared.blobs.tags().delete(&key).await.ok();
+}
+
 /// On startup: prune, resume every transfer still under way, and keep
 /// pruning periodically (an always-on daemon must still bound its disk).
 pub fn resume_transfers(shared: &Arc<Shared>) {
@@ -248,8 +299,8 @@ async fn reprepare(shared: Arc<Shared>, row: TransferRow) {
     }
 }
 
-/// Forget finished transfers and partials older than the TTL, and drop
-/// resume tags nothing refers to any more (left by a crash between steps).
+/// Forget finished transfers, partials and unanswered offers older than the
+/// TTL, and drop resume tags nothing refers to any more (left by a crash between steps).
 async fn prune_once(shared: &Shared) {
     use futures_lite::StreamExt as _;
     let cutoff = crate::state::now_ts() - transfer_ttl();
@@ -265,6 +316,15 @@ async fn prune_once(shared: &Shared) {
         if let Some(h) = key.strip_prefix("partial:").and_then(|h| h.parse::<Hash>().ok()) {
             forget_partial(shared, &h).await;
         }
+    }
+    let stale: Vec<Offer> = {
+        let store = shared.store.lock().unwrap();
+        let answering = shared.answering.lock().unwrap();
+        offers(&store).into_iter().filter(|o| o.at < cutoff && !answering.contains(&o.id)).collect()
+    };
+    for o in stale {
+        tracing::info!(offer = %o.id, "dropping a file offer nobody answered");
+        drop_offer(shared, &o.id).await;
     }
     // In-memory list: includes transfers still being prepared (tag set,
     // row not yet written), so a new send is never swept.

@@ -635,3 +635,68 @@ fn stalled_push_disables_gc() {
     w.done();
     assert!(left < 100_000, "GC never ran while a contact held a push open: {left} bytes kept");
 }
+
+/// When both sides dial at once, one connection replaces the other, often
+/// while the push sent on link-up is still unanswered. The replacement must
+/// get the queue too: that push was cut off, not finished.
+#[test]
+fn a_replaced_link_does_not_stop_later_pushes() {
+    // The victim takes a newer connection only if its own key sorts first.
+    let (mut w, atk) = (0..20)
+        .find_map(|_| {
+            let (w, atk) = world("midpush", 8, false);
+            if atk.victim.id < atk.ep.id() {
+                return Some((w, atk));
+            }
+            w.done();
+            None
+        })
+        .expect("a victim whose key sorts first");
+    w.v.request("msg/send", json!({"to": w.atk_id_at_v, "body": "hello"}));
+    let mut held = Vec::new(); // connections and pushes, never closed or acknowledged
+    for round in 0..10 {
+        let pushed = atk.rt.block_on(async {
+            let conn = atk.ep.connect(atk.victim.clone(), b"gossip/0").await.expect("gossip connect");
+            let push = async {
+                loop {
+                    let (mut send, recv) = conn.accept_bi().await.ok()?;
+                    let mut recv = BufReader::new(recv);
+                    let mut line = String::new();
+                    recv.read_line(&mut line).await.ok()?;
+                    if line.contains("\"push\"") {
+                        return Some((send, recv));
+                    }
+                    send.write_all(b"{\"t\":\"end\"}\n").await.ok()?;
+                    send.finish().ok();
+                    recv.read_line(&mut line).await.ok()?;
+                }
+            };
+            let push = tokio::time::timeout(Duration::from_secs(8), push).await.ok().flatten();
+            push.map(|p| (conn, p))
+        });
+        let pushed = pushed.unwrap_or_else(|| panic!("link {round}: the queued message was never pushed"));
+        held.push(pushed);
+    }
+    w.done();
+}
+
+/// A sender that missed our `End` announces again; while the first offer is
+/// still waiting for an answer, that must not ask the user a second time.
+#[test]
+fn a_reannounced_offer_is_not_asked_twice() {
+    let (mut w, mut atk) = world("reoffer", 9, false);
+    w.v.request("config/setFilePolicy", json!({"default": "ask"}));
+    let data = rand_bytes(100_000, 21);
+    let hash = atk.add(&data);
+    let conn = atk.blob_conn();
+    atk.push(&conn, hash, ChunkRangesSeq::root()).unwrap();
+    let ann = blob_ann(&hash.to_string(), "again.bin", data.len() as u64, 5);
+    for _ in 0..2 {
+        let (lines, _, _) = atk.ask(&ann, 20);
+        assert!(lines.iter().any(|l| l.contains("\"end\"")), "announce not confirmed: {lines:?}");
+    }
+    w.v.request("status", json!({}));
+    let offers = w.v.stash.iter().filter(|m| m["method"] == "file/incoming").count();
+    assert_eq!(offers, 1, "asked {offers} times about one file");
+    w.done();
+}

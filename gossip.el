@@ -63,8 +63,9 @@
   "Random jitter applied to each redial delay."
   :type 'number)
 
-(defcustom gossip-dial-backoff-max-attempts 12
-  "Stop actively redialing a peer after this many failed attempts."
+(defcustom gossip-dial-backoff-max-attempts 0
+  "Pause delivery to a peer after this many failed attempts, or 0 to never.
+Paused messages stay queued until you message them again or they reconnect."
   :type 'natnum)
 
 (defcustom gossip-allow-relays nil
