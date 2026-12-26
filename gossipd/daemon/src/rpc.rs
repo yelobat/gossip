@@ -30,6 +30,15 @@ pub struct TransportCfg {
     pub advertised_addrs: Vec<String>,
 }
 
+/// How long a ticket waits for a relay to answer.
+const RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl TransportCfg {
+    pub fn uses_relays(&self) -> bool {
+        self.allow_relays && !self.relay_urls.is_empty()
+    }
+}
+
 pub struct Session {
     pub keys: Arc<Keys>,
     pub shared: Arc<Shared>,
@@ -89,8 +98,14 @@ impl Daemon {
         let method = request["method"].as_str().unwrap_or("").to_string();
         let id = request["id"].clone();
         let params = request["params"].clone();
-        if method == "blob/send" {
-            if let Err((code, message)) = self.blob_send(params, id.clone(), origin.clone()) {
+        // These two answer later, from their own task.
+        let started = match method.as_str() {
+            "blob/send" => Some(self.blob_send(params.clone(), id.clone(), origin.clone())),
+            "contact/makeTicket" => Some(self.make_ticket(id.clone(), origin.clone())),
+            _ => None,
+        };
+        if let Some(started) = started {
+            if let Err((code, message)) = started {
                 if !id.is_null() {
                     origin.respond_error(&id, code, message);
                 }
@@ -131,7 +146,6 @@ impl Daemon {
                 Ok(json!({"ok": true}))
             }
             "contact/list" => Ok(json!(self.contact_list())),
-            "contact/makeTicket" => self.make_ticket(),
             "contact/addTicket" => self.add_ticket(params),
             "msg/send" => self.msg_send(params),
             "msg/history" => self.msg_history(params),
@@ -379,8 +393,12 @@ impl Daemon {
         json!({"node-id": self.node_id(), "display-name": self.display_name})
     }
 
-    fn make_ticket(&self) -> Result<Value, (i64, String)> {
+    /// Requests are handled one at a time, and right after start-up a ticket
+    /// has to wait for the relay it should name, so this answers when it can.
+    fn make_ticket(&self, id: Value, origin: crate::ClientHandle) -> Result<(), (i64, String)> {
         let s = self.session()?;
+        let endpoint = s.shared.endpoint.clone();
+        let transport = self.transport.clone();
 
         let onion = s
             .shared
@@ -392,14 +410,31 @@ impl Daemon {
                 addr: t.onion.clone(),
                 cert: t.onion_cert.clone(),
             });
-        let ticket = Ticket {
+        let mut ticket = Ticket {
             master_pub: s.keys.master.public().to_bytes(),
             name: self.display_name.clone(),
             cert: s.keys.cert.clone(),
-            addrs: net::direct_addrs(&s.shared.endpoint, &self.transport.advertised_addrs),
+            addrs: Vec::new(),
             onion,
         };
-        Ok(json!({"ticket": ticket.encode()}))
+        tokio::spawn(async move {
+            let mut reply = json!({});
+            if transport.uses_relays()
+                && tokio::time::timeout(RELAY_WAIT, endpoint.online()).await.is_err()
+            {
+                reply["warning"] = json!(format!(
+                    "no relay answered ({}), so this ticket may only work on your own network. \
+                     Check the connection and make a new one.",
+                    transport.relay_urls.join(", ")
+                ));
+            }
+            ticket.addrs = net::own_addrs(&endpoint, &transport.advertised_addrs);
+            reply["ticket"] = json!(ticket.encode());
+            if !id.is_null() {
+                origin.respond(&id, reply);
+            }
+        });
+        Ok(())
     }
 
     fn add_ticket(&mut self, params: Value) -> Result<Value, (i64, String)> {
@@ -432,8 +467,25 @@ impl Daemon {
             .send(PeerCmd::Nudge)
             .ok();
         tracing::info!(id = %contact.id, name = %name, "contact added");
-        Ok(json!({"id": contact.id, "name": name,
-                  "online": s.shared.is_connected(&contact.id)}))
+        let mut reply = json!({"id": contact.id, "name": name,
+                               "online": s.shared.is_connected(&contact.id)});
+        // Relays only help if both sides use them.
+        match (self.transport.uses_relays(), net::has_relay(&contact.addrs)) {
+            (false, true) => {
+                reply["warning"] = json!(format!(
+                    "{name} uses a relay but relays are off here. If you are on different \
+                     networks, turn relays on here too and send {name} your new ticket."
+                ))
+            }
+            (true, false) => {
+                reply["warning"] = json!(format!(
+                    "{name} uses no relay. If you are on different networks, ask them to turn \
+                     relays on and send you a new ticket."
+                ))
+            }
+            _ => {}
+        }
+        Ok(reply)
     }
 
     fn msg_send(&mut self, params: Value) -> Result<Value, (i64, String)> {
@@ -878,10 +930,10 @@ impl Daemon {
     }
 
     fn status(&self) -> Value {
-        let relay = if !self.transport.allow_relays || self.transport.relay_urls.is_empty() {
-            "disabled, direct connections only".to_string()
+        let relay = if self.transport.uses_relays() {
+            self.transport.relay_urls.join(", ")
         } else {
-            format!("{} (self-hosted)", self.transport.relay_urls.join(", "))
+            "disabled, direct connections only".to_string()
         };
         let tor = if !self.transport.tor.enabled {
             "off".to_string()

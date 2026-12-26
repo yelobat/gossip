@@ -349,7 +349,12 @@ fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>) {
         }
     }
     match client.request("contact/makeTicket", json!({})) {
-        Ok(t) => println!("{}", t["ticket"].as_str().unwrap_or_default()),
+        Ok(t) => {
+            if let Some(w) = t["warning"].as_str() {
+                eprintln!("gossip-mcp: {w}");
+            }
+            println!("{}", t["ticket"].as_str().unwrap_or_default())
+        }
         Err(e) => fatal(&e),
     }
 }

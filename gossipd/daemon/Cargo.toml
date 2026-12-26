@@ -29,6 +29,7 @@ tor-rtcompat = "0.45"
 safelog = "0.9.1"
 
 [dev-dependencies]
+iroh-relay = { version = "1.7", features = ["server"] }
 proptest = "1"
 serde_json.workspace = true
 gossipd-core = { path = "../core" }

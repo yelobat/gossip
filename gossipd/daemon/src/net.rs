@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use futures_lite::StreamExt;
 use iroh::endpoint::{presets, RelayMode};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, SecretKey, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayUrl, SecretKey, TransportAddr};
 use iroh_mainline_address_lookup::DhtAddressLookup;
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 
@@ -29,7 +29,7 @@ pub async fn build_endpoint(
         .secret_key(SecretKey::from_bytes(iroh_secret))
         .alpns(vec![ALPN.to_vec(), iroh_blobs::protocol::ALPN.to_vec()])
         .transport_config(quic)
-        .relay_mode(relay_mode(transport));
+        .relay_mode(relay_mode(transport)?);
 
     if let Ok(bind) = std::env::var("GOSSIPD_BIND") {
         let addr: SocketAddr = bind
@@ -42,9 +42,9 @@ pub async fn build_endpoint(
 
     let discovery = std::env::var("GOSSIPD_NO_DISCOVERY").is_err();
     if discovery {
-        builder = builder.address_lookup(
-            DhtAddressLookup::builder().addr_filter(iroh::address_lookup::AddrFilter::ip_only()),
-        );
+        use iroh::address_lookup::AddrFilter;
+        let publish = if transport.uses_relays() { AddrFilter::unfiltered() } else { AddrFilter::ip_only() };
+        builder = builder.address_lookup(DhtAddressLookup::builder().addr_filter(publish));
     }
 
     let endpoint = builder
@@ -127,18 +127,36 @@ pub fn spawn_discovery_nudges(shared: Arc<Shared>, mdns: MdnsAddressLookup) {
     });
 }
 
-fn relay_mode(transport: &TransportCfg) -> RelayMode {
-    if transport.allow_relays && !transport.relay_urls.is_empty() {
-        match RelayMap::try_from_iter(transport.relay_urls.iter().map(String::as_str)) {
-            Ok(map) => return RelayMode::Custom(map),
-            Err(e) => tracing::warn!("bad relay-urls ({e}), relays stay disabled"),
+/// The relays to use. `public` stands for the ones iroh's makers run.
+fn relay_mode(transport: &TransportCfg) -> Result<RelayMode, String> {
+    if !transport.uses_relays() {
+        return Ok(RelayMode::Disabled);
+    }
+    let map = RelayMap::empty();
+    for url in &transport.relay_urls {
+        if url == "public" {
+            map.extend(&RelayMode::Default.relay_map());
+        } else {
+            let url = relay_url(url)
+                .ok_or(format!("bad relay {url:?}: use \"public\" or an http(s):// address"))?;
+            map.extend(&url.into());
         }
     }
-    RelayMode::Disabled
+    Ok(RelayMode::Custom(map))
 }
 
-pub fn direct_addrs(endpoint: &Endpoint, advertised: &[String]) -> Vec<String> {
-    let mut addrs: Vec<String> = endpoint.addr().ip_addrs().map(|a| a.to_string()).collect();
+/// `host:port` would parse as a URL too, with the host as its scheme.
+fn relay_url(s: &str) -> Option<RelayUrl> {
+    let url: RelayUrl = s.parse().ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+/// Where others can reach us, for our ticket: `ip:port`, or a relay's URL
+/// (which versions without relay support skip).
+pub fn own_addrs(endpoint: &Endpoint, advertised: &[String]) -> Vec<String> {
+    let addr = endpoint.addr();
+    let mut addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
+    addrs.extend(addr.relay_urls().map(|u| u.to_string()));
     for a in advertised {
         if !addrs.contains(a) {
             addrs.push(a.clone());
@@ -147,11 +165,48 @@ pub fn direct_addrs(endpoint: &Endpoint, advertised: &[String]) -> Vec<String> {
     addrs
 }
 
+pub fn has_relay(addrs: &[String]) -> bool {
+    addrs.iter().any(|a| relay_url(a).is_some())
+}
+
 pub fn endpoint_addr(endpoint_id: &[u8; 32], addrs: &[String]) -> Result<EndpointAddr, String> {
     let id = EndpointId::from_bytes(endpoint_id).map_err(|e| format!("bad endpoint id: {e}"))?;
-    let socket_addrs = addrs
-        .iter()
-        .filter_map(|a| a.parse::<SocketAddr>().ok())
-        .map(TransportAddr::Ip);
-    Ok(EndpointAddr::from_parts(id, socket_addrs))
+    let addrs = addrs.iter().filter_map(|a| match a.parse::<SocketAddr>() {
+        Ok(ip) => Some(TransportAddr::Ip(ip)),
+        Err(_) => relay_url(a).map(TransportAddr::Relay),
+    });
+    Ok(EndpointAddr::from_parts(id, addrs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(allow_relays: bool, urls: &[&str]) -> Result<RelayMode, String> {
+        let relay_urls = urls.iter().map(|u| u.to_string()).collect();
+        relay_mode(&TransportCfg { allow_relays, relay_urls, ..Default::default() })
+    }
+
+    #[test]
+    fn relays_are_opt_in_and_typos_are_errors() {
+        assert_eq!(mode(false, &["public"]), Ok(RelayMode::Disabled));
+        assert_eq!(mode(true, &[]), Ok(RelayMode::Disabled));
+        let public = RelayMode::Default.relay_map().len();
+        assert!(public > 0);
+        assert_eq!(mode(true, &["public"]).unwrap().relay_map().len(), public);
+        assert_eq!(mode(true, &["public", "https://r.example"]).unwrap().relay_map().len(), public + 1);
+        for typo in ["pubic", "r.example", "r.example:443", "ftp://r.example"] {
+            assert!(mode(true, &[typo]).unwrap_err().contains(typo), "{typo}");
+        }
+    }
+
+    #[test]
+    fn contact_addresses_are_ips_and_relays() {
+        let id = SecretKey::from_bytes(&[3; 32]).public();
+        let addrs = ["10.0.0.1:7000", "https://r.example/", "host.example:7000", "junk"].map(String::from);
+        let got = endpoint_addr(id.as_bytes(), &addrs).unwrap();
+        assert_eq!(got.ip_addrs().count(), 1);
+        assert_eq!(got.relay_urls().count(), 1);
+        assert_eq!(got.addrs.len(), 2);
+    }
 }

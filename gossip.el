@@ -73,7 +73,11 @@ Paused messages stay queued until you message them again or they reconnect."
   :type 'boolean)
 
 (defcustom gossip-relay-urls nil
-  "Relay URLs used when `gossip-allow-relays' is non-nil."
+  "Relays used when `gossip-allow-relays' is non-nil.
+Each is an http(s) URL, or \"public\" for the ones run by the makers of iroh,
+gossip's network library.  A relay connects you to contacts you can't reach
+directly, if they use one too.  Whoever runs it can see who talks to whom and
+when, but not what is said."
   :type '(repeat string))
 
 (defcustom gossip-enable-tor nil
@@ -260,10 +264,18 @@ terminal or Bevy client can attach to the same identity."
 (defun gossip-my-ticket ()
   "Return (and show) an invite ticket for this node."
   (interactive)
-  (let ((ticket (plist-get (gossip--request 'contact/makeTicket) :ticket)))
+  (let* ((reply (gossip--request 'contact/makeTicket))
+         (ticket (plist-get reply :ticket)))
     (kill-new ticket)
-    (message "gossip: ticket copied to kill ring: %s" ticket)
+    (message "gossip: ticket copied to kill ring: %s%s" ticket
+             (gossip--warning reply))
     ticket))
+
+(defun gossip--warning (reply)
+  "The warning in REPLY on a line of its own, or an empty string."
+  (if-let* ((warning (plist-get reply :warning)))
+      (concat "\nWarning: " warning)
+    ""))
 
 (defun gossip-add-contact (ticket &optional name)
   "Add a contact from TICKET, optionally naming them NAME."
@@ -274,8 +286,9 @@ terminal or Bevy client can attach to the same identity."
                   (append (list :ticket ticket)
                           (and name (not (string-empty-p name))
                                (list :name name))))))
-    (message "gossip: added %s (%s)"
-             (plist-get contact :name) (plist-get contact :id))
+    (message "gossip: added %s (%s)%s"
+             (plist-get contact :name) (plist-get contact :id)
+             (gossip--warning contact))
     contact))
 
 (cl-defun gossip-send (recipient body &key (kind "chat") on-result)

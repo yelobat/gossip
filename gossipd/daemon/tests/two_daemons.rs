@@ -70,6 +70,16 @@ impl Daemon {
         extra_backoff: Value,
         envs: &[(&str, &str)],
     ) -> Self {
+        Self::spawn_transport(data_dir, port, extra_backoff, envs, json!({}))
+    }
+
+    fn spawn_transport(
+        data_dir: &std::path::Path,
+        port: u16,
+        extra_backoff: Value,
+        envs: &[(&str, &str)],
+        transport: Value,
+    ) -> Self {
         std::fs::create_dir_all(data_dir).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_gossipd"))
             .envs(envs.iter().copied())
@@ -94,7 +104,7 @@ impl Daemon {
             stash: Vec::new(),
             next_id: 0,
         };
-        daemon.init(data_dir, extra_backoff);
+        daemon.init(data_dir, extra_backoff, transport);
         daemon
     }
 
@@ -116,7 +126,7 @@ impl Daemon {
         client
     }
 
-    fn init(&mut self, data_dir: &std::path::Path, extra_backoff: Value) {
+    fn init(&mut self, data_dir: &std::path::Path, extra_backoff: Value, transport: Value) {
         let mut backoff = json!({
             "initial-seconds": BACKOFF_INITIAL,
             "multiplier": BACKOFF_MULTIPLIER,
@@ -126,7 +136,7 @@ impl Daemon {
         for (k, v) in extra_backoff.as_object().into_iter().flatten() {
             backoff[k] = v.clone();
         }
-        let result = self.request("init", json!({"data-dir": data_dir, "backoff": backoff}));
+        let result = self.request("init", json!({"data-dir": data_dir, "backoff": backoff, "transport": transport}));
         assert!(result["node-id"].as_str().unwrap().starts_with("gsp1-"));
 
         let again = self.request("init", json!({"data-dir": data_dir}));
@@ -1212,4 +1222,104 @@ fn sidecar_files_of_an_older_version_are_removed() {
     wait_store_empty(&dir);
     d.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The ticket with only its relay addresses left, as if the two machines
+/// couldn't reach each other any other way.
+fn relay_only(ticket: &Value) -> String {
+    let mut t = gossipd_core::ticket::Ticket::decode(ticket.as_str().unwrap()).unwrap();
+    t.addrs.retain(|a| a.starts_with("http"));
+    assert!(!t.addrs.is_empty(), "the ticket has no relay address");
+    t.encode()
+}
+
+/// A relay on this machine, stopped when the runtime is dropped.
+fn relay() -> (tokio::runtime::Runtime, iroh_relay::server::Server, String) {
+    use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut config = ServerConfig::default();
+    config.relay = Some(RelayConfig::new(([127, 0, 0, 1], 0)));
+    let server = rt.block_on(Server::spawn(config)).unwrap();
+    let url = format!("http://{}", server.http_addr().unwrap());
+    (rt, server, url)
+}
+
+#[test]
+fn contacts_reach_each_other_through_a_relay() {
+    let (_rt, _relay, url) = relay();
+    talk_through(&url, "relay");
+}
+
+#[test]
+#[ignore = "uses the public relays on the internet"]
+fn contacts_reach_each_other_through_the_public_relays() {
+    talk_through("public", "public-relay");
+}
+
+/// Two contacts who know nothing but each other's relay exchange a message
+/// and a file.
+fn talk_through(url: &str, tag: &str) {
+    let base = std::env::temp_dir().join(format!("gossipd-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (dir_a, dir_b) = (base.join("a"), base.join("b"));
+    let on = json!({"allow-relays": true, "relay-urls": [url]});
+    let mut a = Daemon::spawn_transport(&dir_a, 0, json!({}), &[], on.clone());
+    let mut b = Daemon::spawn_transport(&dir_b, 0, json!({}), &[], on);
+    let ra = a.request("contact/makeTicket", json!({}));
+    let rb = b.request("contact/makeTicket", json!({}));
+    assert!(ra["warning"].is_null() && rb["warning"].is_null(), "{ra} {rb}");
+    let added = a.request("contact/addTicket", json!({"ticket": relay_only(&rb["ticket"]), "name": "b"}));
+    assert!(added["warning"].is_null(), "{added}");
+    b.request("contact/addTicket", json!({"ticket": relay_only(&ra["ticket"]), "name": "a"}));
+
+    let (ida, idb) = (a.node_id(), b.node_id());
+    a.request("msg/send", json!({"to": idb, "body": "over the relay"}));
+    b.wait_notification(Duration::from_secs(20), |m, p| m == "msg/received" && p["body"] == "over the relay");
+    let f = base.join("f.bin");
+    std::fs::write(&f, vec![7u8; 300_000]).unwrap();
+    b.request("blob/send", json!({"to": ida, "path": f}));
+    a.wait_notification(Duration::from_secs(20), |m, p| m == "file/received" && p["name"] == "f.bin");
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_relay_that_does_not_answer_is_reported_and_holds_nobody_up() {
+    let base = std::env::temp_dir().join(format!("gossipd-norelay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let on = json!({"allow-relays": true, "relay-urls": ["http://127.0.0.1:9"]});
+    let mut d = Daemon::spawn_transport(&base, 0, json!({}), &[], on);
+    let mut other = Daemon::attach(&base);
+    d.send_frame(&json!({"jsonrpc": "2.0", "id": 900, "method": "contact/makeTicket", "params": {}}));
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    other.request("status", json!({}));
+    assert!(t.elapsed() < Duration::from_secs(2), "status waited {:?} for someone's ticket", t.elapsed());
+    let reply = d.rx.recv_timeout(Duration::from_secs(15)).expect("no ticket");
+    assert_eq!(reply["id"], 900);
+    assert!(reply["result"]["ticket"].as_str().unwrap().starts_with("gossip:"));
+    assert!(reply["result"]["warning"].as_str().unwrap().contains("relay"), "{reply}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A relay works only if both sides use one; pairing says so.
+#[test]
+fn adding_a_contact_says_when_only_one_side_uses_a_relay() {
+    let (_rt, _relay, url) = relay();
+    let base = std::env::temp_dir().join(format!("gossipd-onesided-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let on = json!({"allow-relays": true, "relay-urls": [url]});
+    let mut with = Daemon::spawn_transport(&base.join("with"), 0, json!({}), &[], on);
+    let mut without = Daemon::spawn(&base.join("without"), 0);
+    let t_with = with.request("contact/makeTicket", json!({}))["ticket"].clone();
+    let t_without = without.request("contact/makeTicket", json!({}))["ticket"].clone();
+    let r = without.request("contact/addTicket", json!({"ticket": t_with, "name": "with"}));
+    assert!(r["warning"].as_str().unwrap_or("").contains("relays are off here"), "{r}");
+    let r = with.request("contact/addTicket", json!({"ticket": t_without, "name": "without"}));
+    assert!(r["warning"].as_str().unwrap_or("").contains("without uses no relay"), "{r}");
+    with.shutdown();
+    without.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
 }

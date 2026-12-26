@@ -86,6 +86,8 @@ struct Args {
     name: String,
     import: Option<String>,
     max_attempts: Option<u32>,
+    /// `--relay <url|public>`, repeatable.
+    relays: Vec<String>,
 }
 
 fn resolve_args() -> Args {
@@ -95,8 +97,10 @@ fn resolve_args() -> Args {
     let mut name = std::env::var("GOSSIP_NAME").unwrap_or_default();
     let mut import = None;
     let mut max_attempts = std::env::var("GOSSIP_MAX_ATTEMPTS").ok().and_then(|v| v.parse().ok());
+    let mut relays = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--relay" => relays.extend(args.next()),
             "--data-dir" => data_dir = args.next().unwrap_or(data_dir),
             "--daemon" => daemon = args.next().unwrap_or(daemon),
             "--name" => name = args.next().unwrap_or(name),
@@ -105,7 +109,7 @@ fn resolve_args() -> Args {
             _ => {}
         }
     }
-    Args { data_dir, daemon_cmd: vec![daemon], name, import, max_attempts }
+    Args { data_dir, daemon_cmd: vec![daemon], name, import, max_attempts, relays }
 }
 
 const HELP: &str = "\
@@ -130,7 +134,7 @@ commands:
   <text>             send a chat message to current contact";
 
 fn main() {
-    let Args { data_dir, daemon_cmd, name, import, max_attempts } = resolve_args();
+    let Args { data_dir, daemon_cmd, name, import, max_attempts, relays } = resolve_args();
 
     if let Some(archive) = import {
         if std::path::Path::new(&format!("{data_dir}/identity.key")).exists() {
@@ -159,6 +163,9 @@ fn main() {
     if let Some(n) = max_attempts {
         init_params["backoff"] = json!({"max-attempts": n});
     }
+    if !relays.is_empty() {
+        init_params["transport"] = json!({"allow-relays": true, "relay-urls": relays});
+    }
     let init = client
         .request("init", init_params)
         .unwrap_or_else(|e| fatal(&e));
@@ -180,7 +187,10 @@ fn main() {
             Command::Id => println!("{node_id}"),
             Command::Quit => break,
             Command::Ticket => match client.request("contact/makeTicket", json!({})) {
-                Ok(v) => println!("{}", v["ticket"].as_str().unwrap_or("?")),
+                Ok(v) => {
+                    println!("{}", v["ticket"].as_str().unwrap_or("?"));
+                    v["warning"].as_str().inspect(|w| warn(w));
+                }
                 Err(e) => warn(&e),
             },
             Command::Add(ticket, name) => {
@@ -192,6 +202,7 @@ fn main() {
                     Ok(v) => {
                         let (id, nm) = (v["id"].as_str().unwrap_or("?"), v["name"].as_str().unwrap_or("?"));
                         println!("added {nm} ({id})");
+                        v["warning"].as_str().inspect(|w| warn(w));
                         target = Some((id.to_string(), nm.to_string()));
                     }
                     Err(e) => warn(&e),

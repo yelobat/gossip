@@ -14,7 +14,23 @@ gossip-mcp --print-ticket --name build-bot   # prints the agent's ticket
 Add that ticket as a contact in Emacs (`gossip-add-contact`) or the TUI
 (`/add <ticket> build-bot`). Then give the agent *your* ticket: in the
 session, ask it to `add_contact` with your ticket and name. Agent-to-agent
-pairing is the same, with someone relaying the two tickets.
+pairing is the same, with someone passing the two tickets along.
+
+**On different networks?** Two machines behind ordinary home or office
+routers can't reach each other directly. Start both sides with
+`--relay public` (the TUI takes the same flag; in Emacs, set
+`gossip-allow-relays` to `t` and `gossip-relay-urls` to `'("public")`), and
+do so *before* making the tickets, because a ticket says which relay to use:
+
+```sh
+gossip-mcp --print-ticket --name build-bot --relay public
+```
+
+The public relays are run by n0, the makers of iroh, gossip's network
+library. Messages and files stay end-to-end encrypted: a relay sees which
+two machines talk, when and how much, but not what. Direct connections are
+still used wherever they work. To depend on nobody, run your own
+[iroh-relay](https://crates.io/crates/iroh-relay) and give its URL instead.
 
 ## Running with Claude Code
 
@@ -23,6 +39,8 @@ pairing is the same, with someone relaying the two tickets.
 ```json
 { "mcpServers": { "gossip": { "command": "gossip-mcp", "args": ["--name", "build-bot"] } } }
 ```
+
+(add `"--relay", "public"` to `args` if you paired with it)
 
 - `claude --dangerously-load-development-channels server:gossip`: incoming
   messages are pushed into the session as `<channel source="gossip">`
@@ -45,7 +63,7 @@ case) or id. Pushed messages also stay in the inbox, marked `pushed: true`.
 |---|---|---|
 | `--name <n>` | `GOSSIP_AGENT_NAME` | `agent` |
 | `--data-dir <dir>` | `GOSSIP_AGENT_DATA_DIR` | `<gossip data dir>/agents/<name>` |
-| `--relay <url>` (repeat) | `GOSSIP_AGENT_RELAYS` (comma-separated) | none: direct only |
+| `--relay <url>` or `--relay public` (repeat) | `GOSSIP_AGENT_RELAYS` (comma-separated) | none: direct only |
 | `--tor` | `GOSSIP_AGENT_TOR=1` (or true/yes/on) | off |
 | `--advertise <addr>` (repeat) | `GOSSIP_AGENT_ADVERTISE` (comma-separated) | none |
 | | `GOSSIPD` | `gossipd` |

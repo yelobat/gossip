@@ -11,6 +11,7 @@ from pathlib import Path
 import mcpclient
 
 MCP, GOSSIPD = os.environ["GOSSIP_MCP_BIN"], os.environ["GOSSIPD_BIN"]
+RELAY = os.environ["RELAY_BIN"]
 
 
 class Failed(Exception):
@@ -377,6 +378,34 @@ def scenario_nat(net, work):
     check(a.tool("contacts", {}) is not None, "alice unresponsive")
 
 
+def scenario_nat_relay(net, work):
+    """Both behind NAT with a relay on the internet, nothing forwarded:
+    messages and files flow both ways, also after alice restarts."""
+    nat_sites(net)
+    net.node("w1")
+    net.cable("w1", "wan", "10.99.0.3/24")
+    relay = subprocess.Popen(["ip", "netns", "exec", "w1", RELAY, "10.99.0.3:3340"], stdout=subprocess.PIPE)
+    try:
+        relay.stdout.readline()
+        on = ("--relay", "http://10.99.0.3:3340")
+        a, b = Agent(work, "h1", "alice", args=on), Agent(work, "h2", "bob", args=on)
+        pair(a, b)
+        a.tool("send", {"to": "bob", "text": "can you hear me?"})
+        expect_text(b, "can you hear me?", 60)
+        b.tool("send", {"to": "alice", "text": "loud and clear"})
+        expect_text(a, "loud and clear", 60)
+        file_roundtrip(work, a, b, 5_000_000, 90)
+        file_roundtrip(work, b, a, 5_000_000, 90)
+        a.close()
+        time.sleep(3)
+        b.tool("send", {"to": "alice", "text": "while you were away"})
+        a = Agent(work, "h1", "alice", args=on)
+        expect_text(a, "while you were away", 60)
+    finally:
+        relay.kill()
+        relay.wait()
+
+
 def scenario_nat_forward(net, work):
     """Bob's router forwards UDP 7000 to him and he advertises the router's
     public address: alice can reach him, and replies flow back over the
@@ -416,6 +445,7 @@ SCENARIOS = {
     "restart": scenario_restart,
     "routed": scenario_routed,
     "nat": scenario_nat,
+    "nat_relay": scenario_nat_relay,
     "nat_forward": scenario_nat_forward,
     "ipchange": scenario_ipchange,
 }

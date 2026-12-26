@@ -178,7 +178,7 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
             }
             ctx.client.request("blob/send", json!({"to": to.id, "paths": paths}))
         }
-        "my_ticket" => Ok(json!({"ticket": ctx.client.request("contact/makeTicket", json!({}))?["ticket"]})),
+        "my_ticket" => ctx.client.request("contact/makeTicket", json!({})),
         "add_contact" => {
             let id = ticket_id(arg(args, "ticket")?)?;
             if let Some(why) = contact_conflict(&contacts(ctx)?, &id, arg(args, "name")?) {
@@ -188,7 +188,11 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
                 "contact/addTicket",
                 json!({"ticket": arg(args, "ticket")?, "name": arg(args, "name")?}),
             )?;
-            Ok(json!({"id": r["id"], "name": r["name"]}))
+            let mut added = json!({"id": r["id"], "name": r["name"]});
+            if !r["warning"].is_null() {
+                added["warning"] = r["warning"].clone();
+            }
+            Ok(added)
         }
         other => Err(format!("unknown tool {other}")),
     }
