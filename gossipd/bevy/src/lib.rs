@@ -143,7 +143,7 @@ pub struct GossipPlugin {
 impl Default for GossipPlugin {
     fn default() -> Self {
         Self {
-            daemon: vec![std::env::var("GOSSIPD").unwrap_or_else(|_| "gossipd".into())],
+            daemon: vec![std::env::var("GOSSIPD").unwrap_or_else(|_| gossip_client::default_daemon())],
             data_dir: std::env::var("GOSSIP_DATA_DIR").unwrap_or_else(|_| default_data_dir()),
             display_name: std::env::var("GOSSIP_NAME").unwrap_or_default(),
         }

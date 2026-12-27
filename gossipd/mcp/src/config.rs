@@ -140,7 +140,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
             "{data_dir} is the human's gossip profile; give the agent its own --data-dir"
         ));
     }
-    let daemon = env("GOSSIPD").unwrap_or_else(|| "gossipd".into());
+    let daemon = env("GOSSIPD").unwrap_or_else(gossip_client::default_daemon);
     Ok(Config {
         name,
         data_dir,
@@ -230,6 +230,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_symlink_to_human_dir_through_a_missing_component() {
         let tmp = std::env::temp_dir().join(format!("gossip-mcp-cfg-{}", std::process::id()));

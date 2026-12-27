@@ -93,7 +93,7 @@ struct Args {
 fn resolve_args() -> Args {
     let mut args = std::env::args().skip(1);
     let mut data_dir = env_or("GOSSIP_DATA_DIR", &gossip_client::default_data_dir());
-    let mut daemon = env_or("GOSSIPD", "gossipd");
+    let mut daemon = env_or("GOSSIPD", &gossip_client::default_daemon());
     let mut name = std::env::var("GOSSIP_NAME").unwrap_or_default();
     let mut import = None;
     let mut max_attempts = std::env::var("GOSSIP_MAX_ATTEMPTS").ok().and_then(|v| v.parse().ok());

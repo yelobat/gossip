@@ -690,6 +690,24 @@ fn transport_flags_ignored_by_a_running_daemon_are_warned_about() {
     assert!(err.contains("already running") && err.contains("relay") && err.contains("tor"), "{err}");
 }
 
+/// A download unpacks into any folder, and that needn't be on PATH.
+#[test]
+fn finds_the_daemon_next_to_itself() {
+    gossipd_bin();
+    let out = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+        .args(["--print-ticket", "--name", "near", "--data-dir"])
+        .arg(base_dir("near").join("near"))
+        .env_remove("GOSSIPD")
+        .env("PATH", "/nonexistent")
+        .env("GOSSIPD_NO_DISCOVERY", "1")
+        .env("GOSSIPD_BIND", format!("127.0.0.1:{}", fresh_port()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).starts_with("gossip:"), "{}", stdout(&out));
+}
+
 /// Run a one-shot gossip-mcp command for the agent at `dir`.
 fn mcp_cmd(dir: &Path, name: &str, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))

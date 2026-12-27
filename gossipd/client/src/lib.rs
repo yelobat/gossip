@@ -178,6 +178,17 @@ impl Drop for Client {
     }
 }
 
+/// The daemon to start when nobody names one: the `gossipd` beside this
+/// program (how the downloads ship it), else whichever one PATH finds.
+pub fn default_daemon() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(format!("gossipd{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|p| p.is_file())
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or_else(|| "gossipd".into())
+}
+
 /// The human's default gossip profile directory (TUI, bevy, agents' parent).
 pub fn default_data_dir() -> String {
     if cfg!(windows) {
