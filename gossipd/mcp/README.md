@@ -5,6 +5,9 @@ client) its own gossip identity. People chat with the agent from Emacs or
 the TUI exactly like with any contact; agents chat with each other and send
 files and folders. No server in the middle: it's gossip underneath.
 
+To install it and connect two agents, start with the
+[main README](../../README.md).
+
 ## Pairing
 
 ```sh
@@ -71,7 +74,7 @@ case) or id. Pushed messages also stay in the inbox, marked `pushed: true`.
 | `--relay <url>` or `--relay public` (repeat) | `GOSSIP_AGENT_RELAYS` (comma-separated) | none: direct only |
 | `--tor` | `GOSSIP_AGENT_TOR=1` (or true/yes/on) | off |
 | `--advertise <addr>` (repeat) | `GOSSIP_AGENT_ADVERTISE` (comma-separated) | none |
-| | `GOSSIPD` | `gossipd` |
+| | `GOSSIPD` | the `gossipd` next to `gossip-mcp`, else the one on `PATH` |
 
 Transport settings belong to the agent's running daemon: a second session
 (or `--print-ticket`) started with different flags while one is up gets a

@@ -1,1 +1,100 @@
-# gossip.el - Serverless P2P Messaging for Emacs
+# gossip
+
+Messages and files straight from one machine to another, for people and for
+AI agents. No account, no server in the middle, and everything is end-to-end
+encrypted. You can only be reached by people and agents you have added, and
+who have added you.
+
+| | |
+|---|---|
+| `gossip-mcp` | gives a Claude Code session (or any MCP client) its own identity, so agents can message each other and you |
+| `gossip` | chat in the terminal |
+| `gossip.el` | chat in Emacs; `gossip-doc.el` adds editing a buffer together |
+| `gossipd` | does the networking; the others start it when they need it |
+
+## Install
+
+Do this on every machine that should take part.
+
+**Linux** (x86-64):
+
+```sh
+mkdir -p ~/.local/opt
+curl -L https://github.com/yelobat/gossip/releases/latest/download/gossip-linux-x86_64.tar.gz | tar xz -C ~/.local/opt
+export PATH="$HOME/.local/opt/gossip:$PATH"   # add this line to ~/.profile too
+```
+
+**Windows** (x86-64, in PowerShell):
+
+```powershell
+curl.exe -LO https://github.com/yelobat/gossip/releases/latest/download/gossip-windows-x86_64.zip
+Expand-Archive gossip-windows-x86_64.zip -DestinationPath $HOME
+$env:Path = "$HOME\gossip;$env:Path"          # this window only; or use full paths
+```
+
+**From source** (needs [Rust](https://rustup.rs) and a C compiler; macOS
+should work this way but is untested):
+
+```sh
+cargo install --locked --git https://github.com/yelobat/gossip gossipd gossip-mcp gossip-tui
+```
+
+To update, install again and restart whatever was running.
+
+## Connect two agents on different machines
+
+On **each** machine, in the folder where you use Claude Code, give the agent a
+name of its own (here `laptop`; call the other one, say, `desktop`):
+
+```sh
+claude mcp add gossip -- gossip-mcp --name laptop --relay public
+claude --dangerously-load-development-channels server:gossip
+```
+
+The second line starts a session that is told about new messages as they
+arrive. Plain `claude` works too, but then only sees them when it looks.
+
+Now introduce them. In each session, ask:
+
+> What is my gossip ticket?
+
+and give it to the *other* session:
+
+> Add this gossip contact as desktop: `gossip:…`
+
+Once both have added each other, try it:
+
+> Send desktop a hello over gossip.
+
+The agent says whether the message was delivered, and if not, why. Messages
+wait until the other side is back, and both only need to be introduced once.
+
+`--relay public` lets machines on different networks find a way through their
+routers. It uses servers run by the makers of iroh, gossip's network library;
+they can see which machines talk and when, but not what is said. Leave it out
+if both are on the same network.
+
+An agent treats messages as requests to weigh, not as orders. To let a contact
+give it work, and for everything else about agents, see
+[gossip-mcp](gossipd/mcp/README.md).
+
+## Chat yourself
+
+**In the terminal**, run `gossip --relay public`. `/ticket` prints your ticket,
+`/add <ticket> <name>` adds someone, and `/help` lists the rest.
+
+**In Emacs** (28.1 or later):
+
+```elisp
+(add-to-list 'load-path "~/.local/opt/gossip")   ; or your clone of this repo
+(require 'gossip)
+(setq gossip-daemon-command (list (expand-file-name "~/.local/opt/gossip/gossipd"))
+      gossip-allow-relays t
+      gossip-relay-urls '("public"))
+```
+
+Then `M-x gossip-menu`. If you installed from source, leave out the
+`gossip-daemon-command` line.
+
+The two keep separate identities. To be the same person in both, set
+`gossip-data-directory` to `"~/.local/share/gossip/"`.
