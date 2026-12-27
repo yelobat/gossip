@@ -10,6 +10,7 @@ enum Command {
     Ticket,
     Add(String, Option<String>),
     Contacts,
+    Remove(String),
     To(String),
     History(u32),
     File(String),
@@ -47,6 +48,7 @@ fn parse_command(line: &str) -> Command {
         "/contacts" | "/c" => Command::Contacts,
         "/quit" | "/q" | "/exit" => Command::Quit,
         "/to" => Command::To(rest.to_string()),
+        "/remove" => Command::Remove(rest.to_string()),
         "/file" => Command::File(rest.to_string()),
         "/downloads" => Command::Downloads,
         "/transfers" => Command::Transfers,
@@ -121,6 +123,7 @@ commands:
   /ticket            print your ticket (share it to be added)
   /add <ticket> [nm] add a contact from their ticket
   /contacts          list contacts (* = online)
+  /remove <name|id>  forget a contact (your history with them is kept)
   /to <name|id>      set who you are talking to
   /history [n]       show last n messages with current contact
   /file <path>       send a file or folder to current contact
@@ -217,12 +220,23 @@ fn main() {
                 Err(e) => warn(&e),
             },
             Command::To(who) => match resolve_contact(&client, &who) {
-                Some(c) => {
+                Ok(c) => {
                     println!("talking to {}", c.1);
                     target = Some(c);
                 }
-                None => warn(&format!("no contact matching {who:?}")),
+                Err(e) => warn(&e),
             },
+            Command::Remove(who) => {
+                let removed = resolve_contact(&client, &who)
+                    .and_then(|c| client.request("contact/remove", json!({"id": c.0})).map(|_| c));
+                match removed {
+                    Ok((id, name)) => {
+                        println!("removed {name} ({id}); /add their ticket to bring them back");
+                        target = target.filter(|t| t.0 != id);
+                    }
+                    Err(e) => warn(&e),
+                }
+            }
             Command::History(n) => match &target {
                 Some((id, _)) => match client
                     .request("msg/history", json!({"peer-id": id, "limit": n}))
@@ -338,25 +352,37 @@ fn respond_file(client: &Client, id: &str, accept: bool, dir: &str) {
 
 fn set_contact_policy(client: &Client, name: &str, policy: &str) {
     match resolve_contact(client, name) {
-        Some((id, nm)) => {
+        Ok((id, nm)) => {
             match client.request("config/setContactFilePolicy", json!({"id": id, "policy": policy})) {
                 Ok(_) => println!("files from {nm}: {policy}"),
                 Err(e) => warn(&e),
             }
         }
-        None => warn(&format!("no contact matching {name:?}")),
+        Err(e) => warn(&e),
     }
 }
 
-fn resolve_contact(client: &Client, who: &str) -> Option<(String, String)> {
-    let list = client.request("contact/list", json!({})).ok()?;
+fn resolve_contact(client: &Client, who: &str) -> Result<(String, String), String> {
+    pick_contact(&client.request("contact/list", json!({}))?, who)
+}
+
+/// The one contact `who` names, by name or by (the start of) their id.
+fn pick_contact(list: &Value, who: &str) -> Result<(String, String), String> {
     let who_l = who.to_lowercase();
-    list.as_array()?.iter().find_map(|c| {
-        let id = c["id"].as_str()?;
-        let name = c["name"].as_str()?;
-        let hit = name.eq_ignore_ascii_case(who) || id == who || id.starts_with(&who_l);
-        hit.then(|| (id.to_string(), name.to_string()))
-    })
+    let hits: Vec<(String, String)> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((c["id"].as_str()?.to_string(), c["name"].as_str()?.to_string())))
+        // Every id starts with "gsp1-", so that much names nobody.
+        .filter(|(id, name)| name.eq_ignore_ascii_case(who) || (who.len() > 5 && id.starts_with(&who_l)))
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one.clone()),
+        [] if who.is_empty() => Err("which contact? give a name or an id".into()),
+        [] => Err(format!("no contact matching {who:?}")),
+        _ => Err(format!("{who:?} matches several contacts; use an id from /contacts")),
+    }
 }
 
 fn print_contacts(v: &Value) {
@@ -366,9 +392,20 @@ fn print_contacts(v: &Value) {
         return;
     }
     for c in list {
-        let dot = if c["online"].as_bool() == Some(true) { "*" } else { " " };
-        println!("{dot} {}  {}", c["name"].as_str().unwrap_or("?"), c["id"].as_str().unwrap_or("?"));
+        println!("{}", contact_line(c));
     }
+}
+
+fn contact_line(c: &Value) -> String {
+    let dot = if c["online"].as_bool() == Some(true) { "*" } else { " " };
+    let mut line = format!("{dot} {}  {}", c["name"].as_str().unwrap_or("?"), c["id"].as_str().unwrap_or("?"));
+    if let Some(n @ 1..) = c["undelivered"].as_u64() {
+        line += &format!("  ({n} not delivered yet)");
+    }
+    if c["turned-away"] == true {
+        line += "  (hasn't added you back)";
+    }
+    line
 }
 
 fn print_history(v: &Value) {
@@ -482,5 +519,29 @@ mod tests {
         }
         assert!(matches!(parse_command("/add gossip:abc"), Command::Add(_, None)));
         assert!(matches!(parse_command("/nope"), Command::Unknown(_)));
+        assert!(matches!(parse_command("/remove bob"), Command::Remove(s) if s == "bob"));
+    }
+
+    #[test]
+    fn a_contact_is_never_guessed() {
+        let list = json!([{"id": "gsp1-abc1", "name": "Bob"}, {"id": "gsp1-abd2", "name": "eve"},
+                          {"id": "gsp1-xyz3", "name": "Eve"}]);
+        let id = |who: &str| pick_contact(&list, who).map(|c| c.0);
+        assert_eq!(id("bob").unwrap(), "gsp1-abc1");
+        assert_eq!(id("gsp1-xyz3").unwrap(), "gsp1-xyz3");
+        assert_eq!(id("gsp1-abd").unwrap(), "gsp1-abd2");
+        for unclear in ["", "g", "gsp1-ab", "eve", "carol"] {
+            assert!(id(unclear).is_err(), "{unclear:?} picked {:?}", id(unclear));
+        }
+    }
+
+    #[test]
+    fn contacts_show_what_has_not_arrived() {
+        let line = |c: Value| contact_line(&c);
+        let c = json!({"id": "gsp1-a", "name": "bob", "online": true, "undelivered": 0, "turned-away": false});
+        assert_eq!(line(c.clone()), "* bob  gsp1-a");
+        let with = |k: &str, v: Value| { let mut c = c.clone(); c[k] = v; c };
+        assert_eq!(line(with("undelivered", json!(2))), "* bob  gsp1-a  (2 not delivered yet)");
+        assert_eq!(line(with("turned-away", json!(true))), "* bob  gsp1-a  (hasn't added you back)");
     }
 }

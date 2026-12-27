@@ -1416,3 +1416,75 @@ fn version_flag_prints_the_version_instead_of_starting() {
     let out = Command::new(env!("CARGO_BIN_EXE_gossipd")).arg("--version").stdin(Stdio::null()).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), concat!("gossipd ", env!("CARGO_PKG_VERSION")));
 }
+
+#[test]
+fn a_removed_contact_is_cut_off_until_added_again() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("remove", &[]);
+    let a_id = a.node_id();
+    let arrives = |d: &mut Daemon, body: &str| {
+        d.wait_notification(Duration::from_secs(30), |m, p| m == "msg/received" && p["body"] == body);
+    };
+    a.request("msg/send", json!({"to": b_id, "body": "one"}));
+    arrives(&mut b, "one");
+    let tb = b.request("contact/makeTicket", json!({}))["ticket"].clone();
+
+    assert_eq!(a.request("contact/remove", json!({"id": b_id})), json!({"id": b_id, "name": "b"}));
+    assert_eq!(a.request("contact/list", json!({})), json!([]));
+    a.request_err("msg/send", json!({"to": b_id, "body": "nobody there"}));
+    a.request_err("contact/remove", json!({"id": b_id}));
+
+    // They notice, and nothing of theirs gets through.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let c = b.request("contact/list", json!({}))[0].clone();
+        if c["online"] == false && c["turned-away"] == true {
+            break;
+        }
+        assert!(Instant::now() < deadline, "b still thinks they're contacts: {c}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    b.request("msg/send", json!({"to": a_id, "body": "while removed"}));
+    std::thread::sleep(Duration::from_secs(4));
+    a.request("status", json!({}));
+    assert!(a.stash.iter().all(|m| m["method"] != "msg/received"), "{:?}", a.stash);
+
+    a.request("contact/addTicket", json!({"ticket": tb, "name": "b"}));
+    arrives(&mut a, "while removed");
+    a.request("msg/send", json!({"to": b_id, "body": "two"}));
+    arrives(&mut b, "two");
+    assert_eq!(history_bodies(&mut a, &b_id), ["one", "while removed", "two"]);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn removing_a_contact_drops_what_was_waiting() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("remove-waiting", &[]);
+    let a_id = a.node_id();
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    let f = base.join("f.bin");
+    std::fs::write(&f, vec![7u8; 400_000]).unwrap();
+
+    // A file they offered.
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    let offer = b.wait_notification(Duration::from_secs(30), |m, _| m == "file/incoming");
+    wait_transfer_state(&mut a, "f.bin", "done", 30);
+    b.request("contact/remove", json!({"id": a_id}));
+    wait_store_empty(&base.join("b"));
+    b.request_err("file/respond", json!({"id": offer["id"], "accept": true}));
+    b.shutdown();
+
+    // A message and a file for them.
+    wait_offline(&mut a, &b_id);
+    let late = base.join("late.bin");
+    std::fs::rename(&f, &late).unwrap();
+    a.request("msg/send", json!({"to": b_id, "body": "too late"}));
+    a.request("blob/send", json!({"to": b_id, "path": late}));
+    a.request("contact/remove", json!({"id": b_id}));
+    assert_eq!(a.request("status", json!({}))["queue"], json!([]));
+    assert_eq!(wait_transfer_state(&mut a, "late.bin", "failed", 10)["error"], "contact was removed");
+    wait_store_empty(&base.join("a"));
+    a.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}

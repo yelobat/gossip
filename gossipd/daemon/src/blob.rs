@@ -405,7 +405,10 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
                 json!({"transfer-id": id, "to": contact_id, "to-name": contact.name, "name": name}),
             );
             ensure_peer(&shared, &contact_id).send(crate::state::PeerCmd::Nudge).ok();
-            while !shared.is_connected(&contact_id) && crate::state::now_ts() <= started + transfer_ttl() {
+            while !shared.is_connected(&contact_id)
+                && crate::state::now_ts() <= started + transfer_ttl()
+                && crate::peer::peer_info(&shared, &contact_id).is_some()
+            {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             continue;

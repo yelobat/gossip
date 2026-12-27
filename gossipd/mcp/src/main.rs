@@ -423,6 +423,25 @@ fn trust_cmd(cfg: &Config, client: Option<&Client>, query: &str, secs: Option<f6
             .map_or_else(|| query.to_string(), |g| g.name.clone());
         return apply_trust(cfg, query, &label, secs);
     };
+    let c = find_contact(client, query);
+    apply_trust(cfg, &c.id, &c.name, secs);
+}
+
+/// Not a tool on purpose: a message could talk the agent into removing `luke`
+/// and adding someone else as `luke`, for the local user to trust.
+fn remove_cmd(cfg: &Config, client: Option<&Client>, query: &str) {
+    let Some(client) = client else {
+        fatal(&format!("the agent {} isn't running; start it, then remove {query}", cfg.name));
+    };
+    let c = find_contact(client, query);
+    // First, so whatever happens next they aren't trusted any more.
+    let trust = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir));
+    trust.revoke(&c.id).unwrap_or_else(|e| fatal(&e));
+    client.request("contact/remove", json!({"id": c.id})).unwrap_or_else(|e| fatal(&e));
+    println!("removed {} ({})", trust::printable(&c.name), c.id);
+}
+
+fn find_contact(client: &Client, query: &str) -> tools::Contact {
     let list = client.request("contact/list", json!({})).unwrap_or_else(|e| fatal(&e));
     let contacts: Vec<tools::Contact> = list
         .as_array()
@@ -434,8 +453,7 @@ fn trust_cmd(cfg: &Config, client: Option<&Client>, query: &str, secs: Option<f6
             online: c["online"].as_bool().unwrap_or(false),
         })
         .collect();
-    let c = tools::resolve_contact(&contacts, query).unwrap_or_else(|e| fatal(&e));
-    apply_trust(cfg, &c.id, &c.name, secs);
+    tools::resolve_contact(&contacts, query).unwrap_or_else(|e| fatal(&e))
 }
 
 fn apply_trust(cfg: &Config, id: &str, name: &str, secs: Option<f64>) {
@@ -466,7 +484,7 @@ fn main() {
     if cfg.command == Command::TrustList {
         return trust_list(&cfg);
     }
-    if matches!(cfg.command, Command::Trust { .. } | Command::Revoke { .. }) {
+    if matches!(cfg.command, Command::Trust { .. } | Command::Revoke { .. } | Command::Remove { .. }) {
         if !std::path::Path::new(&cfg.data_dir).join("identity.key").exists() {
             fatal(&format!(
                 "no agent at {} (check --name / --data-dir, or start the agent once first)",
@@ -479,13 +497,14 @@ fn main() {
         return match &cfg.command {
             Command::Trust { contact, secs } => trust_cmd(&cfg, client.as_ref(), contact, Some(*secs)),
             Command::Revoke { contact } => trust_cmd(&cfg, client.as_ref(), contact, None),
+            Command::Remove { contact } => remove_cmd(&cfg, client.as_ref(), contact),
             _ => unreachable!(),
         };
     }
     let (client, notes) = start(&cfg).unwrap_or_else(|e| fatal(&e));
     match &cfg.command {
         Command::PrintTicket => return print_ticket(&cfg, &client, &notes),
-        Command::Serve | Command::TrustList | Command::Trust { .. } | Command::Revoke { .. } => {}
+        _ => {}
     }
     let ctx = Arc::new(Ctx {
         client,

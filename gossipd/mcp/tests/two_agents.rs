@@ -1043,3 +1043,25 @@ fn agent_learns_that_a_contact_has_not_added_it_back() {
     let row = contact_row(&a, "b");
     assert!(row["note"].is_null() && row["undelivered"].is_null(), "{row}");
 }
+
+/// Removing is for the local user only: as a tool, a message could talk the
+/// agent into removing `luke` and adding someone else under that name.
+#[test]
+fn remove_command_forgets_a_contact_and_their_trust() {
+    let (a, mut b, _) = paired("removecmd");
+    assert!(mcp_cmd(&b.dir, "b", &["trust", "a", "--for", "1h"]).status.success());
+    let o = mcp_cmd(&b.dir, "b", &["remove", "a"]);
+    assert!(o.status.success() && stdout(&o).starts_with("removed a (gsp1-"), "{}{}", stdout(&o), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(b.call("contacts", json!({})), json!([]));
+    let l = mcp_cmd(&b.dir, "b", &["trust", "--list"]);
+    assert!(!stdout(&l).contains("gsp1-"), "{}", stdout(&l));
+    a.wait_online("b", false);
+    assert!(!mcp_cmd(&b.dir, "b", &["remove", "a"]).status.success(), "nobody left to remove");
+
+    b.close_stdin();
+    assert!(b.wait_exit(Duration::from_secs(15)).success());
+    std::thread::sleep(Duration::from_secs(3));
+    let o = mcp_cmd(&b.dir, "b", &["remove", "a"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!o.status.success() && err.contains("isn't running"), "{err}");
+}

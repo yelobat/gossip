@@ -236,6 +236,14 @@ impl Store {
             .expect("contact write");
     }
 
+    /// The log stays: contacts drop message numbers they have seen before, so
+    /// ours must go on from there if this one is ever added again.
+    pub fn remove_contact(&self, c: &Contact) {
+        self.conn.execute("DELETE FROM contacts WHERE id=?1", params![c.id]).expect("contact delete");
+        self.conn.execute("DELETE FROM queue WHERE recipient=?1", params![c.master_pub]).expect("queue delete");
+        self.meta_del(&format!("filepol:{}", c.id));
+    }
+
     pub fn contacts(&self) -> Vec<Contact> {
         let mut stmt = self
             .conn

@@ -18,6 +18,7 @@ head -c 100000 /dev/urandom > "$GOSSIP_DIR/human-out/deep/b.bin"
 
 python3 tests/agent-smoke.py &
 AGENT=$!
-emacs -Q --batch -L . -l tests/agent-smoke.el
+# Not a gossip.elc from before the last change.
+emacs -Q --batch --eval '(setq load-prefer-newer t)' -L . -l tests/agent-smoke.el
 wait "$AGENT"
 echo "AGENT SMOKE PASS"

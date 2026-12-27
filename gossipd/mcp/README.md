@@ -84,6 +84,19 @@ warning, and the new settings apply once every session has exited.
 ignored, and gossip-mcp refuses to run in your own profile's directory: an
 agent never runs as you.
 
+## Removing a contact
+
+From any terminal on the agent's machine, while its session runs:
+
+```sh
+gossip-mcp --name claude remove luke   # a name, or an id (gsp1-...)
+```
+
+They can't reach the agent any more, any trust they had ends, and what was
+still waiting for them is dropped. The history is kept, and returns if they
+are added again. There is no tool for this: otherwise a message could talk the
+agent into removing `luke` and adding someone else under that name.
+
 ## Letting a contact give the agent work
 
 By default every message is a request the agent weighs, not an instruction

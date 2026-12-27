@@ -12,6 +12,8 @@ pub enum Command {
     Trust { contact: String, secs: f64 },
     TrustList,
     Revoke { contact: String },
+    /// Forget a contact, and their trust.
+    Remove { contact: String },
 }
 
 #[derive(Debug)]
@@ -112,14 +114,15 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
             return Err("trust needs --for <duration>, e.g. --for 2h (at most 30d)".into())
         }
         ([r, c], None, false) if r == "revoke" => Command::Revoke { contact: c.clone() },
+        ([r, c], None, false) if r == "remove" => Command::Remove { contact: c.clone() },
         _ => {
             return Err("usage: gossip-mcp [options] [trust <contact> --for <duration> | \
-                        trust --list | revoke <contact>]"
+                        trust --list | revoke <contact> | remove <contact>]"
                 .into())
         }
     };
     if print_ticket && command != Command::PrintTicket {
-        return Err("--print-ticket can't be combined with trust/revoke".into());
+        return Err("--print-ticket can't be combined with trust/revoke/remove".into());
     }
     if !flag_relays.is_empty() {
         relays = flag_relays;

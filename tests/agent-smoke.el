@@ -92,9 +92,20 @@
       (smoke-await (lambda () status) 10 "send result")
       (unless (equal status "queued")
         (error "[human] expected queued while the agent is offline, got %s" status)))
+    (unless (string-match-p "bot (1 not delivered yet)" (gossip-list-contacts))
+      (error "[human] the contact list hides the waiting message: %s" (gossip-list-contacts)))
     (smoke-write "sent-while-away" "ok")
     (smoke-await-body "back: while you were away" 90)
-    (message "[human] 5 offline delivery ok"))
+    (unless (string-suffix-p "bot" (gossip-list-contacts))
+      (error "[human] still shown as waiting: %s" (gossip-list-contacts)))
+    (message "[human] 5 offline delivery ok")
+
+    ;; 6. a removed contact is gone
+    (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+      (gossip-remove-contact bot))
+    (when (gossip-contacts)
+      (error "[human] still there: %S" (gossip-contacts)))
+    (message "[human] 6 contact removed ok"))
 
   (smoke-write "done-human" "ok")
   (gossip-daemon-stop)

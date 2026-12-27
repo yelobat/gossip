@@ -834,15 +834,33 @@ DIR must differ from the running profile."
   (setq gossip-display-name name)
   (message "gossip: display name set to %s" name))
 
+(defun gossip--contact-note (contact)
+  "What stands between CONTACT and your messages, or an empty string."
+  (let ((undelivered (or (plist-get contact :undelivered) 0)))
+    (concat (when (> undelivered 0)
+              (format " (%d not delivered yet)" undelivered))
+            (when (eq (plist-get contact :turned-away) t)
+              " (hasn't added you back)"))))
+
 (defun gossip-list-contacts ()
-  "Echo the contact list with presence."
+  "Echo the contact list with presence and undelivered messages."
   (interactive)
   (message "%s"
            (mapconcat (lambda (c)
-                        (format "%s %s"
+                        (format "%s %s%s"
                                 (if (eq (plist-get c :online) t) "●" "○")
-                                (plist-get c :name)))
+                                (plist-get c :name)
+                                (gossip--contact-note c)))
                       (gossip-contacts) "  ")))
+
+(defun gossip-remove-contact (contact)
+  "Forget CONTACT (prompted interactively), so they can't reach you any more.
+Your history with them is kept, and shows again if you add them back."
+  (interactive (list (gossip--read-contact)))
+  (when (yes-or-no-p (format "Remove %s (%s)? "
+                             (plist-get contact :name) (plist-get contact :id)))
+    (gossip--request 'contact/remove (list :id (plist-get contact :id)))
+    (message "gossip: removed %s" (plist-get contact :name))))
 
 (defun gossip-net-check ()
   "Probe inbound direct reachability via a connected friend (dial-back)."
@@ -879,10 +897,11 @@ DIR must differ from the running profile."
                             (mapconcat #'identity advertised ", ")))))
         (insert "\ncontacts\n")
         (seq-do (lambda (c)
-                  (insert (format "  %s %-10s %s\n"
+                  (insert (format "  %s %-10s %s%s\n"
                                   (if (eq (plist-get c :online) t) "●" "○")
                                   (plist-get c :name)
-                                  (plist-get c :id))))
+                                  (plist-get c :id)
+                                  (gossip--contact-note c))))
                 (plist-get status :contacts))
         (insert "\nredelivery queue (exponential backoff)\n")
         (let ((queue (plist-get status :queue)))
@@ -911,6 +930,7 @@ DIR must differ from the running profile."
     ("t" "my invite ticket" gossip-my-ticket)]]
   [["Contacts"
     ("a" "add from ticket" gossip-add-contact)
+    ("x" "remove" gossip-remove-contact)
     ("l" "list with presence" gossip-list-contacts)
     ("F" "browse files exchanged" gossip-files)
     ("T" "outgoing transfers" gossip-transfers)]

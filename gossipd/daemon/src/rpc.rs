@@ -147,6 +147,7 @@ impl Daemon {
             }
             "contact/list" => Ok(json!(self.contact_list())),
             "contact/addTicket" => self.add_ticket(params),
+            "contact/remove" => self.remove_contact(params),
             "msg/send" => self.msg_send(params),
             "msg/history" => self.msg_history(params),
             "config/setDownloadsDir" => self.set_downloads_dir(params),
@@ -492,6 +493,37 @@ impl Daemon {
             _ => {}
         }
         Ok(reply)
+    }
+
+    /// Forget a contact and cut them off. To them it looks like we never added
+    /// them. The history comes back if they are added again.
+    fn remove_contact(&self, params: Value) -> Result<Value, (i64, String)> {
+        let shared = &self.session()?.shared;
+        let id = params["id"].as_str().unwrap_or("");
+        let (contact, offers) = {
+            let store = shared.store.lock().unwrap();
+            let contact = store.contact(id).ok_or((-32602, format!("unknown contact {id}")))?;
+            store.remove_contact(&contact);
+            (contact, crate::blob::offers(&store))
+        };
+        // Their peer task finds them gone and goes idle, and our transfers to
+        // them fail by themselves.
+        if let Some(conn) = shared.live_connection(id) {
+            conn.close(0u32.into(), net::UNKNOWN_PEER);
+        }
+        shared.turned_away.lock().unwrap().remove(id);
+        let shared = shared.clone();
+        let from = contact.id.clone();
+        tokio::spawn(async move {
+            for o in offers.iter().filter(|o| o.from == from) {
+                if let Ok(h) = o.hash.parse() {
+                    crate::blob::forget_partial(&shared, &h).await;
+                }
+                crate::blob::drop_offer(&shared, &o.id).await;
+            }
+        });
+        tracing::info!(id = %contact.id, name = %contact.name, "contact removed");
+        Ok(json!({"id": contact.id, "name": contact.name}))
     }
 
     fn msg_send(&mut self, params: Value) -> Result<Value, (i64, String)> {
