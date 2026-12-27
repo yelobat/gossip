@@ -80,6 +80,9 @@ pub type Requests = mpsc::Sender<(Value, ClientHandle)>;
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|a| a == "--version") {
+        return println!("gossipd {}", env!("CARGO_PKG_VERSION"));
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(

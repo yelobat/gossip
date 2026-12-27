@@ -1387,3 +1387,32 @@ fn a_taken_port_is_replaced_only_while_it_is_taken() {
     d.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Messages, received files and (in an export) the secret keys: nobody else
+/// on the machine should be able to read them, in profiles from before too.
+#[cfg(unix)]
+#[test]
+fn a_profile_and_its_export_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!("gossipd-private-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (dir, export) = (base.join("a"), base.join("backup"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+    // Overwriting a file that others could read must not leave it that way.
+    std::fs::write(&export, "old").unwrap();
+    std::fs::set_permissions(&export, PermissionsExt::from_mode(0o644)).unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let mut a = Daemon::spawn(&dir, 0);
+    a.request("profile/export", json!({"path": export}));
+    a.shutdown();
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&export), 0o600);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn version_flag_prints_the_version_instead_of_starting() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gossipd")).arg("--version").stdin(Stdio::null()).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), concat!("gossipd ", env!("CARGO_PKG_VERSION")));
+}

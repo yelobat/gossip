@@ -455,6 +455,9 @@ fn apply_trust(cfg: &Config, id: &str, name: &str, secs: Option<f64>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        return println!("gossip-mcp {}", env!("CARGO_PKG_VERSION"));
+    }
     let cfg = config::parse(&args, &|k| std::env::var(k).ok()).unwrap_or_else(|e| fatal(&e));
     if std::env::var_os("GOSSIPD_IDLE_EXIT_MS").is_none() {
         // Still single-threaded here; inherited by the daemon we may spawn.

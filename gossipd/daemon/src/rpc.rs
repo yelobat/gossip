@@ -229,6 +229,9 @@ impl Daemon {
         );
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| (-32603, format!("cannot create data-dir: {e}")))?;
+        // Messages and files are nobody else's business.
+        #[cfg(unix)]
+        std::fs::set_permissions(&data_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).ok();
         let keys = Keys::load_or_create(&data_dir)
             .map_err(|e| (-32603, format!("cannot load identity: {e}")))?;
         let store =
@@ -859,7 +862,7 @@ impl Daemon {
             tor: read("tor.key").map_err(|e| (-32603, e.to_string()))?,
             db: db.map_err(|e| (-32603, e.1))?,
         };
-        std::fs::write(&path, archive.encode())
+        gossipd_core::profile::write_private(&path, &archive.encode())
             .map_err(|e| (-32603, format!("cannot write {}: {e}", path.display())))?;
         Ok(json!({"path": path.to_string_lossy(), "node-id": self.node_id()}))
     }

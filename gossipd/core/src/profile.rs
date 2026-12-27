@@ -36,7 +36,7 @@ impl ProfileArchive {
         write_private(&dir.join("identity.key"), &self.identity)?;
         write_private(&dir.join("iroh.key"), &self.iroh)?;
         write_private(&dir.join("tor.key"), &self.tor)?;
-        std::fs::write(dir.join("gossip.db"), &self.db)?;
+        write_private(&dir.join("gossip.db"), &self.db)?;
         for sidecar in ["gossip.db-wal", "gossip.db-shm"] {
             let _ = std::fs::remove_file(dir.join(sidecar));
         }
@@ -44,14 +44,20 @@ impl ProfileArchive {
     }
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    std::fs::write(path, bytes)?;
+/// Write a file only its owner can read, never leaving it open to others on
+/// the way.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    // The mode above is only for a new file. Not every disk has permissions
+    // to set (a USB stick), and that's no reason to fail a backup.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)).ok();
+    file.write_all(bytes)
 }
 
 #[cfg(test)]

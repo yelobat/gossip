@@ -100,6 +100,10 @@ fn resolve_args() -> Args {
     let mut relays = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--version" => {
+                println!("gossip {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--relay" => relays.extend(args.next()),
             "--data-dir" => data_dir = args.next().unwrap_or(data_dir),
             "--daemon" => daemon = args.next().unwrap_or(daemon),
