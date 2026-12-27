@@ -44,8 +44,9 @@
   :type 'string)
 
 (defcustom gossip-bind-address nil
-  "Fixed IP:PORT to bind, or nil for an ephemeral mDNS-resolved port."
-  :type '(choice (const :tag "Ephemeral (default)" nil) string))
+  "IP:PORT to bind, or nil for every interface on a port gossip picks once.
+It picks the port on the first start and asks for it again on later ones."
+  :type '(choice (const :tag "Automatic (default)" nil) string))
 
 (defcustom gossip-dial-backoff-initial 1.0
   "Initial delay in seconds before redialing an unreachable peer."

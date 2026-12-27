@@ -258,9 +258,11 @@ impl Daemon {
                 .unwrap_or_else(|| data_dir.join("downloads")),
         };
 
-        let (endpoint, mdns) = net::build_endpoint(&keys.iroh_secret, &self.transport)
+        let binds = net::saved_binds(&store);
+        let (endpoint, mdns) = net::build_endpoint(&keys.iroh_secret, &self.transport, &binds)
             .await
             .map_err(|e| (-32603, e))?;
+        net::save_ports(&store, &endpoint);
         // GC deletes every blob no tag or temp tag reaches. Files only live
         // in the store while a send, an unanswered offer, or an export holds
         // a temp tag; the user's copy on disk is the real one.

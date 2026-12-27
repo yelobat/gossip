@@ -16,6 +16,11 @@ Add that ticket as a contact in Emacs (`gossip-add-contact`) or the TUI
 session, ask it to `add_contact` with your ticket and name. Agent-to-agent
 pairing is the same, with someone passing the two tickets along.
 
+The ticket keeps working across restarts: the agent remembers its port and
+uses another one only while something else has taken it. If the machine's
+address changes, contacts on the same network find it by themselves; others
+may need a relay (below) or a new ticket.
+
 **On different networks?** Two machines behind ordinary home or office
 routers can't reach each other directly. Start both sides with
 `--relay public` (the TUI takes the same flag; in Emacs, set

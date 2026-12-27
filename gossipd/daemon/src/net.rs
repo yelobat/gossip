@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 
 use futures_lite::StreamExt;
@@ -10,12 +10,14 @@ use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use crate::peer::ensure_peer;
 use crate::rpc::TransportCfg;
 use crate::state::{PeerCmd, Shared};
+use crate::store::Store;
 
 pub const ALPN: &[u8] = b"gossip/0";
 
 pub async fn build_endpoint(
     iroh_secret: &[u8; 32],
     transport: &TransportCfg,
+    saved_binds: &[SocketAddr],
 ) -> Result<(Endpoint, Option<MdnsAddressLookup>), String> {
     let quic = iroh::endpoint::QuicTransportConfig::builder()
         .keep_alive_interval(std::time::Duration::from_secs(3))
@@ -38,6 +40,17 @@ pub async fn build_endpoint(
         builder = builder
             .bind_addr(addr)
             .map_err(|e| format!("GOSSIPD_BIND {bind:?}: {e}"))?;
+    } else {
+        for &addr in saved_binds {
+            // Taken: any port will do for now, and the next start tries again.
+            // ponytail: someone grabbing it between this check and the bind
+            // below makes this start fail; retry the bind if that ever shows up.
+            if UdpSocket::bind(addr).is_ok() {
+                builder = builder.bind_addr(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+            } else {
+                tracing::warn!("port {} is taken, using another one for now", addr.port());
+            }
+        }
     }
 
     let discovery = std::env::var("GOSSIPD_NO_DISCOVERY").is_err();
@@ -65,6 +78,32 @@ pub async fn build_endpoint(
         None
     };
     Ok((endpoint, mdns))
+}
+
+const PORT_KEYS: [&str; 2] = ["port_v4", "port_v6"];
+
+/// Contacts know us by the port in our ticket, so every start asks for the
+/// ports of the first one.
+pub fn saved_binds(store: &Store) -> Vec<SocketAddr> {
+    let any: [std::net::IpAddr; 2] = [Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()];
+    PORT_KEYS
+        .iter()
+        .zip(any)
+        .filter_map(|(key, ip)| Some(SocketAddr::new(ip, store.meta_get(key)?.parse().ok()?)))
+        .collect()
+}
+
+/// Never replaces a saved port: tickets out there still name it.
+pub fn save_ports(store: &Store, endpoint: &Endpoint) {
+    if std::env::var_os("GOSSIPD_BIND").is_some() {
+        return;
+    }
+    for addr in endpoint.bound_sockets() {
+        let key = PORT_KEYS[usize::from(addr.is_ipv6())];
+        if store.meta_get(key).is_none() {
+            store.meta_set(key, &addr.port().to_string());
+        }
+    }
 }
 
 /// Close reason for someone who isn't a contact.

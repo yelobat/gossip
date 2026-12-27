@@ -105,10 +105,12 @@ class Net:
 
 
 class Agent(mcpclient.Session):
-    def __init__(self, work, host, name, discovery=False, args=()):
+    def __init__(self, work, host, name, discovery=False, args=(), bind=None):
         self.host, self.name, self.dir = host, name, work / name
-        env = dict(os.environ, GOSSIPD=GOSSIPD, GOSSIPD_BIND="0.0.0.0:7000",
+        env = dict(os.environ, GOSSIPD=GOSSIPD,
                    RUST_LOG=os.environ.get("NETSIM_LOG", "gossipd=debug,warn"))
+        if bind:
+            env["GOSSIPD_BIND"] = bind
         if not discovery:
             env["GOSSIPD_NO_DISCOVERY"] = "1"
         cmd = ["ip", "netns", "exec", host, MCP, "--name", name, "--data-dir", str(self.dir), *args]
@@ -413,7 +415,7 @@ def scenario_nat_forward(net, work):
     nat_sites(net)
     net.forward_udp("r2", "wan", 7000, "192.168.2.10")
     a = Agent(work, "h1", "alice")
-    b = Agent(work, "h2", "bob", args=("--advertise", "10.99.0.2:7000"))
+    b = Agent(work, "h2", "bob", args=("--advertise", "10.99.0.2:7000"), bind="0.0.0.0:7000")
     pair(a, b)
     a.tool("send", {"to": "bob", "text": "through your port forward"})
     expect_text(b, "through your port forward", 60)

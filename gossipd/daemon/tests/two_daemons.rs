@@ -81,13 +81,17 @@ impl Daemon {
         transport: Value,
     ) -> Self {
         std::fs::create_dir_all(data_dir).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gossipd"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gossipd"));
+        // Port 0: let the daemon choose, as it does for a user.
+        if port != 0 {
+            cmd.env("GOSSIPD_BIND", format!("127.0.0.1:{port}"));
+        }
+        let mut child = cmd
             .envs(envs.iter().copied())
             .env("GOSSIPD_NO_DISCOVERY", "1")
             // GC every second, so every file leg also proves its blobs stay pinned.
             .env("GOSSIPD_GC_SECS", "1")
             .env("GOSSIPD_PUSH_GRACE_SECS", "2")
-            .env("GOSSIPD_BIND", format!("127.0.0.1:{port}"))
             .env("GOSSIPD_CONTROL", data_dir.join("gossip.port"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1322,4 +1326,64 @@ fn adding_a_contact_says_when_only_one_side_uses_a_relay() {
     with.shutdown();
     without.shutdown();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `gossip-mcp --print-ticket` starts a daemon just for the ticket; the
+/// ticket has to lead to the one that runs later.
+#[test]
+fn a_ticket_still_works_after_a_restart() {
+    let base = std::env::temp_dir().join(format!("gossipd-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (dir_a, dir_b) = (base.join("a"), base.join("b"));
+    let mut a = Daemon::spawn(&dir_a, 0);
+    let ticket_a = a.request("contact/makeTicket", json!({}))["ticket"].clone();
+    a.shutdown();
+
+    let mut b = Daemon::spawn(&dir_b, 0);
+    b.request("contact/addTicket", json!({"ticket": ticket_a, "name": "a"}));
+    let ticket_b = b.request("contact/makeTicket", json!({}))["ticket"].clone();
+    // Without an address for b, a can only wait to be found.
+    let mut t = gossipd_core::ticket::Ticket::decode(ticket_b.as_str().unwrap()).unwrap();
+    t.addrs.clear();
+    let mut a = Daemon::spawn(&dir_a, 0);
+    a.request("contact/addTicket", json!({"ticket": t.encode(), "name": "b"}));
+    let id_a = a.node_id();
+    b.request("msg/send", json!({"to": id_a, "body": "found you"}));
+    a.wait_notification(Duration::from_secs(20), |m, p| m == "msg/received" && p["body"] == "found you");
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The ports in a fresh ticket.
+fn ticket_ports(d: &mut Daemon) -> std::collections::BTreeSet<u16> {
+    let ticket = d.request("contact/makeTicket", json!({}))["ticket"].clone();
+    let t = gossipd_core::ticket::Ticket::decode(ticket.as_str().unwrap()).unwrap();
+    t.addrs.iter().map(|a| a.parse::<std::net::SocketAddr>().unwrap().port()).collect()
+}
+
+#[test]
+fn a_taken_port_is_replaced_only_while_it_is_taken() {
+    let dir = std::env::temp_dir().join(format!("gossipd-taken-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut d = Daemon::spawn(&dir, 0);
+    let first = ticket_ports(&mut d);
+    d.shutdown();
+    assert!(!first.is_empty());
+
+    let squatters: Vec<_> = first
+        .iter()
+        .flat_map(|p| [format!("0.0.0.0:{p}"), format!("[::]:{p}")])
+        .filter_map(|a| std::net::UdpSocket::bind(a).ok())
+        .collect();
+    let mut d = Daemon::spawn(&dir, 0);
+    let meanwhile = ticket_ports(&mut d);
+    d.shutdown();
+    assert!(!meanwhile.is_empty() && meanwhile.is_disjoint(&first), "{first:?} then {meanwhile:?}");
+
+    drop(squatters);
+    let mut d = Daemon::spawn(&dir, 0);
+    assert_eq!(ticket_ports(&mut d), first, "the port in everyone's tickets is free again");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }
