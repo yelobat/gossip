@@ -16,6 +16,9 @@ who have added you.
 
 Do this on every machine that should take part.
 
+> There is no release yet, so the two downloads below don't exist. For now,
+> install from source.
+
 **Linux** (x86-64):
 
 ```sh
