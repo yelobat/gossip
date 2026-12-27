@@ -233,7 +233,8 @@ pub fn paired(test: &str) -> (Agent, Agent, PathBuf) {
 fn message_is_pushed_and_waitable() {
     let (a, b, _) = paired("push");
     let sent = a.call("send", json!({"to": "b", "text": "hello b"}));
-    assert_eq!(sent["status"], "sent");
+    assert_eq!(sent["status"], "delivered");
+    assert!(sent["note"].is_null(), "{sent}");
     let ch = b.next_channel(Duration::from_secs(20));
     assert_eq!(ch["content"], "hello b");
     assert_eq!(ch["meta"]["from"], "a");
@@ -969,4 +970,58 @@ fn a_failed_self_revoke_is_reported_not_swallowed() {
     assert!(told["content"].as_str().unwrap().contains("could not"), "{told}");
     let note = next_chat(&b, 20);
     assert!(note["content"].as_str().unwrap().contains("could not"), "{note}");
+}
+
+fn contact_row(agent: &Agent, name: &str) -> Value {
+    let cs = agent.call("contacts", json!({}));
+    cs.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("no {name} in {cs}")).clone()
+}
+
+/// What an agent is told about messages to someone who is away, and when
+/// they get through: once, not once per message.
+#[test]
+fn agent_learns_that_queued_messages_arrived() {
+    let (a, mut b, _) = paired("arrived");
+    let (dir, port) = (b.dir.clone(), b.port);
+    b.close_stdin();
+    assert!(b.wait_exit(Duration::from_secs(15)).success());
+    drop(b);
+    a.wait_online("b", false);
+    for text in ["one", "two"] {
+        let r = a.call("send", json!({"to": "b", "text": text}));
+        assert_eq!(r["status"], "queued");
+        assert!(r["note"].as_str().unwrap().contains("b can't be reached right now"), "{r}");
+    }
+    assert_eq!(contact_row(&a, "b")["undelivered"], 2);
+
+    let _b = Agent::spawn("b", &dir, port);
+    let ch = a.next_channel(Duration::from_secs(60));
+    assert_eq!(ch["meta"]["kind"], "delivered");
+    assert_eq!(ch["content"], "b has now received the 2 messages that were queued");
+    assert!(contact_row(&a, "b")["undelivered"].is_null());
+    assert_eq!(a.call("send", json!({"to": "b", "text": "three"}))["status"], "delivered");
+    assert!(a.channels.recv_timeout(Duration::from_secs(2)).is_err(), "told about a message already reported delivered");
+}
+
+#[test]
+fn agent_learns_that_a_contact_has_not_added_it_back() {
+    let base = base_dir("oneway");
+    let a = Agent::spawn("a", &base.join("a"), fresh_port());
+    let b = Agent::spawn("b", &base.join("b"), fresh_port());
+    let tb = b.call("my_ticket", json!({}))["ticket"].clone();
+    a.call("add_contact", json!({"ticket": tb, "name": "b"}));
+    let end = Instant::now() + Duration::from_secs(20);
+    while !contact_row(&a, "b")["note"].as_str().unwrap_or("").contains("b hasn't added you") {
+        assert!(Instant::now() < end, "contacts never said so: {}", contact_row(&a, "b"));
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let r = a.call("send", json!({"to": "b", "text": "anyone there?"}));
+    assert_eq!(r["status"], "queued");
+    assert!(r["note"].as_str().unwrap().contains("b hasn't added you"), "{r}");
+
+    let ta = a.call("my_ticket", json!({}))["ticket"].clone();
+    b.call("add_contact", json!({"ticket": ta, "name": "a"}));
+    assert_eq!(a.next_channel(Duration::from_secs(60))["meta"]["kind"], "delivered");
+    let row = contact_row(&a, "b");
+    assert!(row["note"].is_null() && row["undelivered"].is_null(), "{row}");
 }

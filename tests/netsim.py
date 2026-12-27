@@ -116,6 +116,15 @@ class Agent(mcpclient.Session):
         cmd = ["ip", "netns", "exec", host, MCP, "--name", name, "--data-dir", str(self.dir), *args]
         super().__init__(cmd, env, work / f"{name}.stderr", name)
 
+    def next_event(self, timeout):
+        """Skips the notes about our own messages having arrived; when they
+        come depends on the network's timing."""
+        end = time.time() + timeout
+        while True:
+            e = super().next_event(max(0.1, end - time.time()))
+            if e["meta"].get("kind") != "delivered":
+                return e
+
     def online(self, contact):
         return any(c["name"] == contact and c["online"] for c in self.tool("contacts", {}))
 
@@ -369,6 +378,7 @@ def scenario_nat(net, work):
     pair(a, b)
     r = a.tool("send", {"to": "bob", "text": "can you hear me?"})
     check(r["status"] == "queued", f"send through two NATs said {r['status']}")
+    check("can't be reached" in r["note"], f"unhelpful note: {r['note']}")
     f = work / "pending.bin"
     f.write_bytes(os.urandom(1_000_000))
     a.tool("send_files", {"to": "bob", "paths": [str(f)]})  # stays pending; must not spin

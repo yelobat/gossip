@@ -29,6 +29,9 @@ pub struct Shared {
     pub peers: Mutex<HashMap<String, mpsc::UnboundedSender<PeerCmd>>>,
     pub conns: Mutex<HashMap<String, iroh::endpoint::Connection>>,
     pub inbound_seen: Mutex<bool>,
+    /// Contacts who closed our last link as one from a stranger: they
+    /// haven't added us (yet).
+    pub turned_away: Mutex<std::collections::HashSet<String>>,
     /// Offers (`blob::Offer`) the user just answered, while that's carried out.
     pub answering: Mutex<std::collections::HashSet<String>>,
     /// Incoming pushes still transferring, per blob: an announce waits for

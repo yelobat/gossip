@@ -356,7 +356,11 @@ pub fn pending_transfer_to(shared: &Shared, contact_id: &str) -> bool {
         .unwrap()
         .transfers()
         .iter()
-        .any(|t| t.contact_id == contact_id && (t.state == "waiting" || t.state == "sending"))
+        .any(|t| t.contact_id == contact_id && unfinished(t))
+}
+
+pub fn unfinished(t: &TransferRow) -> bool {
+    t.state == "waiting" || t.state == "sending"
 }
 
 /// Deliver one persisted transfer: wait for a link, send what the receiver

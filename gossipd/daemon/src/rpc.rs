@@ -341,6 +341,7 @@ impl Daemon {
             peers: Mutex::new(Default::default()),
             conns: Mutex::new(Default::default()),
             inbound_seen: Mutex::new(false),
+            turned_away: Mutex::new(Default::default()),
             answering: Mutex::new(Default::default()),
             pushes,
             delivered: Mutex::new(Default::default()),
@@ -921,12 +922,26 @@ impl Daemon {
         let Some(s) = &self.session else {
             return vec![];
         };
-        let contacts = s.shared.store.lock().unwrap().contacts();
+        let (contacts, queued, transfers) = {
+            let store = s.shared.store.lock().unwrap();
+            (store.contacts(), store.queued(), store.transfers())
+        };
+        let turned_away = s.shared.turned_away.lock().unwrap();
         contacts
             .iter()
             .map(|c| {
+                // A file is announced by a queued message, but may still be
+                // under way once that has arrived; count it once.
+                let messages = queued.iter().filter(|q| q.recipient == c.master_pub).map(|q| q.seq);
+                let files = transfers
+                    .iter()
+                    .filter(|t| t.contact_id == c.id && crate::blob::unfinished(t))
+                    .map(|t| t.seq);
+                let undelivered: std::collections::HashSet<u64> = messages.chain(files).collect();
                 json!({"id": c.id, "name": c.name,
-                            "online": s.shared.is_connected(&c.id)})
+                       "online": s.shared.is_connected(&c.id),
+                       "undelivered": undelivered.len(),
+                       "turned-away": turned_away.contains(&c.id)})
             })
             .collect()
     }

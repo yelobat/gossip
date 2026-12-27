@@ -51,8 +51,6 @@ enum Ev {
 async fn run(shared: Arc<Shared>, contact_id: String, mut rx: mpsc::UnboundedReceiver<PeerCmd>) {
     let mut link: Option<Link> = None;
     let mut attempts: u32 = 0;
-    // They closed the last link as "unknown peer": they haven't added us (yet).
-    let mut turned_away = false;
 
     let mut next_dial: Option<Instant> = Some(Instant::now());
 
@@ -126,7 +124,9 @@ async fn run(shared: Arc<Shared>, contact_id: String, mut rx: mpsc::UnboundedRec
                     if l.since.elapsed() > LINK_HELD {
                         attempts = 0;
                     }
-                    turned_away = is_unknown_peer(&l.conn);
+                    if is_unknown_peer(&l.conn) {
+                        shared.turned_away.lock().unwrap().insert(contact_id.clone());
+                    }
                 }
 
                 {
@@ -149,7 +149,7 @@ async fn run(shared: Arc<Shared>, contact_id: String, mut rx: mpsc::UnboundedRec
                 let shared = shared.clone();
                 let contact_id = contact_id.clone();
                 dialing = Some(tokio::spawn(
-                    async move { dial(&shared, &contact_id, turned_away).await },
+                    async move { dial(&shared, &contact_id).await },
                 ));
             }
             Ev::DialDone(result) => {
@@ -272,11 +272,12 @@ fn queued_rows(shared: &Arc<Shared>, contact_id: &str) -> ((String, [u8; 32]), V
     }
 }
 
-async fn dial(shared: &Arc<Shared>, contact_id: &str, turned_away: bool) -> Option<DialOutcome> {
+async fn dial(shared: &Arc<Shared>, contact_id: &str) -> Option<DialOutcome> {
     if std::env::var("GOSSIPD_TOR_ONLY").is_err() {
         if let Some(conn) = dial_direct(shared, contact_id).await {
             // They accept before turning us away; give them time to do it
             // again before showing them online.
+            let turned_away = shared.turned_away.lock().unwrap().contains(contact_id);
             let again = turned_away
                 && tokio::time::timeout(Duration::from_secs(1), conn.closed()).await.is_ok();
             if !again {
@@ -346,6 +347,7 @@ fn adopt(
             old.driver.abort();
         }
     }
+    shared.turned_away.lock().unwrap().remove(contact_id);
     let was_connected = shared
         .conns
         .lock()

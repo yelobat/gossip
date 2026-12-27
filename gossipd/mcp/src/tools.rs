@@ -47,8 +47,8 @@ const PUSHED_NOTE: &str = "Messages with pushed=true were already shown to you a
 pub fn tool_list() -> Value {
     let who = |d: &str| json!({"type": "string", "description": d});
     json!([
-        tool("contacts", "List your gossip contacts (people and agents) and whether each is online.", json!({}), &[]),
-        tool("send", "Send a chat message to a contact (name or id). Queued if they are offline.",
+        tool("contacts", "List your gossip contacts (people and agents): whether each is online, how many of your messages and files they don't have yet (undelivered), and a note if they haven't added you back.", json!({}), &[]),
+        tool("send", "Send a chat message to a contact (name or id). status is \"delivered\" once their gossip has it, else \"queued\" with a note saying why; then gossip keeps trying, and you get a message from \"gossip\" when it arrives. No need to send it again.",
              json!({"to": who("contact name or id"), "text": {"type": "string"}}), &["to", "text"]),
         tool("inbox", &format!("Return and mark read all unread messages, optionally only from one contact. {PUSHED_NOTE}"),
              json!({"from": who("only from this contact (name or id)")}), &[]),
@@ -68,6 +68,7 @@ pub fn tool_list() -> Value {
 pub struct Ctx {
     pub client: gossip_client::Client,
     pub inbox: Inbox,
+    pub outbox: crate::outbox::Outbox,
     /// Re-checked whenever messages are handed out: trust may have ended
     /// (or never applied) since they arrived.
     pub trust: crate::trust::TrustFile,
@@ -107,6 +108,31 @@ fn contacts(ctx: &Ctx) -> Result<Vec<Contact>, String> {
         .collect())
 }
 
+/// How long `send` waits for a connected contact to confirm a message.
+const CONFIRM_WAIT: Duration = Duration::from_secs(3);
+
+pub fn contact_row(ctx: &Ctx, id: &str) -> Value {
+    let list = ctx.client.request("contact/list", json!({})).unwrap_or_default();
+    list.as_array().into_iter().flatten().find(|c| c["id"] == id).cloned().unwrap_or_default()
+}
+
+fn not_added_back(name: &str) -> String {
+    format!("{name} hasn't added you as a contact yet, so nothing can reach them; get your ticket (my_ticket) to them some other way")
+}
+
+/// Why a message to this contact hasn't arrived.
+fn why_queued(row: &Value) -> String {
+    let name = row["name"].as_str().unwrap_or("the contact");
+    let why = if row["turned-away"] == true {
+        not_added_back(name)
+    } else if row["online"] == true {
+        format!("{name} is connected but hasn't confirmed it yet")
+    } else {
+        format!("{name} can't be reached right now")
+    };
+    format!("{why}. gossip keeps trying and will tell you when it arrives.")
+}
+
 fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args[key].as_str().filter(|s| !s.is_empty()).ok_or(format!("missing {key}"))
 }
@@ -137,15 +163,31 @@ fn messages(ctx: &Ctx, entries: Vec<Entry>) -> Value {
 /// Runs one tool. Ok = JSON to return as text content; Err = tool error text.
 pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
     match name {
-        "contacts" => Ok(json!(contacts(ctx)?
-            .iter()
-            .map(|c| json!({"name": c.name, "id": c.id, "online": c.online}))
-            .collect::<Vec<_>>())),
+        "contacts" => {
+            let list = ctx.client.request("contact/list", json!({}))?;
+            let rows = list.as_array().into_iter().flatten().map(|c| {
+                let mut row = json!({"name": c["name"], "id": c["id"], "online": c["online"]});
+                if c["undelivered"].as_u64().is_some_and(|n| n > 0) {
+                    row["undelivered"] = c["undelivered"].clone();
+                }
+                if c["turned-away"] == true {
+                    row["note"] = json!(not_added_back(c["name"].as_str().unwrap_or_default()));
+                }
+                row
+            });
+            Ok(rows.collect())
+        }
         "send" => {
             let to = who(ctx, args, "to")?;
             let text = args["text"].as_str().ok_or("missing text")?;
             let r = ctx.client.request("msg/send", json!({"to": to.id, "kind": "chat", "body": text}))?;
-            Ok(json!({"msg_id": r["msg-id"], "status": r["status"]}))
+            let seq = r["msg-id"].as_str().and_then(crate::seen::seq_of).unwrap_or(u64::MAX);
+            let wait = if r["status"] == "sent" { CONFIRM_WAIT } else { Duration::ZERO };
+            if ctx.outbox.confirm(&to.id, seq, wait) {
+                return Ok(json!({"msg_id": r["msg-id"], "status": "delivered"}));
+            }
+            let note = why_queued(&contact_row(ctx, &to.id));
+            Ok(json!({"msg_id": r["msg-id"], "status": "queued", "note": note}))
         }
         "inbox" => Ok(messages(ctx, ctx.inbox.take_unread(optional_from(ctx, args)?.as_deref()))),
         "wait" => {

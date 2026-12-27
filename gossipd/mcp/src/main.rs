@@ -4,6 +4,7 @@
 mod config;
 mod inbox;
 mod mcp;
+mod outbox;
 mod seen;
 mod tools;
 mod trust;
@@ -70,10 +71,6 @@ fn warn_ignored_transport(cfg: &Config, client: &Client) {
             cfg.name
         );
     }
-}
-
-fn s_of(v: &serde_json::Value) -> String {
-    v.as_str().unwrap_or_default().to_string()
 }
 
 pub fn now() -> f64 {
@@ -250,6 +247,11 @@ fn catch_up(ctx: &Ctx, seen: &Seen, watch: &TrustWatch) -> Vec<Entry> {
     backlog
 }
 
+/// A contact's name, or its id if it has none.
+fn name_of(ctx: &Ctx, id: &str) -> String {
+    tools::contact_row(ctx, id)["name"].as_str().unwrap_or(id).to_string()
+}
+
 /// Daemon notifications → inbox entries + channel pushes.
 fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Arc<TrustWatch>, out: Out) {
     for n in notes {
@@ -305,17 +307,17 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                 push_channel(&out, &e);
                 ctx.inbox.push(e);
             }
+            "msg/delivered" => {
+                let to = s("to");
+                let late = seq_of(&s("msg-id")).and_then(|seq| ctx.outbox.delivered(&to, seq));
+                if let Some(n) = late {
+                    let what = if n == 1 { "message that was".into() } else { format!("{n} messages that were") };
+                    note(&ctx, &out, "delivered", format!("{} has now received the {what} queued", name_of(&ctx, &to)));
+                }
+            }
             "transfer/failed" => {
                 // Otherwise the agent would believe its file arrived.
-                let to = s("to");
-                let who = ctx
-                    .client
-                    .request("contact/list", json!({}))
-                    .ok()
-                    .and_then(|cs| {
-                        cs.as_array()?.iter().find(|c| c["id"] == to.as_str()).map(|c| s_of(&c["name"]))
-                    })
-                    .unwrap_or(to);
+                let who = name_of(&ctx, &s("to"));
                 note(&ctx, &out, "transfer_failed", format!("sending {} to {who} failed: {}", s("name"), s("error")));
             }
             _ => {}
@@ -485,6 +487,7 @@ fn main() {
     let ctx = Arc::new(Ctx {
         client,
         inbox: Inbox::new(),
+        outbox: Default::default(),
         trust: trust::TrustFile::new(std::path::Path::new(&cfg.data_dir)),
     });
     let out = Out::new(Box::new(std::io::stdout()));

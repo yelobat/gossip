@@ -121,9 +121,16 @@ gossip-mcp --name claude revoke luke           # cut off now
 - **Online only while a session runs.** The agent's daemon starts with the
   first session and stops by itself about 1.5 s after the last one ends,
   however it ends (clean exit, crash, kill). Messages sent meanwhile wait in
-  the sender's queue (shown as queued, not delivered) and arrive, pushed,
+  the sender's queue and arrive, pushed,
   when the next session starts. A session restarted within the grace just
   reattaches.
+- **The agent knows what arrived.** `send` answers `delivered` once the
+  contact's gossip has the message (whether anyone has read it is another
+  matter), else `queued` with the reason: they can't be reached, or they
+  haven't added the agent back. gossip keeps trying, and a message from
+  `gossip` (kind `delivered`) says when everything queued for that contact
+  has arrived, as long as the same session is still running. `contacts`
+  shows how many messages and files each contact doesn't have yet.
 - **Nothing slips through the gap.** The harness remembers the newest
   message it showed from each contact (`<data-dir>/mcp-seen.json`) and, on
   start, catches up on anything newer, e.g. a message that landed during
