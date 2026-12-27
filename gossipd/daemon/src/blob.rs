@@ -206,6 +206,26 @@ impl Offer {
     }
 }
 
+/// Tells a file's sender that the user declined it: a log entry, so it waits
+/// for them like any message. The body names the file's own entry (`seq`).
+pub const KIND_DECLINED: &str = "file-declined";
+
+/// How a `KIND_DECLINED` entry reads in the history.
+pub fn declined_text(e: &gossipd_core::log::LogEntry) -> Option<String> {
+    let body = (e.kind == KIND_DECLINED).then(|| serde_json::from_str::<serde_json::Value>(&e.body).ok())??;
+    Some(format!("declined {}", body["name"].as_str()?))
+}
+
+/// `peer` declined a file of ours. Only a transfer to them can be meant.
+/// ponytail: one already pruned (over a week old) shows only in the history.
+pub fn on_declined(shared: &Shared, peer: &PeerInfo, body: &str) {
+    let seq = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|b| b["seq"].as_u64());
+    let rows = shared.store.lock().unwrap().transfers();
+    if let Some(t) = rows.iter().find(|t| t.contact_id == peer.id && Some(t.seq) == seq && t.state != "failed") {
+        give_up(shared, &t.id, &peer.id, &t.name, t.seq, &format!("{} declined it", peer.name));
+    }
+}
+
 /// Tag name and meta key of an offer.
 pub fn offer_key(id: &str) -> String {
     format!("offer:{id}")
@@ -384,9 +404,13 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
         shared.transfer_update(&id, |t| {
             t.state = "waiting";
             t.error = error;
-        })
+        });
     };
+    let failed = || shared.transfers.lock().unwrap().iter().any(|t| t.id == id && t.state == "failed");
     loop {
+        if failed() {
+            return; // declined before we heard that it arrived
+        }
         if crate::state::now_ts() > started + transfer_ttl() {
             let days = (transfer_ttl() / 86400.0).round().max(1.0);
             give_up(&shared, &id, &contact_id, &name, seq, &format!("gave up after {days} days"));
@@ -486,12 +510,14 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         }
-        progress_note(100);
-        shared.transfer_update(&id, |t| {
+        let done = shared.transfer_update(&id, |t| {
             t.state = "done";
             t.sent = size;
             t.error = None;
         });
+        if done {
+            progress_note(100);
+        }
         shared.blobs.tags().delete(xfer_tag(&id)).await.ok();
         return;
     }

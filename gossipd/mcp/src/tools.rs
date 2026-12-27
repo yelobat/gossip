@@ -57,7 +57,7 @@ pub fn tool_list() -> Value {
                     "from": who("only from this contact (name or id)")}), &[]),
         tool("history", "Recent messages with a contact, both directions, oldest first.",
              json!({"with": who("contact name or id"), "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50}}), &["with"]),
-        tool("send_files", "Send files and/or folders (local paths) to a contact. Returns once the transfer has started; if it later fails you get a message from \"gossip\" saying so.",
+        tool("send_files", "Send files and/or folders (local paths) to a contact. Returns once the transfer has started; if it later fails or is declined you get a message from \"gossip\" saying so.",
              json!({"to": who("contact name or id"), "paths": {"type": "array", "items": {"type": "string"}}}), &["to", "paths"]),
         tool("my_ticket", "Your gossip ticket. Give it to a person or agent so they can add you as a contact.", json!({}), &[]),
         tool("add_contact", "Add a contact from their ticket, under a name you choose.",

@@ -44,6 +44,34 @@ pub struct Session {
     pub shared: Arc<Shared>,
 }
 
+impl Session {
+    /// Sign and queue a log entry for `contact`; it waits for them if they
+    /// are away. Also returns whether they are connected.
+    fn queue_entry(&self, contact: &Contact, kind: &str, body: &str) -> Result<(LogEntry, bool), (i64, String)> {
+        let entry = {
+            let store = self.shared.store.lock().unwrap();
+            let seq = store.next_seq(&self.shared.my_master, &contact.master_pub);
+            let entry = LogEntry::sign(&self.keys.master, contact.master_pub, seq, kind, body, now_ts());
+            // The peer drops any wire line over MAX_LINE, and a queued entry it
+            // can never read would block everything after it to that contact.
+            let wire = crate::sync::WireMsg::E { entry: entry.clone() };
+            let size = serde_json::to_vec(&wire).map_or(usize::MAX, |v| v.len() + 1);
+            if size > crate::sync::MAX_LINE {
+                return Err((
+                    -32602,
+                    format!("message too large ({size} bytes encoded, limit {}); send it as a file", crate::sync::MAX_LINE),
+                ));
+            }
+            store.append(&entry);
+            store.enqueue(&contact.master_pub, seq);
+            entry
+        };
+        let online = self.shared.is_connected(&contact.id);
+        ensure_peer(&self.shared, &contact.id).send(PeerCmd::Push).ok();
+        Ok((entry, online))
+    }
+}
+
 pub struct Daemon {
     notifier: Notifier,
     display_name: String,
@@ -538,32 +566,7 @@ impl Daemon {
             .ok_or((-32602, format!("unknown recipient {to}")))?;
         let kind = params["kind"].as_str().unwrap_or("chat");
         let body = params["body"].as_str().unwrap_or("");
-        let (entry, online) = {
-            let store = s.shared.store.lock().unwrap();
-            let seq = store.next_seq(&s.shared.my_master, &contact.master_pub);
-            let entry = LogEntry::sign(
-                &s.keys.master,
-                contact.master_pub,
-                seq,
-                kind,
-                body,
-                now_ts(),
-            );
-            // The peer drops any wire line over MAX_LINE, and a queued entry it
-            // can never read would block everything after it to that contact.
-            let wire = crate::sync::WireMsg::E { entry: entry.clone() };
-            let size = serde_json::to_vec(&wire).map_or(usize::MAX, |v| v.len() + 1);
-            if size > crate::sync::MAX_LINE {
-                return Err((
-                    -32602,
-                    format!("message too large ({size} bytes encoded, limit {}); send it as a file", crate::sync::MAX_LINE),
-                ));
-            }
-            store.append(&entry);
-            store.enqueue(&contact.master_pub, seq);
-            (entry, s.shared.is_connected(&contact.id))
-        };
-        ensure_peer(&s.shared, &contact.id).send(PeerCmd::Push).ok();
+        let (entry, online) = s.queue_entry(&contact, kind, body)?;
         self.notifier.notify(
             "msg/sent",
             json!({
@@ -664,6 +667,13 @@ impl Daemon {
                 "file/declined",
                 json!({"from": o.from, "from-name": o.from_name, "name": o.name}),
             );
+            // Someone we block isn't told: to them the file simply arrived.
+            let blocked = matches!(s.shared.file_decision(&o.from), crate::state::FileDecision::Reject);
+            let contact = s.shared.store.lock().unwrap().contact(&o.from);
+            if let (false, Some(contact), Some(seq)) = (blocked, contact, o.seq) {
+                let body = json!({"seq": seq, "name": o.name}).to_string();
+                s.queue_entry(&contact, crate::blob::KIND_DECLINED, &body).ok();
+            }
         }
         let shared = s.shared.clone();
         tokio::spawn(async move {
@@ -749,7 +759,7 @@ impl Daemon {
                     "from": if mine { my_id.clone() } else { contact.id.clone() },
                     "from-name": if mine { self.display_name.clone() } else { contact.name.clone() },
                     "kind": e.kind,
-                    "body": e.body,
+                    "body": crate::blob::declined_text(e).unwrap_or_else(|| e.body.clone()),
                     "ts": e.ts,
                 })
             })

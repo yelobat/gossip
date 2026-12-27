@@ -1184,6 +1184,108 @@ fn unanswered_file_offers_expire() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The file was confirmed long before the user answers, so the sender's "done"
+/// has to change to say it was declined, whenever they next hear from us.
+#[test]
+fn declining_a_file_tells_its_sender() {
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("declined", &[]);
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    let send = |a: &mut Daemon, name: &str| {
+        std::fs::write(base.join(name), name.repeat(50_000)).unwrap();
+        a.request("blob/send", json!({"to": b_id, "path": base.join(name)}));
+    };
+    let decline = |b: &mut Daemon, name: &str| {
+        let o = b.wait_notification(Duration::from_secs(30), |m, p| m == "file/incoming" && p["name"] == name);
+        b.request("file/respond", json!({"id": o["id"], "accept": false}));
+        o["from"].as_str().unwrap().to_string()
+    };
+    // At once: the answer may overtake the confirmation, and must win.
+    let quick = ["q0.bin", "q1.bin", "q2.bin", "q3.bin"];
+    for name in quick {
+        send(&mut a, name);
+        decline(&mut b, name);
+    }
+    for name in quick {
+        a.wait_notification(Duration::from_secs(20), |m, p| {
+            m == "transfer/failed" && p["name"] == name && p["error"] == "b declined it"
+        });
+    }
+    // Later, while the sender is away.
+    send(&mut a, "late.bin");
+    wait_transfer_state(&mut a, "late.bin", "done", 30);
+    a.shutdown();
+    let a_id = decline(&mut b, "late.bin");
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    a.wait_notification(Duration::from_secs(60), |m, p| m == "transfer/failed" && p["name"] == "late.bin");
+    for d in [(&mut a, &b_id), (&mut b, &a_id)] {
+        assert!(history_bodies(d.0, d.1).contains(&"declined late.bin".to_string()));
+    }
+    a.shutdown();
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    for name in quick.iter().chain(&["late.bin"]) {
+        assert_eq!(wait_transfer_state(&mut a, name, "failed", 1)["error"], "b declined it");
+    }
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Declined while the sender still waits to hear that it arrived: that settles
+/// it, or the resumed transfer would offer the same file again.
+#[test]
+fn a_declined_file_is_not_offered_again_by_a_resumed_transfer() {
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("redecline", &[]);
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    let f = base.join("f.bin");
+    std::fs::write(&f, vec![5u8; 250_000]).unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": f}));
+    let o = b.wait_notification(Duration::from_secs(30), |m, p| m == "file/incoming" && p["name"] == "f.bin");
+    wait_transfer_state(&mut a, "f.bin", "done", 30);
+    a.shutdown();
+    // As if a crashed before it heard b's confirmation.
+    let conn = rusqlite::Connection::open(base.join("a/gossip.db")).unwrap();
+    assert_eq!(conn.execute("UPDATE transfers SET state='waiting'", []).unwrap(), 1);
+    drop(conn);
+    b.request("file/respond", json!({"id": o["id"], "accept": false}));
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    a.wait_notification(Duration::from_secs(60), |m, p| m == "transfer/failed" && p["name"] == "f.bin");
+    std::thread::sleep(Duration::from_secs(4)); // past the next retry
+    assert_eq!(wait_transfer_state(&mut a, "f.bin", "failed", 1)["error"], "b declined it");
+    b.request("status", json!({}));
+    assert!(b.stash.iter().all(|m| m["method"] != "file/incoming"), "offered again: {:?}", b.stash);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Someone we block must not be able to tell.
+#[test]
+fn a_blocked_sender_is_not_told() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("blocked", &[]);
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    for name in ["offered.bin", "blocked.bin"] {
+        std::fs::write(base.join(name), name.repeat(50_000)).unwrap();
+    }
+    a.request("blob/send", json!({"to": b_id, "path": base.join("offered.bin")}));
+    let o = b.wait_notification(Duration::from_secs(30), |m, p| m == "file/incoming" && p["name"] == "offered.bin");
+    wait_transfer_state(&mut a, "offered.bin", "done", 30);
+    b.request("config/setContactFilePolicy", json!({"id": o["from"], "policy": "reject"}));
+    b.request("file/respond", json!({"id": o["id"], "accept": false}));
+    a.request("blob/send", json!({"to": b_id, "path": base.join("blocked.bin")}));
+    b.wait_notification(Duration::from_secs(30), |m, p| m == "file/declined" && p["name"] == "blocked.bin");
+    // Messages arrive in order, so this one shows nothing came before it.
+    b.request("msg/send", json!({"to": o["from"], "body": "hi"}));
+    a.wait_notification(Duration::from_secs(20), |m, p| m == "msg/received" && p["body"] == "hi");
+    for name in ["offered.bin", "blocked.bin"] {
+        wait_transfer_state(&mut a, name, "done", 20);
+    }
+    assert_eq!(history_bodies(&mut a, &b_id).last().unwrap(), "hi");
+    assert_eq!(history_bodies(&mut a, &b_id).len(), 3);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Someone who hasn't added us back drops every dial. We keep trying, but
 /// that isn't them coming online over and over.
 #[test]

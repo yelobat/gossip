@@ -513,6 +513,10 @@ async fn receive_entries<R: AsyncBufReadExt + Unpin>(
                     if entry.kind == crate::docs::KIND_INVITE {
                         crate::docs::on_invite(shared, peer, &entry.body);
                     }
+                    if entry.kind == crate::blob::KIND_DECLINED {
+                        crate::blob::on_declined(shared, peer, &entry.body);
+                        continue;
+                    }
                     shared.notifier.notify(
                         "msg/received",
                         json!({

@@ -1025,6 +1025,25 @@ fn agent_learns_that_queued_messages_arrived() {
 }
 
 #[test]
+fn agent_learns_that_a_file_was_declined() {
+    let (a, b, base) = paired("declined");
+    // b's person watches the same profile and answers for themselves.
+    let (person, notes) = gossip_client::Client::connect(b.dir.join("gossip.port").to_str().unwrap()).unwrap();
+    person.request("init", json!({"data-dir": b.dir})).unwrap();
+    person.request("config/setFilePolicy", json!({"default": "ask"})).unwrap();
+    let f = base.join("f.txt");
+    std::fs::write(&f, "hello").unwrap();
+    a.call("send_files", json!({"to": "b", "paths": [f]}));
+    let offer = std::iter::from_fn(|| notes.recv_timeout(Duration::from_secs(30)).ok())
+        .find(|n| n.method == "file/incoming")
+        .expect("no offer");
+    person.request("file/respond", json!({"id": offer.params["id"], "accept": false})).unwrap();
+    let ch = a.next_channel(Duration::from_secs(30));
+    assert_eq!(ch["meta"]["kind"], "transfer_failed");
+    assert_eq!(ch["content"], "sending f.txt to b failed: b declined it");
+}
+
+#[test]
 fn agent_learns_that_a_contact_has_not_added_it_back() {
     let base = base_dir("oneway");
     let a = Agent::spawn("a", &base.join("a"), fresh_port());

@@ -149,9 +149,9 @@ commands:
   /savedir <path>    change where received files are saved
   /files             show the file-accept policy
   /files accept|reject|ask   set default for all incoming files
-  /allow|/block|/ask <name>  per-contact: accept, reject, or ask each file
+  /allow|/block|/ask <name>  per-contact: accept, reject (they aren't told), or ask each file
   /accept <id> [dir]         accept an offered file (optionally saving elsewhere)
-  /decline <id>              decline an offered file
+  /decline <id>              decline an offered file (its sender is told)
   /export <path>     save your whole profile (identity + history) to a file
   /id                show your node id
   /quit              stop the daemon and exit

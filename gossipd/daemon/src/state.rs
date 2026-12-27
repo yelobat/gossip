@@ -77,11 +77,13 @@ impl Shared {
         self.transfers.lock().unwrap().push(t);
     }
 
-    pub fn transfer_update(&self, id: &str, f: impl FnOnce(&mut Transfer)) {
+    /// False if there is nothing to update: `failed` is final, as the receiver
+    /// may decline a file while we are still busy with it.
+    pub fn transfer_update(&self, id: &str, f: impl FnOnce(&mut Transfer)) -> bool {
         let (snapshot, changed) = {
             let mut all = self.transfers.lock().unwrap();
-            let Some(t) = all.iter_mut().find(|t| t.id == id) else {
-                return;
+            let Some(t) = all.iter_mut().find(|t| t.id == id && t.state != "failed") else {
+                return false;
             };
             let before = (t.state, t.error.clone());
             f(t);
@@ -93,6 +95,7 @@ impl Shared {
         }
         self.notifier
             .notify("transfer/update", serde_json::to_value(&snapshot).unwrap());
+        true
     }
 
     pub fn is_connected(&self, contact_id: &str) -> bool {

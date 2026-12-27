@@ -154,7 +154,7 @@ impl Store {
     pub fn transfer_set_state(&self, id: &str, state: &str, error: Option<&str>) {
         self.conn
             .execute(
-                "UPDATE transfers SET state = ?2, error = ?3 WHERE id = ?1",
+                "UPDATE transfers SET state = ?2, error = ?3 WHERE id = ?1 AND state != 'failed'",
                 params![id, state, error],
             )
             .expect("transfer update");
@@ -609,6 +609,7 @@ mod tests {
         s.transfer_set_state("t1", "failed", Some("x"));
         let got = &s.transfers()[0];
         assert_eq!((got.state.as_str(), got.error.as_deref()), ("failed", Some("x")));
+        s.transfer_set_state("t1", "done", None); // failed is final
         drop(s);
         let again = Store::open(&dir).unwrap();
         assert_eq!(again.transfers()[0].state, "failed");

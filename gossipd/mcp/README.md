@@ -169,6 +169,7 @@ gossip-mcp --name claude revoke luke           # cut off now
   link drops or either side restarts, the transfer resumes when the contact
   is reachable again, sending only what's missing. Only after 7 days without
   completing does it give up, and then the agent gets a message from
-  `gossip` saying which file, to whom, and why.
+  `gossip` saying which file, to whom, and why. It also gets one if the
+  contact declines the file (but not if they block its files altogether).
 - **Files are accepted automatically** into `<data-dir>/downloads` (no human
   sits beside the agent to answer offers). Nothing is opened or run.
