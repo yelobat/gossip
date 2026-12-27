@@ -39,6 +39,23 @@ impl Config {
     }
 }
 
+pub const USAGE: &str = "\
+usage: gossip-mcp [options]                     serve an agent (Claude Code runs this)
+       gossip-mcp [options] <command>           manage it, from a terminal
+commands:
+  trust <contact> --for <30m|2h|1d>   let a contact give the agent work
+  trust --list                        who may, and until when
+  revoke <contact>                    end that now
+  remove <contact>                    forget a contact
+  --print-ticket                      print the agent's ticket
+options:
+  --name <name>        which agent (default: agent)
+  --relay public       also reach contacts on other networks (or --relay <url>)
+  --advertise <addr>   an address contacts can reach this machine at
+  --tor                connect over Tor
+  --data-dir <dir>     where the agent's profile is
+  --version, --help";
+
 fn list(v: Option<String>) -> Vec<String> {
     v.map(|s| s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect())
         .unwrap_or_default()
@@ -116,9 +133,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         ([r, c], None, false) if r == "revoke" => Command::Revoke { contact: c.clone() },
         ([r, c], None, false) if r == "remove" => Command::Remove { contact: c.clone() },
         _ => {
-            return Err("usage: gossip-mcp [options] [trust <contact> --for <duration> | \
-                        trust --list | revoke <contact> | remove <contact>]"
-                .into())
+            return Err(USAGE.into())
         }
     };
     if print_ticket && command != Command::PrintTicket {

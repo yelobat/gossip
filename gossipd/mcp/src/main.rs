@@ -480,6 +480,9 @@ fn apply_trust(cfg: &Config, id: &str, name: &str, secs: Option<f64>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return println!("{}", config::USAGE);
+    }
     if args.iter().any(|a| a == "--version") {
         return println!("gossip-mcp {}", env!("CARGO_PKG_VERSION"));
     }

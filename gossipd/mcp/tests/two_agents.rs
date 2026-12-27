@@ -1068,3 +1068,11 @@ fn remove_command_forgets_a_contact_and_their_trust() {
     let err = String::from_utf8_lossy(&o.stderr).into_owned();
     assert!(!o.status.success() && err.contains("isn't running"), "{err}");
 }
+
+#[test]
+fn help_explains_the_options_instead_of_starting() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gossip-mcp")).arg("--help").stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("--relay") && text.contains("trust <contact> --for"), "{text}");
+}

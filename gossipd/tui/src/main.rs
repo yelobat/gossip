@@ -106,17 +106,34 @@ fn resolve_args() -> Args {
                 println!("gossip {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
+            "--help" | "-h" => {
+                println!("{USAGE}\n\n{HELP}");
+                std::process::exit(0);
+            }
             "--relay" => relays.extend(args.next()),
             "--data-dir" => data_dir = args.next().unwrap_or(data_dir),
             "--daemon" => daemon = args.next().unwrap_or(daemon),
             "--name" => name = args.next().unwrap_or(name),
             "--import" => import = args.next(),
             "--max-attempts" => max_attempts = args.next().and_then(|v| v.parse().ok()),
-            _ => {}
+            other => {
+                eprintln!("gossip: unknown option {other} (see gossip --help)");
+                std::process::exit(2);
+            }
         }
     }
     Args { data_dir, daemon_cmd: vec![daemon], name, import, max_attempts, relays }
 }
+
+const USAGE: &str = "\
+usage: gossip [options]
+  --name <name>        what your contacts see
+  --relay public       also reach contacts on other networks (or --relay <url>)
+  --data-dir <dir>     use another profile
+  --import <file>      restore a profile saved with /export
+  --daemon <path>      the gossipd to run
+  --max-attempts <n>   give up redialling a contact after n tries (default: never)
+  --version, --help";
 
 const HELP: &str = "\
 commands:
