@@ -174,6 +174,10 @@ fn main() {
         }
     }
 
+    // The daemon logs to this terminal, in between what you type.
+    if std::env::var_os("RUST_LOG").is_none() {
+        std::env::set_var("RUST_LOG", "gossipd=warn");
+    }
     let control = format!("{data_dir}/gossip.port");
     let (client, notifications) = match Client::connect_or_spawn(&control, &daemon_cmd) {
         Ok(c) => c,
