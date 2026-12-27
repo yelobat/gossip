@@ -13,8 +13,8 @@ jobs:
       matrix:
         include:
           # An old Ubuntu, so the binaries also start on older systems (glibc 2.31).
-          - { name: linux-x86_64, os: ubuntu-latest, container: "ubuntu:20.04" }
-          - { name: windows-x86_64, os: windows-latest, exe: .exe }
+          - { name: linux-x86_64, os: ubuntu-latest, container: "ubuntu:20.04", python: python3 }
+          - { name: windows-x86_64, os: windows-latest, exe: .exe, python: python }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
@@ -26,7 +26,7 @@ jobs:
     steps:
       - name: Install a C compiler
         if: matrix.container
-        run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git
+        run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git python3
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -44,6 +44,7 @@ jobs:
         run: |
           mkdir gossip
           cp gossipd/target/release/{gossip,gossipd,gossip-mcp}${{ matrix.exe }} gossip.el gossip-doc.el LICENSE gossip/
+          (cd gossipd && ${{ matrix.python }} ../.github/third-party.py ../gossip/THIRD-PARTY-LICENSES.txt)
           if [ "$RUNNER_OS" = Windows ]; then
             7z a gossip-${{ matrix.name }}.zip gossip
           else
