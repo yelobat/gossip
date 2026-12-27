@@ -10,6 +10,7 @@
 ;; Keywords: lisp tools
 ;; Homepage: https://github.com/yelobat/gossip
 ;; Package-Requires: ((emacs "28.1"))
+;; SPDX-License-Identifier: MIT
 ;;
 ;; This file is not part of GNU Emacs.
 ;;

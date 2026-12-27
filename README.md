@@ -101,3 +101,7 @@ Then `M-x gossip-menu`. If you installed from source, leave out the
 
 The two keep separate identities. To be the same person in both, set
 `gossip-data-directory` to `"~/.local/share/gossip/"`.
+
+## License
+
+[MIT](LICENSE)

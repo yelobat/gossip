@@ -2,6 +2,7 @@
 ;;
 ;; Author: Luke Holland
 ;; Package-Requires: ((emacs "28.1"))
+;; SPDX-License-Identifier: MIT
 ;;
 ;;; Commentary:
 ;;

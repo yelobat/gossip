@@ -43,7 +43,7 @@ jobs:
       - name: Package
         run: |
           mkdir gossip
-          cp gossipd/target/release/{gossip,gossipd,gossip-mcp}${{ matrix.exe }} gossip.el gossip-doc.el gossip/
+          cp gossipd/target/release/{gossip,gossipd,gossip-mcp}${{ matrix.exe }} gossip.el gossip-doc.el LICENSE gossip/
           if [ "$RUNNER_OS" = Windows ]; then
             7z a gossip-${{ matrix.name }}.zip gossip
           else
