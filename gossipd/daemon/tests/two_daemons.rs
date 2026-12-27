@@ -1590,3 +1590,110 @@ fn removing_a_contact_drops_what_was_waiting() {
     a.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn contact(d: &mut Daemon, id: &str) -> Value {
+    let list = d.request("contact/list", json!({}));
+    list.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("no {id} in {list}")).clone()
+}
+
+/// What a list of people shows without asking for every conversation.
+#[test]
+fn contacts_carry_what_a_screen_needs() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("screen", &[]);
+    let a_id = a.node_id();
+    assert_eq!(contact(&mut a, &b_id)["last"], Value::Null);
+    a.request("msg/send", json!({"to": b_id, "body": "one"}));
+    let sent = a.request("msg/send", json!({"to": b_id, "body": "two"}));
+    a.wait_notification(Duration::from_secs(20), |m, p| m == "msg/delivered" && p["msg-id"] == sent["msg-id"]);
+
+    let c = contact(&mut a, &b_id);
+    assert_eq!((&c["last"]["body"], &c["last"]["kind"], &c["last"]["mine"], &c["last"]["delivered"]),
+               (&json!("two"), &json!("chat"), &json!(true), &json!(true)));
+    assert_eq!((&c["unread"], &c["path"], &c["files"]), (&json!(0), &json!("direct"), &json!("default")));
+    let c = contact(&mut b, &a_id);
+    assert_eq!((&c["last"]["body"], &c["last"]["mine"], &c["unread"]), (&json!("two"), &json!(false), &json!(2)));
+    // A program's own messages are not conversation.
+    b.request("msg/send", json!({"to": a_id, "kind": "ping", "body": "{}"}));
+    b.request("config/setContactFilePolicy", json!({"id": a_id, "policy": "ask"}));
+    a.wait_notification(Duration::from_secs(20), |m, p| m == "msg/received" && p["kind"] == "ping");
+    let c = contact(&mut a, &b_id);
+    assert_eq!((&c["last"]["body"], &c["unread"]), (&json!("two"), &json!(0)));
+    assert_eq!(contact(&mut b, &a_id)["files"], "ask");
+
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    a.request("msg/send", json!({"to": b_id, "body": "three"}));
+    let c = contact(&mut a, &b_id);
+    assert_eq!((&c["last"]["delivered"], &c["path"]), (&json!(false), &Value::Null));
+    let history = a.request("msg/history", json!({"peer-id": b_id}));
+    let delivered: Vec<_> = history.as_array().unwrap().iter()
+        .filter(|m| m["kind"] == "chat").map(|m| m["delivered"].clone()).collect();
+    assert_eq!(delivered, [true, true, false]);
+    a.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The terminal and Emacs can share a profile: read in one is read in both.
+#[test]
+fn reading_is_shared_between_clients() {
+    let (base, mut a, mut b, b_id, _, pb) = resume_pair("read", &[]);
+    let a_id = a.node_id();
+    let mut b2 = Daemon::attach(&base.join("b"));
+    b2.request("identity/get", json!({}));
+    a.request("msg/send", json!({"to": b_id, "body": "hi"}));
+    b.wait_notification(Duration::from_secs(20), |m, _| m == "msg/received");
+    assert_eq!(contact(&mut b, &a_id)["unread"], 1);
+    b.request("msg/markRead", json!({"peer-id": a_id}));
+    b2.wait_notification(Duration::from_secs(5), |m, p| m == "msg/read" && p["peer-id"] == a_id.as_str());
+    assert_eq!(contact(&mut b2, &a_id)["unread"], 0);
+    b.request_err("msg/markRead", json!({"peer-id": "gsp1-nobody"}));
+    // It is remembered, and what arrives later counts again.
+    b.shutdown();
+    let mut b = Daemon::spawn(&base.join("b"), pb);
+    assert_eq!(contact(&mut b, &a_id)["unread"], 0);
+    a.request("msg/send", json!({"to": b_id, "body": "again"}));
+    b.wait_notification(Duration::from_secs(60), |m, _| m == "msg/received");
+    assert_eq!(contact(&mut b, &a_id)["unread"], 1);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A profile from before there was a read mark must not open to a year of
+/// "unread" messages.
+#[test]
+fn old_history_counts_as_read() {
+    let (base, mut a, mut b, b_id, _, pb) = resume_pair("oldread", &[]);
+    let a_id = a.node_id();
+    a.request("msg/send", json!({"to": b_id, "body": "old"}));
+    b.wait_notification(Duration::from_secs(20), |m, _| m == "msg/received");
+    b.shutdown();
+    let db = rusqlite::Connection::open(base.join("b/gossip.db")).unwrap();
+    assert_eq!(db.execute("DELETE FROM meta WHERE key LIKE 'read:%'", []).unwrap(), 1);
+    drop(db);
+    let mut b = Daemon::spawn(&base.join("b"), pb);
+    assert_eq!(contact(&mut b, &a_id)["unread"], 0);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Every client shows an offer, so every client must hear it was answered.
+#[test]
+fn an_answered_offer_is_gone_for_every_client() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("answered", &[]);
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    let mut b2 = Daemon::attach(&base.join("b"));
+    b2.request("identity/get", json!({}));
+    for (name, accept) in [("yes.bin", true), ("no.bin", false)] {
+        std::fs::write(base.join(name), name.repeat(10)).unwrap();
+        a.request("blob/send", json!({"to": b_id, "path": base.join(name)}));
+        let offer = b.wait_notification(Duration::from_secs(30), |m, p| m == "file/incoming" && p["name"] == name);
+        b.request("file/respond", json!({"id": offer["id"], "accept": accept}));
+        let heard = b2.wait_notification(Duration::from_secs(10), |m, p| m == "file/answered" && p["id"] == offer["id"]);
+        assert_eq!(heard["accepted"], accept);
+    }
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}

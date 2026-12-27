@@ -217,6 +217,15 @@ pub fn endpoint_addr(endpoint_id: &[u8; 32], addrs: &[String]) -> Result<Endpoin
     Ok(EndpointAddr::from_parts(id, addrs))
 }
 
+/// How we reach a contact right now: "direct", or through a "relay".
+pub fn path_kind(conn: &iroh::endpoint::Connection) -> &'static str {
+    let paths = conn.paths();
+    match paths.iter().find(|p| p.is_selected()) {
+        Some(p) if p.is_relay() => "relay",
+        _ => "direct",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

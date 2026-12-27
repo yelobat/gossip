@@ -242,6 +242,7 @@ impl Store {
         self.conn.execute("DELETE FROM contacts WHERE id=?1", params![c.id]).expect("contact delete");
         self.conn.execute("DELETE FROM queue WHERE recipient=?1", params![c.master_pub]).expect("queue delete");
         self.meta_del(&format!("filepol:{}", c.id));
+        self.meta_del(&read_key(&c.id));
     }
 
     pub fn contacts(&self) -> Vec<Contact> {
@@ -348,6 +349,58 @@ impl Store {
             .collect();
         entries.reverse();
         entries
+    }
+
+    /// The newest entry between us and `peer` that belongs in a conversation.
+    pub fn last_entry(&self, me: &[u8; 32], peer: &[u8; 32]) -> Option<LogEntry> {
+        let newest = |author: &[u8; 32], recipient: &[u8; 32]| {
+            self.conn
+                .query_row(
+                    "SELECT author,recipient,seq,kind,body,ts,sig FROM log
+                     WHERE author=?1 AND recipient=?2
+                       AND kind IN ('chat','file','file-declined','doc-invite')
+                     ORDER BY seq DESC LIMIT 1",
+                    params![author, recipient],
+                    row_to_entry,
+                )
+                .optional()
+                .ok()
+                .flatten()
+        };
+        match (newest(me, peer), newest(peer, me)) {
+            (Some(a), Some(b)) => Some(if a.ts > b.ts { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Everything `c` sent us so far is read. False if it already was.
+    pub fn mark_read(&self, me: &[u8; 32], c: &Contact) -> bool {
+        let (key, upto) = (read_key(&c.id), self.frontier(&c.master_pub, me).to_string());
+        let changed = self.meta_get(&key).as_deref() != Some(&upto);
+        if changed {
+            self.meta_set(&key, &upto);
+        }
+        changed
+    }
+
+    /// Start counting for a contact we keep no read mark for: what is already
+    /// there counts as read.
+    pub fn start_read_mark(&self, me: &[u8; 32], c: &Contact) {
+        if self.meta_get(&read_key(&c.id)).is_none() {
+            self.mark_read(me, c);
+        }
+    }
+
+    pub fn unread(&self, me: &[u8; 32], c: &Contact) -> u64 {
+        let read: i64 = self.meta_get(&read_key(&c.id)).and_then(|v| v.parse().ok()).unwrap_or(i64::MAX);
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM log WHERE author=?1 AND recipient=?2 AND seq>?3
+                   AND kind IN ('chat','file','doc-invite')",
+                params![c.master_pub, me, read],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64
     }
 
     pub fn file_entries(&self, me: &[u8; 32], peer: &[u8; 32]) -> Vec<LogEntry> {
@@ -530,6 +583,11 @@ impl Store {
             .collect();
         (snapshot, updates)
     }
+}
+
+/// Meta key: the last message number from this contact the user has read.
+fn read_key(contact_id: &str) -> String {
+    format!("read:{contact_id}")
 }
 
 fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<LogEntry> {

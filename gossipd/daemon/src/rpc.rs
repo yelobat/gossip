@@ -178,6 +178,7 @@ impl Daemon {
             "contact/remove" => self.remove_contact(params),
             "msg/send" => self.msg_send(params),
             "msg/history" => self.msg_history(params),
+            "msg/markRead" => self.mark_read(params),
             "config/setDownloadsDir" => self.set_downloads_dir(params),
             "config/setFilePolicy" => self.set_file_policy(params),
             "config/setContactFilePolicy" => self.set_contact_file_policy(params),
@@ -406,7 +407,9 @@ impl Daemon {
         }
 
         crate::docs::load_all(&shared);
-        for contact in shared.store.lock().unwrap().contacts() {
+        let contacts = shared.store.lock().unwrap().contacts();
+        for contact in contacts {
+            shared.store.lock().unwrap().start_read_mark(&shared.my_master, &contact);
             ensure_peer(&shared, &contact.id);
         }
 
@@ -496,7 +499,11 @@ impl Daemon {
             addrs: ticket.addrs.clone(),
             onion: ticket.onion.as_ref().map(|o| o.addr.clone()),
         };
-        s.shared.store.lock().unwrap().upsert_contact(&contact);
+        {
+            let store = s.shared.store.lock().unwrap();
+            store.upsert_contact(&contact);
+            store.start_read_mark(&s.shared.my_master, &contact);
+        }
 
         ensure_peer(&s.shared, &contact.id)
             .send(PeerCmd::Nudge)
@@ -662,6 +669,7 @@ impl Daemon {
         let Some(o) = offer else {
             return Err((-32602, format!("no pending file {id}")));
         };
+        s.shared.notifier.notify("file/answered", json!({"id": id, "accepted": accept}));
         if !accept {
             s.shared.notifier.notify(
                 "file/declined",
@@ -749,6 +757,7 @@ impl Daemon {
             return Ok(json!([]));
         };
         let my_id = self.node_id();
+        let waiting = undelivered(&contact, &store.queued(), &store.transfers());
         let messages: Vec<Value> = store
             .history(&s.shared.my_master, &contact.master_pub, limit)
             .iter()
@@ -761,10 +770,27 @@ impl Daemon {
                     "kind": e.kind,
                     "body": crate::blob::declined_text(e).unwrap_or_else(|| e.body.clone()),
                     "ts": e.ts,
+                    "delivered": !(mine && waiting.contains(&e.seq)),
                 })
             })
             .collect();
         Ok(json!(messages))
+    }
+
+    /// The user has seen everything this contact sent. Told to every client,
+    /// as the terminal and Emacs may share the profile.
+    fn mark_read(&self, params: Value) -> Result<Value, (i64, String)> {
+        let shared = &self.session()?.shared;
+        let id = params["peer-id"].as_str().unwrap_or("");
+        let changed = {
+            let store = shared.store.lock().unwrap();
+            let contact = store.contact(id).ok_or((-32602, format!("unknown contact {id}")))?;
+            store.mark_read(&shared.my_master, &contact)
+        };
+        if changed {
+            self.notifier.notify("msg/read", json!({"peer-id": id}));
+        }
+        Ok(json!({"unread": 0}))
     }
 
     fn blob_send(
@@ -967,26 +993,29 @@ impl Daemon {
         let Some(s) = &self.session else {
             return vec![];
         };
-        let (contacts, queued, transfers) = {
-            let store = s.shared.store.lock().unwrap();
-            (store.contacts(), store.queued(), store.transfers())
-        };
-        let turned_away = s.shared.turned_away.lock().unwrap();
-        contacts
+        let turned_away = s.shared.turned_away.lock().unwrap().clone();
+        let store = s.shared.store.lock().unwrap();
+        let (queued, transfers) = (store.queued(), store.transfers());
+        store
+            .contacts()
             .iter()
             .map(|c| {
-                // A file is announced by a queued message, but may still be
-                // under way once that has arrived; count it once.
-                let messages = queued.iter().filter(|q| q.recipient == c.master_pub).map(|q| q.seq);
-                let files = transfers
-                    .iter()
-                    .filter(|t| t.contact_id == c.id && crate::blob::unfinished(t))
-                    .map(|t| t.seq);
-                let undelivered: std::collections::HashSet<u64> = messages.chain(files).collect();
+                let waiting = undelivered(c, &queued, &transfers);
+                let last = store.last_entry(&s.shared.my_master, &c.master_pub).map(|e| {
+                    let mine = e.author == s.shared.my_master;
+                    json!({"body": crate::blob::declined_text(&e).unwrap_or_else(|| e.body.clone()),
+                           "kind": e.kind, "ts": e.ts, "mine": mine,
+                           "delivered": !(mine && waiting.contains(&e.seq))})
+                });
+                let files = store.meta_get(&format!("filepol:{}", c.id)).unwrap_or_else(|| "default".into());
                 json!({"id": c.id, "name": c.name,
                        "online": s.shared.is_connected(&c.id),
-                       "undelivered": undelivered.len(),
-                       "turned-away": turned_away.contains(&c.id)})
+                       "path": s.shared.live_connection(&c.id).map(|conn| net::path_kind(&conn)),
+                       "undelivered": waiting.len(),
+                       "turned-away": turned_away.contains(&c.id),
+                       "unread": store.unread(&s.shared.my_master, c),
+                       "last": last,
+                       "files": files})
             })
             .collect()
     }
@@ -1121,6 +1150,21 @@ async fn clear_legacy_tags(blobs: &iroh_blobs::api::Store, offers: &[crate::blob
 
 fn whoami() -> String {
     std::env::var("USER").unwrap_or_else(|_| "anon".into())
+}
+
+/// Numbers of our messages to `c` that have not arrived. A file is announced
+/// by a queued message, but may still be under way once that has arrived.
+fn undelivered(
+    c: &Contact,
+    queued: &[crate::store::QueueRow],
+    transfers: &[crate::store::TransferRow],
+) -> std::collections::HashSet<u64> {
+    let messages = queued.iter().filter(|q| q.recipient == c.master_pub).map(|q| q.seq);
+    let files = transfers
+        .iter()
+        .filter(|t| t.contact_id == c.id && crate::blob::unfinished(t))
+        .map(|t| t.seq);
+    messages.chain(files).collect()
 }
 
 fn file_policy_json(store: &Store) -> Value {
