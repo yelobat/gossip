@@ -85,6 +85,9 @@ async fn main() {
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // Our stderr may be a pipe to a session that has ended. By default a
+        // failed write panics, which killed the task that shuts us down.
+        .log_internal_errors(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "gossipd=info,warn".into()),

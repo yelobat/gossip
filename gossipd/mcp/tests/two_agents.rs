@@ -65,9 +65,12 @@ impl Agent {
             .env("GOSSIP_AGENT_TRUST_CHECK_SECS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn gossip-mcp");
+        // Claude Code reads our stderr through a pipe that closes when it
+        // quits, while the daemon still has things to log.
+        drop(child.stderr.take());
         let stdout = child.stdout.take().unwrap();
         let pending: Pending = Arc::default();
         let (ch_tx, channels) = channel();

@@ -21,8 +21,15 @@ use crate::mcp::Out;
 use crate::seen::{seq_of, Seen};
 use crate::tools::Ctx;
 
+/// Log to stderr. Not `eprintln!`: that panics once the session that reads
+/// our stderr is gone.
+fn log(msg: impl std::fmt::Display) {
+    use std::io::Write;
+    writeln!(std::io::stderr(), "gossip-mcp: {msg}").ok();
+}
+
 fn fatal(msg: &str) -> ! {
-    eprintln!("gossip-mcp: {msg}");
+    log(msg);
     std::process::exit(1);
 }
 
@@ -64,12 +71,12 @@ fn warn_ignored_transport(cfg: &Config, client: &Client) {
         differ.push("advertise");
     }
     if !differ.is_empty() {
-        eprintln!(
-            "gossip-mcp: this agent's daemon is already running with different {} settings; \
+        log(format!(
+            "this agent's daemon is already running with different {} settings; \
              they apply once every session of {} has exited",
             differ.join("/"),
             cfg.name
-        );
+        ));
     }
 }
 
@@ -325,7 +332,7 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
     }
     // The daemon went away (crashed or was killed). Every later request
     // would hang, so end the session.
-    eprintln!("gossip-mcp: daemon exited; ending this session");
+    log("daemon exited; ending this session");
     std::process::exit(1);
 }
 
@@ -353,7 +360,7 @@ fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>) {
     match client.request("contact/makeTicket", json!({})) {
         Ok(t) => {
             if let Some(w) = t["warning"].as_str() {
-                eprintln!("gossip-mcp: {w}");
+                log(w);
             }
             println!("{}", t["ticket"].as_str().unwrap_or_default())
         }

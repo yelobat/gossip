@@ -63,7 +63,7 @@ impl Seen {
             .and_then(|b| std::fs::write(&tmp, b).ok())
             .and_then(|()| std::fs::rename(&tmp, &self.path).ok());
         if ok.is_none() {
-            eprintln!("gossip-mcp: cannot write {}", self.path.display());
+            crate::log(format!("cannot write {}", self.path.display()));
         }
     }
 }
