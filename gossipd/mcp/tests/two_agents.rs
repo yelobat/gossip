@@ -28,7 +28,7 @@ fn base_dir(test: &str) -> PathBuf {
 }
 
 pub fn gossipd_bin() -> PathBuf {
-    let p = Path::new(env!("CARGO_BIN_EXE_gossip-mcp")).with_file_name("gossipd");
+    let p = Path::new(env!("CARGO_BIN_EXE_gossip-mcp")).with_file_name(format!("gossipd{}", std::env::consts::EXE_SUFFIX));
     assert!(p.exists(), "run `cargo build -p gossipd` first ({} missing)", p.display());
     p
 }
@@ -377,6 +377,7 @@ fn missing_daemon_binary_fails_fast() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "uses Unix tools")]
 fn harness_exits_when_its_daemon_goes_away() {
     let (_a, mut b, _) = paired("daemondies");
     let pid = daemon_pid(&b.dir);
@@ -553,6 +554,7 @@ fn peak_rss_mb(pid: u32) -> u64 {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "uses Unix tools")]
 fn burst_of_sends_stays_linear() {
     let (a, b, _) = paired("burst");
     let body = "y".repeat(16 * 1024);
@@ -580,6 +582,7 @@ fn spawn_err(dir: &Path, gossipd: &Path) -> (ExitStatus, String) {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "uses Unix tools")]
 fn daemon_that_exits_at_start_is_reported_as_such() {
     let base = base_dir("falsed");
     let (status, err) = spawn_err(&base.join("x"), Path::new("/bin/false"));

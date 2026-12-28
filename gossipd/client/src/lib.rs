@@ -105,6 +105,8 @@ impl Client {
         if let Some(done) = attach() {
             return done;
         }
+        #[cfg(windows)]
+        keep_our_pipes();
         let mut child = Command::new(&command[0])
             .args(&command[1..])
             .env("GOSSIPD_CONTROL", control_file)
@@ -222,6 +224,26 @@ pub fn default_daemon() -> String {
         .filter(|p| p.is_file())
         .and_then(|p| p.into_os_string().into_string().ok())
         .unwrap_or_else(|| "gossipd".into())
+}
+
+/// On Windows a new process inherits our own pipes too, whatever it is given.
+/// The daemon outlives us, so whoever reads our output would wait for its end.
+#[cfg(windows)]
+fn keep_our_pipes() {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    extern "system" {
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    let ours = [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ];
+    for handle in ours {
+        // Fails for a handle that isn't there, which has nothing to inherit.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 
 /// The human's default gossip profile directory (TUI, bevy, agents' parent).
