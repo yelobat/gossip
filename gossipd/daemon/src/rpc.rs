@@ -757,12 +757,17 @@ impl Daemon {
             return Ok(json!([]));
         };
         let my_id = self.node_id();
-        let waiting = undelivered(&contact, &store.queued(), &store.transfers());
+        let transfers = store.transfers();
+        let waiting = undelivered(&contact, &store.queued(), &transfers);
         let messages: Vec<Value> = store
             .history(&s.shared.my_master, &contact.master_pub, limit)
             .iter()
             .map(|e| {
                 let mine = e.author == s.shared.my_master;
+                let failed = transfers
+                    .iter()
+                    .find(|t| mine && t.contact_id == contact.id && t.seq == e.seq && t.state == "failed")
+                    .map(|t| t.error.as_deref().unwrap_or("not sent"));
                 json!({
                     "id": msg_id(e.seq),
                     "from": if mine { my_id.clone() } else { contact.id.clone() },
@@ -770,7 +775,8 @@ impl Daemon {
                     "kind": e.kind,
                     "body": crate::blob::declined_text(e).unwrap_or_else(|| e.body.clone()),
                     "ts": e.ts,
-                    "delivered": !(mine && waiting.contains(&e.seq)),
+                    "delivered": failed.is_none() && !(mine && waiting.contains(&e.seq)),
+                    "failed": failed,
                 })
             })
             .collect();

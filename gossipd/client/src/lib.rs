@@ -67,6 +67,16 @@ impl Client {
         control_file: &str,
         command: &[String],
     ) -> std::io::Result<(Self, Receiver<Notification>)> {
+        Self::connect_or_spawn_logging(control_file, command, Stdio::inherit())
+    }
+
+    /// The same, with the log of a daemon we start going to `log`: a program
+    /// that draws on the whole terminal can't have it written there.
+    pub fn connect_or_spawn_logging(
+        control_file: &str,
+        command: &[String],
+        log: Stdio,
+    ) -> std::io::Result<(Self, Receiver<Notification>)> {
         if let Ok(c) = Self::connect(control_file) {
             return Ok(c);
         }
@@ -75,7 +85,7 @@ impl Client {
             .env("GOSSIPD_CONTROL", control_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(log)
             .spawn()?;
         // Up to 15s: a previous daemon for this profile may still be shutting
         // down, and ours waits for its lock before it listens.

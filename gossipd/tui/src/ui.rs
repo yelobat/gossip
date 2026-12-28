@@ -1,0 +1,1006 @@
+//! Draws what the app knows. Reads the state, changes nothing.
+
+use chrono::{DateTime, Datelike, Local, TimeZone};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::{words, App, Msg, Offer, Over, Page, Person, Talk, Transfer, What, COMMANDS, SPLASH};
+use crate::edit::Edit;
+use crate::theme::Theme;
+use crate::{logo, paths, plain, text};
+
+// ---- time in words
+
+fn local(ts: f64) -> Option<DateTime<Local>> {
+    Local.timestamp_opt(ts as i64, 0).single()
+}
+
+fn days_ago(ts: f64, clock: f64) -> Option<(DateTime<Local>, i64)> {
+    let (then, now) = (local(ts)?, local(clock)?);
+    Some((then, (now.date_naive() - then.date_naive()).num_days()))
+}
+
+/// 14:06, Fri, 2 Dec, 2 Dec 2025
+pub fn when(ts: f64, clock: f64) -> String {
+    match days_ago(ts, clock) {
+        None => String::new(),
+        Some((t, 0)) => t.format("%H:%M").to_string(),
+        Some((t, 1..=6)) => t.format("%a").to_string(),
+        Some((t, _)) if local(clock).is_some_and(|n| n.year() == t.year()) => t.format("%-d %b").to_string(),
+        Some((t, _)) => t.format("%-d %b %Y").to_string(),
+    }
+}
+
+fn day(ts: f64, clock: f64) -> String {
+    match days_ago(ts, clock) {
+        None => String::new(),
+        Some((_, 0)) => "Today".into(),
+        Some((_, 1)) => "Yesterday".into(),
+        Some((t, _)) if local(clock).is_some_and(|n| n.year() == t.year()) => t.format("%A %-d %B").to_string(),
+        Some((t, _)) => t.format("%A %-d %B %Y").to_string(),
+    }
+}
+
+// ---- drawing that cannot leave the screen
+
+struct Pen<'a> {
+    buf: &'a mut Buffer,
+    theme: Theme,
+}
+
+impl Pen<'_> {
+    /// Write `s` in at most `max` columns; returns the column after it.
+    fn put(&mut self, x: u16, y: u16, s: &str, style: Style, max: u16) -> u16 {
+        let a = self.buf.area;
+        if !a.contains((x, y).into()) || max == 0 {
+            return x;
+        }
+        let room = (a.right() - x).min(max) as usize;
+        self.buf.set_stringn(x, y, text::clip(s, room), room, style).0
+    }
+
+    /// Write `s` so that it ends just before column `right`.
+    fn end(&mut self, right: u16, y: u16, s: &str, style: Style) -> u16 {
+        let w = text::width(s) as u16;
+        let x = right.saturating_sub(w);
+        self.put(x, y, s, style, w);
+        x
+    }
+
+    fn row(&mut self, x: u16, y: u16, row: &Row, max: u16) {
+        let mut at = x;
+        for (s, style) in &row.parts {
+            at = self.put(at, y, s, self.theme.fade(*style, row.k), (x + max).saturating_sub(at));
+        }
+    }
+
+    fn clear(&mut self, r: Rect) {
+        let r = r.intersection(self.buf.area);
+        for p in r.positions() {
+            self.buf[p].reset();
+        }
+    }
+
+    fn tint(&mut self, r: Rect, style: Style) {
+        self.buf.set_style(r.intersection(self.buf.area), style);
+    }
+
+    fn frame(&mut self, r: Rect, style: Style) {
+        if r.width < 2 || r.height < 2 {
+            return;
+        }
+        let across = "─".repeat(r.width as usize - 2);
+        self.put(r.x, r.y, &format!("╭{across}╮"), style, r.width);
+        self.put(r.x, r.bottom() - 1, &format!("╰{across}╯"), style, r.width);
+        for y in r.y + 1..r.bottom() - 1 {
+            self.put(r.x, y, "│", style, 1);
+            self.put(r.right() - 1, y, "│", style, 1);
+        }
+    }
+
+    fn bar(&mut self, x: u16, y: u16, w: u16, share: f32, style: Style) {
+        let full = (share.clamp(0.0, 1.0) * w as f32 * 2.0).round() as u16;
+        self.put(x, y, &"━".repeat(w as usize), self.theme.line(), w);
+        self.put(x, y, &"━".repeat(full as usize / 2), style, w);
+        if full % 2 == 1 {
+            self.put(x + full / 2, y, "╸", style, 1);
+        }
+    }
+
+    /// Everything drawn so far steps back behind what comes next.
+    fn recede(&mut self, k: f32) {
+        for cell in &mut self.buf.content {
+            let style = self.theme.fade(cell.style(), 1.0 - 0.6 * k);
+            cell.set_style(style);
+        }
+    }
+}
+
+/// A line of text in several styles, `k` of the way to being there.
+struct Row {
+    parts: Vec<(String, Style)>,
+    k: f32,
+}
+
+fn row<const N: usize>(parts: [(&str, Style); N]) -> Row {
+    Row { parts: parts.into_iter().map(|(s, st)| (s.to_string(), st)).collect(), k: 1.0 }
+}
+
+fn blank() -> Row {
+    row([])
+}
+
+/// Paragraphs as rows.
+fn para(s: &str, width: u16, style: Style) -> impl Iterator<Item = Row> + '_ {
+    text::wrap(s, width as usize).into_iter().map(move |l| row([(l, style)]))
+}
+
+/// One long word, as full rows.
+fn pieces(s: &str, width: u16, style: Style) -> impl Iterator<Item = Row> {
+    let all: Vec<char> = s.chars().collect();
+    all.chunks(width.max(1) as usize).map(|c| row([(&c.iter().collect::<String>(), style)])).collect::<Vec<_>>().into_iter()
+}
+
+// ---- where things go
+
+struct Places {
+    top: bool,
+    side: Option<Rect>,
+    head: Option<u16>,
+    talk: Rect,
+    card: Rect,
+    /// With its frame, if there is room for one.
+    compose: Rect,
+    framed: bool,
+    hints: Option<u16>,
+}
+
+fn places(app: &App) -> Places {
+    let (w, h) = app.size;
+    let top = h >= 16;
+    let y0 = if top { 3 } else { 0 };
+    let hints = (h >= 8).then(|| h - 1);
+    let bottom = h - if h >= 24 { 2 } else { hints.is_some() as u16 };
+    let side = (w >= 72).then(|| Rect::new(0, y0, 33, bottom - y0));
+    let (x, width) = if side.is_some() { (35, w - 36) } else { (0, w) };
+
+    let framed = bottom - y0 >= 6;
+    let edge = framed as u16;
+    let typed = text::flow(&app.draft().text, compose_width(width, framed)).len() as u16;
+    let ch = (typed.clamp(1, (h / 4).max(1)) + 2 * edge).min(bottom - y0);
+    let compose = Rect::new(x, bottom - ch, width, ch);
+
+    let head = (compose.y - y0 >= 5).then_some(y0);
+    let start = y0 + if head.is_some() { 2 } else { 0 };
+    let room = compose.y - start;
+    let gap = (room >= 8) as u16;
+    let card = match app.offer() {
+        None => 0,
+        Some(_) if room >= 9 && width >= 48 => 5,
+        Some(_) => room.min(1),
+    };
+    let inset = (width >= 30) as u16;
+    let end = compose.y - gap - card;
+    Places {
+        top,
+        side,
+        head,
+        talk: Rect::new(x + inset, start, width.saturating_sub(2 * inset), end - start),
+        card: Rect::new(x, end, width.min(64), card),
+        compose,
+        framed,
+        hints,
+    }
+}
+
+fn compose_width(width: u16, framed: bool) -> usize {
+    // One column stays free for the cursor after the last letter.
+    width.saturating_sub(if framed { 5 } else { 3 }).max(1) as usize
+}
+
+/// Rows of the whole conversation in view, and rows there is room for.
+pub fn extent(app: &App) -> (usize, usize) {
+    let talk = places(app).talk;
+    (conversation(app, Theme::Mono, talk.width, usize::MAX).len(), talk.height as usize)
+}
+
+// ---- the conversation
+
+/// The conversation's newest rows, at least `need` of them if there are.
+fn conversation(app: &App, theme: Theme, width: u16, need: usize) -> Vec<Row> {
+    let (Some(person), Some(talk)) = (app.person(), app.talk()) else { return Vec::new() };
+    let newest_mine = talk.msgs.iter().rposition(|m| m.mine);
+    let mut rows: Vec<Row> = Vec::new();
+    for i in (0..talk.msgs.len()).rev() {
+        if rows.len() >= need {
+            break;
+        }
+        let mut block = message(app, theme, person, talk, i, width, newest_mine == Some(i));
+        // What was just opened arrives from the bottom up.
+        let late = 0.012 * rows.len().min(20) as f64;
+        let k = app.k(app.opened + late, 0.22).min(app.k(talk.msgs[i].born, 0.35));
+        block.iter_mut().for_each(|r| r.k = k);
+        rows.extend(block.into_iter().rev());
+    }
+    if rows.len() < need {
+        let first = match (talk.loaded, talk.all, talk.msgs.is_empty()) {
+            (true, true, true) => format!("Say hello to {}.", person.name),
+            (true, true, false) => format!("The beginning of your conversation with {}", person.name),
+            _ => "Loading…".into(),
+        };
+        rows.push(row([(&text::clip(&first, width as usize), theme.dim())]));
+    }
+    rows.reverse();
+    rows
+}
+
+fn message(app: &App, theme: Theme, person: &Person, talk: &Talk, i: usize, width: u16, newest_mine: bool) -> Vec<Row> {
+    let m = &talk.msgs[i];
+    let before = i.checked_sub(1).map(|j| &talk.msgs[j]);
+    let new_day = before.is_none_or(|b| local(b.ts).map(|t| t.date_naive()) != local(m.ts).map(|t| t.date_naive()));
+    let fresh = !m.mine && talk.fresh.as_ref() == Some(&m.id);
+    let mut rows = Vec::new();
+    if new_day {
+        rows.extend((i > 0).then(blank));
+        rows.push(rule(&day(m.ts, app.clock), width, theme.line(), theme.dim()));
+    }
+    if fresh {
+        rows.push(rule("New", width, theme.accent(), theme.accent()));
+    }
+    if new_day || fresh || before.is_none_or(|b| b.mine != m.mine || m.ts - b.ts > 300.0) {
+        rows.push(blank());
+        let (who, style) = if m.mine { ("You", theme.strong()) } else { (person.name.as_str(), theme.person(&person.id)) };
+        rows.push(row([(who, style), ("  ", theme.text()), (&plain::hhmm(m.ts), theme.dim())]));
+    }
+    match m.kind.as_str() {
+        "file" => {
+            let name = words(&m.kind, &m.body);
+            let arrow = if m.mine { ("↑ ", theme.accent()) } else { ("↓ ", theme.online()) };
+            rows.push(row([arrow, (&text::clip(&name, (width as usize).saturating_sub(2)), theme.strong())]));
+            let note = match talk.saved.get(&m.id) {
+                Some(path) if !m.mine => Some(format!("saved: {}", text::tilde(path))),
+                _ if !m.mine && app.offers.iter().any(|o| o.from == person.id && o.name == name) => Some("waiting for your answer".into()),
+                _ => None,
+            };
+            rows.extend(note.map(|n| row([("  ", theme.text()), (&text::clip(&n, (width as usize).saturating_sub(2)), theme.dim())])));
+        }
+        "chat" => rows.extend(para(&m.body, width, theme.text())),
+        kind => rows.extend(para(&words(kind, &m.body), width, theme.dim())),
+    }
+    if m.mine && m.kind != "file-declined" {
+        mark(app, theme, person, m, newest_mine, width, &mut rows);
+    }
+    rows
+}
+
+/// One mark: on its way. Both: they have it.
+fn mark(app: &App, theme: Theme, person: &Person, m: &Msg, newest: bool, width: u16, rows: &mut Vec<Row>) {
+    if let Some(why) = &m.failed {
+        let last = rows.last_mut().expect("a message has a body");
+        let room = (width as usize).saturating_sub(last.parts.iter().map(|(s, _)| text::width(s)).sum::<usize>() + 2);
+        last.parts.push((format!("  {}", text::clip(why, room)), theme.warn()));
+        return;
+    }
+    let (first, second, note) = if m.delivered {
+        (theme.strong(), theme.accent(), "delivered".to_string())
+    } else if person.online {
+        let turn = !app.still && (app.now * 4.0) as u64 % 2 == 1;
+        let (a, b) = if turn { (theme.line(), theme.accent()) } else { (theme.strong(), theme.line()) };
+        (a, b, "sending".into())
+    } else {
+        (theme.strong(), theme.line(), format!("waiting for {}", person.name))
+    };
+    // Without colour, a mark that isn't there yet must not be drawn at all.
+    let second_mark = if m.delivered || matches!(theme, Theme::Full { .. }) { logo::SECOND } else { " " };
+    let mut parts = vec![(logo::FIRST.to_string(), first), (second_mark.to_string(), second)];
+    if newest {
+        parts.push((format!(" {note}"), theme.dim()));
+    }
+    let size = |parts: &[(String, Style)]| parts.iter().map(|(s, _)| text::width(s)).sum::<usize>();
+    let last = rows.last_mut().expect("a message has a body");
+    if size(&last.parts) + 2 + size(&parts) <= width as usize {
+        last.parts.push(("  ".into(), theme.text()));
+        last.parts.extend(parts);
+    } else {
+        rows.push(Row { parts, k: 1.0 });
+    }
+}
+
+fn rule(label: &str, width: u16, line: Style, style: Style) -> Row {
+    let side = (width as usize).saturating_sub(text::width(label) + 2);
+    let (left, right) = ("─".repeat(side.min(3)), "─".repeat(side.saturating_sub(3)));
+    row([(&left, line), (" ", line), (label, style), (" ", line), (&right, line)])
+}
+
+// ---- the parts of the screen
+
+/// Draw everything; returns where the cursor belongs.
+pub fn draw(app: &App, theme: Theme, buf: &mut Buffer) -> Option<(u16, u16)> {
+    let mut pen = Pen { buf, theme };
+    let (w, h) = app.size;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if app.splash() {
+        splash(app, &mut pen);
+        return None;
+    }
+    let p = places(app);
+    if p.top {
+        header(app, &mut pen);
+    }
+    if let Some(side) = p.side {
+        sidebar(app, &mut pen, side);
+    }
+    match app.person() {
+        Some(person) => {
+            if let Some(y) = p.head {
+                heading(app, &mut pen, person, y, p.compose);
+            }
+            let need = p.talk.height as usize + app.talk().map_or(0, |t| t.up);
+            let rows = conversation(app, theme, p.talk.width, need);
+            let end = rows.len() - app.talk().map_or(0, |t| t.up).min(rows.len());
+            let shown = &rows[end.saturating_sub(p.talk.height as usize)..end];
+            let y0 = p.talk.bottom() - shown.len() as u16;
+            for (i, r) in shown.iter().enumerate() {
+                pen.row(p.talk.x, y0 + i as u16, r, p.talk.width);
+            }
+            if let Some(o) = app.offer() {
+                card(app, &mut pen, o, p.card);
+            }
+        }
+        None => welcome(app, &mut pen, Rect { y: p.head.unwrap_or(p.talk.y), height: p.compose.y - p.head.unwrap_or(p.talk.y), ..p.talk }),
+    }
+    let mut cursor = compose(app, &mut pen, &p);
+    slash_menu(app, &mut pen, &p);
+    toast(app, &mut pen, &p);
+    if let Some(y) = p.hints {
+        hints(app, &mut pen, y);
+    }
+    let appear = app.k(SPLASH, 0.35);
+    if appear < 1.0 {
+        pen.recede((1.0 - appear) * 1.6);
+    }
+    if let Some(over) = &app.over {
+        let k = app.k(app.over_since, 0.18);
+        pen.recede(k);
+        // Slows down as it arrives.
+        cursor = overlay(app, &mut pen, over, 1.0 - (1.0 - k).powi(3));
+    }
+    cursor
+}
+
+/// The marks come in from both sides, and nod in turn while we wait.
+fn splash(app: &App, pen: &mut Pen) {
+    let (w, h) = app.size;
+    let ease = |x: f32| 1.0 - (1.0 - x).powi(3);
+    let (first, second) = (ease(app.k(0.0, 0.55)), ease(app.k(0.25, 0.55)));
+    let nod = |offset: f64| {
+        let t = (app.now - SPLASH - offset).max(0.0) % 0.8 / 0.4;
+        if app.still || t >= 1.0 { 0.0 } else { -5.0 * (t * std::f64::consts::PI).sin() as f32 }
+    };
+    let rows = h.saturating_sub(8).min(14);
+    let (ink, accent) = (pen.theme.strong(), pen.theme.accent());
+    let y = (h.saturating_sub(rows + 5)) / 2;
+    if rows >= 4 {
+        let far = w as f32 * 56.0 / (rows as f32 * 2.0);
+        let area = Rect::new(0, y, w, rows + 1);
+        logo::big(pen.buf, area, rows, (-far * (1.0 - first), nod(0.0)), (far * (1.0 - second), nod(0.4)), ink, accent);
+    }
+    let y = y + rows + 2;
+    pen.put(w.saturating_sub(6) / 2, y, "gossip", ink, 6);
+    let note = if app.linked { "Finding your contacts" } else { "Starting up" };
+    let style = pen.theme.fade(pen.theme.dim(), app.k(0.8, 0.4));
+    pen.put(w.saturating_sub(note.len() as u16) / 2, y + 2, note, style, w);
+}
+
+fn header(app: &App, pen: &mut Pen) {
+    let (w, t) = (app.size.0, pen.theme);
+    let waiting = !app.linked && !app.still;
+    let turn = (app.now * 4.0) as u64 % 2 == 1;
+    let (ink, accent) = match (waiting, turn) {
+        (false, _) => (t.strong(), t.accent()),
+        (true, true) => (t.line(), t.accent()),
+        (true, false) => (t.strong(), t.line()),
+    };
+    logo::small(pen.buf, 2, 0, ink, accent);
+    let x = pen.put(9, 1, "gossip", t.strong(), 6);
+    if !app.linked {
+        pen.put(x + 3, 1, "Connection to the background service lost. Trying again.", t.warn(), w.saturating_sub(x + 4));
+        return;
+    }
+    let people = app.people.as_deref().unwrap_or_default();
+    if !people.is_empty() {
+        let online = people.iter().filter(|p| p.online).count();
+        pen.end(w.saturating_sub(2), 1, &format!("{online} of {} online", people.len()), t.dim());
+    }
+}
+
+fn dot(app: &App, theme: Theme, p: &Person) -> (&'static str, Style) {
+    if !p.online {
+        return ("○", theme.dim());
+    }
+    match app.k(p.moved, 0.7) {
+        k if k < 0.35 => ("∙", theme.online()),
+        k if k < 0.7 => ("◉", theme.online()),
+        _ => ("●", theme.online()),
+    }
+}
+
+fn sidebar(app: &App, pen: &mut Pen, r: Rect) {
+    let (t, right) = (pen.theme, r.right() - 2);
+    for y in r.y..r.bottom() {
+        pen.put(r.right(), y, "│", t.line(), 1);
+    }
+    let mut y = r.y;
+    if !app.offers.is_empty() && r.height >= 14 {
+        pen.put(2, y, "Waiting for you", t.strong(), 30);
+        y += 1;
+        for o in app.offers.iter().take(2) {
+            let k = app.k(o.born, 0.35);
+            let x = pen.end(right, y, &text::size(o.size), t.fade(t.dim(), k));
+            pen.put(2, y, &o.name, t.fade(t.accent(), k), x.saturating_sub(3));
+            pen.put(2, y + 1, &format!("from {}", o.from_name), t.fade(t.dim(), k), 29);
+            y += 2;
+        }
+        if app.offers.len() > 2 {
+            pen.put(2, y, &format!("and {} more", app.offers.len() - 2), t.dim(), 29);
+            y += 1;
+        }
+        y += 1;
+    }
+
+    // Files on their way sit at the bottom, if the people leave room.
+    let moving: Vec<&Transfer> = app.moving().collect();
+    let shown = moving.len().min(2).min((r.bottom().saturating_sub(y + 8) / 4) as usize);
+    let mut bottom = r.bottom();
+    if shown > 0 {
+        bottom -= shown as u16 * 4 + 1;
+        let title = if moving.len() > shown { format!("Sending {} files", moving.len()) } else { "Sending".into() };
+        pen.put(2, bottom, &title, t.strong(), 29);
+        for (i, f) in moving.iter().rev().take(shown).enumerate() {
+            transfer(app, pen, f, Rect::new(2, bottom + 1 + 4 * i as u16, right - 2, 3));
+        }
+    }
+
+    let people = app.people.as_deref().unwrap_or_default();
+    pen.put(2, y, "People", t.strong(), 29);
+    y += 1;
+    if people.is_empty() {
+        pen.put(2, y, "Nobody yet", t.dim(), 29);
+        return;
+    }
+    let room = bottom.saturating_sub(y) as usize;
+    let each = if people.len() * 3 <= room + 1 { 3 } else { 2 };
+    let fit = (room / 2).max(1).min(if each == 3 { people.len() } else { room / 2 }.max(1));
+    let at = people.iter().position(|p| Some(&p.id) == app.current.as_ref()).unwrap_or(0);
+    let from = (at + 1).saturating_sub(fit).min(people.len().saturating_sub(fit));
+    for (i, p) in people.iter().enumerate().skip(from).take(fit) {
+        let here = i == at && app.current.is_some();
+        person(app, pen, p, y, right, here);
+        y += each;
+    }
+    let below = people.len().saturating_sub(from + fit);
+    if below > 0 {
+        pen.end(right, r.y, &format!("{below} more ↓"), t.dim());
+    }
+}
+
+fn person(app: &App, pen: &mut Pen, p: &Person, y: u16, right: u16, here: bool) {
+    let t = pen.theme;
+    let (glyph, style) = dot(app, t, p);
+    pen.put(2, y, glyph, style, 1);
+    let ts = p.last.as_ref().map_or(String::new(), |l| when(l.ts, app.clock));
+    let x = pen.end(right, y, &ts, t.dim());
+    let name = if p.online || p.unread > 0 { t.strong() } else { t.text() };
+    pen.put(4, y, &p.name, name, x.saturating_sub(5));
+
+    let badge = (p.unread > 0).then(|| if p.unread > 99 { " 99+ ".into() } else { format!(" {} ", p.unread) });
+    let end = right - badge.as_ref().map_or(0, |b| b.len() as u16 + 1);
+    let k = app.k(p.wrote, 0.35);
+    let (say, style) = if p.turned_away {
+        ("hasn't added you back".into(), t.dim())
+    } else if p.undelivered > 0 && p.unread == 0 {
+        (format!("{} not delivered yet", p.undelivered), t.warn())
+    } else if let Some(l) = &p.last {
+        let mine = if l.mine { "You: " } else { "" };
+        let say = format!("{mine}{}", text::line(&words(&l.kind, &l.body)));
+        (say, if p.unread > 0 { t.text() } else { t.dim() })
+    } else {
+        ("no messages yet".into(), t.dim())
+    };
+    pen.put(4, y + 1, &say, t.fade(style, k), end.saturating_sub(4));
+    if let Some(b) = badge {
+        let beat = app.k(p.wrote, 1.0);
+        let style = if beat < 1.0 && (beat * 6.0) as u32 % 2 == 1 { t.accent() } else { t.key() };
+        pen.end(right, y + 1, &b, style);
+    }
+    if here {
+        pen.tint(Rect::new(1, y, right, 2), t.select());
+        for y in [y, y + 1] {
+            pen.put(0, y, "▌", t.accent(), 1);
+        }
+    }
+}
+
+fn transfer(app: &App, pen: &mut Pen, f: &Transfer, r: Rect) {
+    let t = pen.theme;
+    pen.put(r.x, r.y, &format!("{} to {}", f.name, f.to_name), t.text(), r.width);
+    let (style, state) = match f.state.as_str() {
+        "done" => (t.online(), "✓ sent".to_string()),
+        "failed" => (t.warn(), "not sent".into()),
+        "sending" => (t.accent(), format!("{}%", (f.shown * 100.0) as u32)),
+        _ => (t.dim(), text::line(&f.state)),
+    };
+    let x = pen.end(r.right(), r.y + 1, &state, if f.state == "sending" { t.text() } else { style });
+    pen.bar(r.x, r.y + 1, x.saturating_sub(r.x + 1), f.shown, style);
+    let speed = f.speed(app.now).filter(|s| *s > 0);
+    let detail = match (f.state.as_str(), speed) {
+        ("failed", _) => text::line(&f.error),
+        ("done", _) => text::size(f.size),
+        ("sending", Some(s)) => format!("{} of {}, {}/s", text::size(f.sent), text::size(f.size), text::size(s)),
+        ("sending", None) => format!("{} of {}", text::size(f.sent), text::size(f.size)),
+        ("waiting", _) => format!("starts when {} is online", f.to_name),
+        _ => text::size(f.size),
+    };
+    pen.put(r.x, r.y + 2, &detail, t.dim(), r.width);
+}
+
+fn heading(app: &App, pen: &mut Pen, p: &Person, y: u16, over: Rect) {
+    let t = pen.theme;
+    let (x, right) = (over.x + 1, over.right().saturating_sub(1));
+    let how = match (p.online, p.path.as_deref()) {
+        _ if p.turned_away => "hasn't added you back".into(),
+        (true, Some("relay")) => "online, through a relay".into(),
+        (true, _) => "online, direct".into(),
+        (false, _) => match &p.last {
+            Some(l) => format!("offline, last message {}", when(l.ts, app.clock)),
+            None => "offline".to_string(),
+        },
+    };
+    let how = text::clip(&how, (right.saturating_sub(x) as usize * 2 / 3).saturating_sub(2));
+    let k = app.k(p.moved, 0.5);
+    let at = pen.end(right, y, &how, t.fade(t.dim(), k));
+    let (glyph, style) = dot(app, t, p);
+    pen.put(at.saturating_sub(2), y, glyph, style, 1);
+    pen.put(x, y, &p.name, t.person(&p.id), at.saturating_sub(x + 3));
+    let across = right.saturating_sub(x);
+    pen.put(x, y + 1, &"─".repeat(across as usize), t.line(), across);
+}
+
+/// Someone wants to send you a file.
+fn card(app: &App, pen: &mut Pen, o: &Offer, r: Rect) {
+    let t = pen.theme;
+    let k = app.k(o.born, 0.35);
+    if r.height < 5 {
+        pen.put(r.x, r.y, &format!("{} ({}): F2 save, F3 elsewhere, F4 decline", o.name, text::size(o.size)), t.accent(), r.width);
+        return;
+    }
+    // Twice around the frame, to be noticed without a sound.
+    let beat = app.k(o.born, 0.8);
+    let edge = if beat < 1.0 && (beat * 4.0) as u32 % 2 == 1 { t.line() } else { t.accent() };
+    pen.frame(r, edge);
+    let (x, right) = (r.x + 2, r.right() - 2);
+    let at = pen.end(right, r.y + 1, &text::size(o.size), t.fade(t.dim(), k));
+    pen.put(x, r.y + 1, &o.name, t.fade(t.strong(), k), at.saturating_sub(x + 2));
+    let others = app.offers.iter().filter(|other| other.from == o.from).count() - 1;
+    let more = if others > 0 { format!(" {others} more after this.") } else { String::new() };
+    pen.put(x, r.y + 2, &format!("Arrived, and not saved until you say so.{more}"), t.fade(t.dim(), k), right.saturating_sub(x));
+    let mut at = x;
+    for (key, label) in [(" F2 ", "Save"), (" F3 ", "Save elsewhere"), (" F4 ", "Decline")] {
+        at = pen.put(at, r.y + 3, key, t.key(), right.saturating_sub(at));
+        at = pen.put(at + 1, r.y + 3, label, t.text(), right.saturating_sub(at + 1)) + 2;
+    }
+}
+
+/// Nobody is chosen: usually because there is nobody yet.
+fn welcome(app: &App, pen: &mut Pen, r: Rect) {
+    let t = pen.theme;
+    let mut rows = Vec::new();
+    if app.people.as_ref().is_some_and(|p| !p.is_empty()) {
+        rows.push(row([("Ctrl+K", t.strong()), (" finds someone to talk to.", t.dim())]));
+    } else {
+        rows.push(row([("Welcome to gossip", t.strong())]));
+        rows.push(blank());
+        rows.extend(para("Two people can write to each other once each has added the other's ticket.", r.width, t.text()));
+        rows.push(blank());
+        rows.push(row([("1  ", t.accent()), ("Send them your ticket: ", t.text()), ("Ctrl+T", t.strong()), (" copies it.", t.text())]));
+        match &app.ticket {
+            Some((ticket, _)) => rows.extend(pieces(ticket, r.width, t.dim())),
+            None => rows.push(row([("   Getting your ticket…", t.dim())])),
+        }
+        rows.push(blank());
+        rows.push(row([("2  ", t.accent()), ("Add theirs: ", t.text()), ("Ctrl+N", t.strong()), (", or paste it here.", t.text())]));
+        rows.extend(app.ticket.iter().filter_map(|(_, w)| w.as_deref()).flat_map(|w| {
+            std::iter::once(blank()).chain(para(w, r.width, t.warn()))
+        }));
+    }
+    let logo = r.height.saturating_sub(rows.len() as u16 + 4).min(8);
+    let mut y = r.y + r.height.saturating_sub(rows.len() as u16 + if logo >= 4 { logo + 2 } else { 0 }) / 2;
+    if logo >= 4 {
+        let area = Rect::new(r.x, y, (logo * 3).min(r.width), logo);
+        logo::big(pen.buf, area, logo, (0.0, 0.0), (0.0, 0.0), t.strong(), t.accent());
+        y += logo + 2;
+    }
+    for (i, line) in rows.iter().take((r.bottom().saturating_sub(y)) as usize).enumerate() {
+        pen.row(r.x, y + i as u16, line, r.width);
+    }
+}
+
+fn compose(app: &App, pen: &mut Pen, p: &Places) -> Option<(u16, u16)> {
+    let (t, r) = (pen.theme, p.compose);
+    let edge = p.framed as u16;
+    let draft = app.draft();
+    if p.framed {
+        pen.frame(r, if draft.text.is_empty() { t.line() } else { t.accent() });
+        if let Some((what, key)) = elsewhere(app) {
+            let what = text::clip(&what, (r.width as usize).saturating_sub(key.len() + 8));
+            let w = (text::width(&what) + key.len() + 3) as u16;
+            let x = pen.put(r.right().saturating_sub(w + 2), r.y, &format!(" {what} "), t.accent(), w);
+            pen.put(x, r.y, &format!("{key} "), t.dim(), key.len() as u16 + 1);
+        }
+    }
+    let (x, width) = (r.x + edge * 2, compose_width(r.width, p.framed));
+    let rows = text::flow(&draft.text, width);
+    let on = rows.iter().rposition(|row| row.start <= draft.at).unwrap_or(0);
+    let height = (r.height - 2 * edge) as usize;
+    let from = (on + 1).saturating_sub(height);
+    for (i, row) in rows.iter().skip(from).take(height).enumerate() {
+        pen.put(x, r.y + edge + i as u16, &draft.text[row.clone()], t.text(), width as u16);
+    }
+    if draft.text.is_empty() {
+        let hint = match app.person() {
+            Some(p) => format!("Message {}", p.name),
+            None => "Paste a ticket, or type / for commands".into(),
+        };
+        pen.put(x + 1, r.y + edge, &hint, t.dim(), width as u16);
+    }
+    let column = text::width(&draft.text[rows[on].start..draft.at]).min(width) as u16;
+    Some(((x + column).min(app.size.0 - 1), r.y + edge + (on - from) as u16))
+}
+
+/// What is new in other conversations, and the key that goes there.
+fn elsewhere(app: &App) -> Option<(String, &'static str)> {
+    let away = |id: &String| Some(id) != app.current.as_ref();
+    if let Some(t) = app.talk().filter(|t| t.up > 0) {
+        let new = app.person().map_or(0, |p| p.unread);
+        let what = if new > 0 { format!("{new} new below") } else { format!("{} lines up", t.up) };
+        return Some((what, "Esc goes down"));
+    }
+    if let Some(o) = app.offers.iter().find(|o| away(&o.from)) {
+        return Some((format!("{} sent you a file", o.from_name), "Tab to see it"));
+    }
+    let mut new = app.people.iter().flatten().filter(|p| p.unread > 0 && away(&p.id));
+    let first = new.next()?;
+    let what = match new.count() {
+        0 => format!("{} wrote to you", first.name),
+        n => format!("{} and {n} more wrote to you", first.name),
+    };
+    Some((what, "Tab to read"))
+}
+
+/// The part of a list of `n` that keeps `pick` in view.
+fn window(n: usize, pick: usize, height: usize) -> std::ops::Range<usize> {
+    let from = (pick + 1).saturating_sub(height).min(n.saturating_sub(height));
+    from..(from + height).min(n)
+}
+
+fn slash_menu(app: &App, pen: &mut Pen, p: &Places) {
+    let list = app.slashes();
+    let height = list.len().min(8).min(p.compose.y.saturating_sub(2) as usize);
+    if height == 0 {
+        return;
+    }
+    let t = pen.theme;
+    let r = Rect::new(p.compose.x, p.compose.y - height as u16 - 2, p.compose.width.min(66), height as u16 + 2);
+    pen.clear(r);
+    pen.frame(r, t.line());
+    for (i, at) in window(list.len(), app.slash, height).enumerate() {
+        let (name, args, what) = list[at];
+        let y = r.y + 1 + i as u16;
+        let x = pen.put(r.x + 2, y, name, t.strong(), r.width.saturating_sub(4));
+        pen.put(x + 1, y, args, t.dim(), r.right().saturating_sub(x + 3));
+        let x = r.x + 29;
+        pen.put(x, y, what, t.dim(), r.right().saturating_sub(x + 1));
+        chosen(pen, r, y, at == app.slash);
+    }
+}
+
+fn chosen(pen: &mut Pen, r: Rect, y: u16, yes: bool) {
+    if yes {
+        pen.tint(Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1), pen.theme.select());
+        pen.put(r.x, y, "▌", pen.theme.accent(), 1);
+    }
+}
+
+fn toast(app: &App, pen: &mut Pen, p: &Places) {
+    let Some(toast) = &app.toast else { return };
+    let t = pen.theme;
+    let width = p.compose.width.saturating_sub(4).max(1);
+    let rows = text::wrap(&toast.text, width as usize);
+    let n = rows.len().min(4).min(p.compose.y as usize) as u16;
+    let k = app.k(toast.born, 0.25).min(app.k(app.now - (toast.until - app.now), 0.25).max(0.0));
+    let style = if toast.bad { t.warn() } else { t.text() };
+    let y0 = p.compose.y - n;
+    pen.clear(Rect::new(p.compose.x, y0, p.compose.width, n));
+    for (i, line) in rows.iter().take(n as usize).enumerate() {
+        let y = y0 + i as u16;
+        pen.put(p.compose.x + 1, y, "▌", t.fade(if toast.bad { t.warn() } else { t.accent() }, k), 1);
+        pen.put(p.compose.x + 3, y, line, t.fade(style, k), width);
+    }
+}
+
+fn hints(app: &App, pen: &mut Pen, y: u16) {
+    let list: &[(&str, &str)] = if !app.slashes().is_empty() {
+        &[("↑ ↓", "choose"), ("Tab", "fill in"), ("Enter", "run")]
+    } else if app.offer().is_some() {
+        &[("F2", "save"), ("F3", "save elsewhere"), ("F4", "decline"), ("Ctrl+K", "find"), ("F1", "help")]
+    } else if app.person().is_none() {
+        &[("Ctrl+T", "my ticket"), ("Ctrl+N", "add someone"), ("Ctrl+K", "find"), ("F1", "help")]
+    } else {
+        &[("Tab", "next unread"), ("Ctrl+K", "find"), ("Ctrl+O", "send a file"), ("Ctrl+T", "my ticket"), ("F1", "help")]
+    };
+    let (t, w) = (pen.theme, app.size.0);
+    let mut x = if w >= 72 { 2 } else { 0 };
+    for (key, what) in list {
+        if x as usize + text::width(key) + 1 + what.len() > w as usize {
+            break;
+        }
+        x = pen.put(x, y, key, t.strong(), w) + 1;
+        x = pen.put(x, y, what, t.dim(), w) + 3;
+    }
+}
+
+// ---- over the conversation
+
+/// Where a box for `rows` goes. It hangs from where its full size will
+/// start, so nothing jumps while it grows.
+fn panel_at(app: &App, width: u16, rows: usize, grown: f32) -> Rect {
+    let (w, h) = app.size;
+    let width = width.min(w);
+    let full = (rows as u16).saturating_add(2).min(h);
+    let height = ((full as f32 * grown).round() as u16).clamp(3.min(full), full);
+    Rect::new((w - width) / 2, (h - full) / 3, width, height)
+}
+
+/// A box in the middle, `grown` of its full height; returns its inside.
+fn panel(app: &App, pen: &mut Pen, width: u16, rows: usize, grown: f32, hint: &str) -> Rect {
+    let r = panel_at(app, width, rows, grown);
+    let (width, height) = (r.width, r.height);
+    pen.clear(r);
+    pen.frame(r, pen.theme.accent());
+    if width as usize > hint.len() + 5 && grown >= 1.0 && height > 2 {
+        pen.put(r.x + 2, r.bottom() - 1, &format!(" {hint} "), pen.theme.dim(), width - 4);
+    }
+    Rect::new(r.x + 2, r.y + 1, width.saturating_sub(4), height.saturating_sub(2))
+}
+
+/// The part of a one-line field that shows the cursor, and its column.
+fn field(edit: &Edit, width: usize) -> (String, u16) {
+    let one = |s: &str| s.replace('\n', " ");
+    let before = one(&edit.text[..edit.at]);
+    let mut from = 0;
+    let mut used = text::width(&before);
+    for g in before.graphemes(true) {
+        if used < width.max(1) {
+            break;
+        }
+        used -= g.width();
+        from += g.len();
+    }
+    (format!("{}{}", &before[from..], one(&edit.text[edit.at..])), used as u16)
+}
+
+fn overlay(app: &App, pen: &mut Pen, over: &Over, grown: f32) -> Option<(u16, u16)> {
+    let t = pen.theme;
+    let (w, h) = app.size;
+    match over {
+        Over::Page { page, up } => {
+            let rows = page_height(app, *page);
+            if *page == Page::Ticket {
+                // Nothing beside it, so that the mouse selects only the ticket.
+                pen.clear(Rect { x: 0, width: w, ..panel_at(app, page_width(app), rows, grown) });
+            }
+            let r = panel(app, pen, page_width(app), rows, grown, "Any key closes, ↑ ↓ scroll");
+            for (i, line) in page_rows(app, t, *page, r.width).iter().skip(*up).take(r.height as usize).enumerate() {
+                pen.row(r.x, r.y + i as u16, line, r.width);
+            }
+            None
+        }
+        Over::Find { edit, pick } => {
+            let list = app.choices(&edit.text);
+            let height = list.len().clamp(1, 12).min(h.saturating_sub(5).max(1) as usize);
+            let r = panel(app, pen, 64, height + 2, grown, "Enter opens, Esc closes");
+            let cursor = input(pen, r, edit, "Find a person or something to do");
+            let q = edit.text.trim().to_lowercase();
+            if list.is_empty() {
+                pen.put(r.x, r.y + 2, "Nothing by that name", t.dim(), if r.height > 2 { r.width } else { 0 });
+            }
+            for (i, at) in window(list.len(), *pick, height).enumerate().take(r.height.saturating_sub(2) as usize) {
+                let (c, y) = (&list[at], r.y + 2 + i as u16);
+                let (glyph, style) = match c.online {
+                    Some(true) => ("●", t.online()),
+                    Some(false) => ("○", t.dim()),
+                    None => ("›", t.accent()),
+                };
+                pen.put(r.x, y, glyph, style, 1);
+                let end = pen.end(r.right(), y, &c.note, t.dim());
+                let room = end.saturating_sub(r.x + 4);
+                let x = r.x + 2;
+                pen.put(x, y, &c.name, t.strong(), room);
+                // Show why it is on the list.
+                let lower = c.name.to_lowercase();
+                if let Some(i) = lower.find(&q).filter(|_| !q.is_empty() && lower.len() == c.name.len()) {
+                    if let (Some(before), Some(hit)) = (c.name.get(..i), c.name.get(i..i + q.len())) {
+                        let skip = text::width(before) as u16;
+                        pen.put(x + skip, y, hit, t.accent(), room.saturating_sub(skip + 1));
+                    }
+                }
+                chosen(pen, Rect::new(r.x - 2, y, r.width + 4, 1), y, at == *pick);
+            }
+            cursor
+        }
+        Over::Ask { what, edit, pick, pasted } => {
+            let list = if what.takes_path() { paths::complete(&edit.text) } else { Vec::new() };
+            let (title, about) = asking(app, what);
+            let width = w.min(72);
+            let about: Vec<Row> = para(&about, width.saturating_sub(4), t.dim()).collect();
+            let height = list.len().min(8).min(h.saturating_sub(about.len() as u16 + 7) as usize);
+            let hint = match (pasted, what.takes_path()) {
+                (true, _) => "Enter sends, Esc puts it in your message",
+                (_, true) => "Tab completes, ↑ ↓ choose, Enter confirms, Esc cancels",
+                _ => "Enter confirms, Esc cancels",
+            };
+            let hint = if *pasted && *what == What::Ticket { "Enter adds them, Esc puts it in your message" } else { hint };
+            let r = panel(app, pen, width, about.len() + 3 + if height > 0 { height + 1 } else { 0 }, grown, hint);
+            let mut rows = vec![row([(&title, t.strong())])];
+            rows.extend(about);
+            for (i, line) in rows.iter().take(r.height as usize).enumerate() {
+                pen.row(r.x, r.y + i as u16, line, r.width);
+            }
+            let y = r.y + rows.len() as u16;
+            if y + 1 >= r.bottom() {
+                return (r.height > 0).then(|| input(pen, Rect { y: r.bottom() - 1, height: 1, ..r }, edit, "")).flatten();
+            }
+            let cursor = input(pen, Rect { y: y + 1, height: r.bottom() - y - 1, ..r }, edit, "");
+            for (i, at) in window(list.len(), pick.unwrap_or(0), height).enumerate() {
+                let (e, y) = (&list[at], y + 3 + i as u16);
+                if y >= r.bottom() {
+                    break;
+                }
+                let note = if e.dir { "folder".into() } else { text::size(e.size) };
+                let end = pen.end(r.right(), y, &note, t.dim());
+                let slash = if e.dir { "/" } else { "" };
+                pen.put(r.x, y, &format!("{}{slash}", text::line(&e.name)), t.text(), end.saturating_sub(r.x + 2));
+                chosen(pen, Rect::new(r.x - 2, y, r.width + 4, 1), y, Some(at) == *pick);
+            }
+            cursor
+        }
+    }
+}
+
+fn input(pen: &mut Pen, r: Rect, edit: &Edit, hint: &str) -> Option<(u16, u16)> {
+    if r.height == 0 || r.width == 0 {
+        return None;
+    }
+    let t = pen.theme;
+    let (shown, column) = field(edit, r.width.saturating_sub(2) as usize);
+    let x = pen.put(r.x, r.y, "› ", t.accent(), 2);
+    pen.put(x, r.y, &shown, t.text(), r.right().saturating_sub(x));
+    if edit.text.is_empty() {
+        pen.put(x, r.y, hint, t.dim(), r.right().saturating_sub(x));
+    }
+    if r.height > 1 {
+        pen.put(r.x, r.y + 1, &"─".repeat(r.width as usize), t.line(), r.width);
+    }
+    Some(((x + column).min(r.right().saturating_sub(1)), r.y))
+}
+
+fn asking(app: &App, what: &What) -> (String, String) {
+    let name = |id: &str| app.named(id).map_or("them".to_string(), |p| p.name.clone());
+    let (title, about) = match what {
+        What::Ticket => ("Add someone".into(), "Paste the ticket they sent you. They need yours as well: Ctrl+T."),
+        What::Name { .. } => ("What do you call them?".into(), "Only you see this. Leave it empty to use the name they chose."),
+        What::SendFile { to } => (format!("Send {} a file or folder", name(to)), "Type where it is, or drop it on this window."),
+        What::SaveOffer { id } => {
+            let file = app.offers.iter().find(|o| o.id == *id).map_or("the file", |o| &o.name);
+            (format!("Save {file} in which folder?"), "A folder that doesn't exist yet is made for you.")
+        }
+        What::Downloads => ("Save received files in which folder?".into(), "A folder that doesn't exist yet is made for you."),
+        What::Backup => ("Back up your profile to which file?".into(), "It holds your identity and all your messages, so keep it private."),
+        What::Remove { id } => (format!("Remove {}?", name(id)), "Type their name to confirm. Your history with them is kept."),
+    };
+    (title, about.into())
+}
+
+fn page_width(app: &App) -> u16 {
+    app.size.0.min(76)
+}
+
+fn page_height(app: &App, page: Page) -> usize {
+    page_rows(app, Theme::Mono, page, page_width(app).saturating_sub(4)).len()
+}
+
+/// Rows of `page` that don't fit on the screen.
+pub fn page_overflow(app: &App, page: Page) -> usize {
+    page_height(app, page).saturating_sub(app.size.1.saturating_sub(2) as usize)
+}
+
+fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
+    let mut rows = Vec::new();
+    match page {
+        Page::Ticket => {
+            rows.push(row([("Your ticket", t.strong())]));
+            rows.extend(para("Send it to someone you want to talk to, and add theirs with Ctrl+N. You can write to each other once both of you have done that.", width, t.dim()));
+            rows.push(blank());
+            let Some((ticket, warning)) = &app.ticket else {
+                rows.push(row([("Getting your ticket…", t.dim())]));
+                return rows;
+            };
+            rows.extend(pieces(ticket, width, t.accent()));
+            rows.push(blank());
+            let copied = match app.copied {
+                Some(true) => "Copied. Paste it wherever you talk to them.",
+                Some(false) => "Could not copy it: select it with the mouse instead.",
+                None => "Copied, if your terminal allows it. If not, select it with the mouse.",
+            };
+            rows.extend(para(copied, width, t.text()));
+            if let Some(w) = warning {
+                rows.push(blank());
+                rows.extend(para(w, width, t.warn()));
+            }
+        }
+        Page::Transfers => {
+            rows.push(row([("Files you sent", t.strong())]));
+            if app.transfers.is_empty() {
+                rows.push(row([("None this week. Ctrl+O sends one.", t.dim())]));
+            }
+            let mut all: Vec<&Transfer> = app.transfers.iter().collect();
+            all.sort_by(|a, b| b.started.total_cmp(&a.started));
+            for f in all {
+                let (state, style) = match f.state.as_str() {
+                    "done" => ("sent".to_string(), t.online()),
+                    "failed" => (format!("not sent: {}", text::line(&f.error)), t.warn()),
+                    "waiting" => (format!("starts when {} is online", f.to_name), t.dim()),
+                    "sending" => (format!("{}%", (f.share() * 100.0) as u32), t.accent()),
+                    other => (text::line(other), t.dim()),
+                };
+                rows.push(blank());
+                rows.push(row([(&text::clip(&f.name, (width as usize).saturating_sub(12)), t.strong()), ("  ", t.text()), (&text::size(f.size), t.dim())]));
+                rows.push(row([(&format!("to {}, {}  ", f.to_name, when(f.started, app.clock)), t.dim()), (&state, style)]));
+            }
+        }
+        Page::Help => {
+            rows.push(row([("Keys", t.strong())]));
+            for (key, what) in KEYS {
+                rows.push(row([(&format!("{key:<18}"), t.accent()), (what, t.text())]));
+            }
+            rows.push(blank());
+            rows.push(row([("After your messages", t.strong())]));
+            rows.push(row([(logo::FIRST, t.strong()), (&" ".repeat(17), t.text()), ("on its way", t.text())]));
+            rows.push(row([(logo::FIRST, t.strong()), (logo::SECOND, t.accent()), (&" ".repeat(16), t.text()), ("delivered", t.text())]));
+            rows.push(blank());
+            rows.push(row([("Commands", t.strong())]));
+            for (name, args, what) in COMMANDS {
+                rows.push(row([(&format!("{:<27}", format!("{name} {args}")), t.accent()), (what, t.text())]));
+            }
+        }
+    }
+    rows
+}
+
+const KEYS: &[(&str, &str)] = &[
+    ("Tab", "go to the next person with something new"),
+    ("Ctrl+K", "find anyone, or anything you can do"),
+    ("Alt+↑, Alt+↓", "the person above or below"),
+    ("Enter", "send; Alt+Enter starts a new line"),
+    ("↑ ↓ PgUp PgDn", "read back, or use the mouse wheel; Esc returns"),
+    ("Ctrl+O", "send a file, or drop one on the window"),
+    ("F2, F3, F4", "a file for you: save, save elsewhere, decline"),
+    ("Ctrl+N", "add someone"),
+    ("Ctrl+T", "show and copy your ticket"),
+    ("Ctrl+Q", "close gossip"),
+];

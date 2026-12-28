@@ -1,0 +1,508 @@
+//! The app as someone meets it: keys and news go in, screens and requests
+//! come out.
+
+use gossip_client::serde_json::{json, Value};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+
+use crate::app::{App, Effect, Event, Over, Tag};
+use crate::theme::Theme;
+use crate::ui;
+
+const NONE: KeyModifiers = KeyModifiers::NONE;
+const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+const DARK: Theme = Theme::Full { bg: (20, 20, 20), fg: (220, 220, 220) };
+const NOON: f64 = 1_798_000_000.0;
+
+struct Desk {
+    app: App,
+    /// Requests nobody has looked at yet.
+    asked: Vec<(Tag, &'static str, Value)>,
+    other: Vec<Effect>,
+}
+
+fn contact(id: &str, online: bool, unread: u64, ts: f64) -> Value {
+    json!({"id": id, "name": id, "online": online, "path": online.then_some("direct"), "undelivered": 0,
+           "turned-away": false, "unread": unread, "files": "default",
+           "last": {"body": format!("hello from {id}"), "kind": "chat", "ts": ts, "mine": false, "delivered": true}})
+}
+
+fn line(id: &str, from: &str, body: &str, delivered: bool) -> Value {
+    json!({"id": id, "from": from, "kind": "chat", "body": body, "ts": NOON, "delivered": delivered})
+}
+
+impl Desk {
+    fn new(contacts: Value) -> Self {
+        let mut app = App::new("me".into());
+        app.still = true;
+        app.clock = NOON;
+        app.size = (112, 32);
+        let mut d = Desk { app, asked: Vec::new(), other: Vec::new() };
+        d.go(Event::Linked);
+        d.answer("contact/list", contacts);
+        d
+    }
+
+    /// mira wrote last, sam is away.
+    fn usual() -> Self {
+        let mut d = Self::new(json!([contact("sam", false, 0, NOON - 500.0), contact("mira", true, 0, NOON - 5.0)]));
+        d.answer("msg/history", json!([line("1", "mira", "are you there?", true), line("2", "me", "yes", true)]));
+        d
+    }
+
+    fn go(&mut self, e: Event) {
+        for effect in self.app.update(e) {
+            match effect {
+                Effect::Ask { tag, method, params, .. } => self.asked.push((tag, method, params)),
+                e => self.other.push(e),
+            }
+        }
+    }
+
+    fn key(&mut self, code: KeyCode, m: KeyModifiers) {
+        self.go(Event::Key(KeyEvent::new(code, m)));
+    }
+
+    fn typed(&mut self, s: &str) {
+        s.chars().for_each(|c| self.key(KeyCode::Char(c), NONE));
+    }
+
+    fn enter(&mut self, s: &str) {
+        self.typed(s);
+        self.key(KeyCode::Enter, NONE);
+    }
+
+    fn take(&mut self, method: &str) -> Option<(Tag, Value)> {
+        let i = self.asked.iter().position(|(_, m, _)| *m == method)?;
+        let (tag, _, params) = self.asked.remove(i);
+        Some((tag, params))
+    }
+
+    fn answer(&mut self, method: &str, v: Value) {
+        let (tag, _) = self.take(method).unwrap_or_else(|| panic!("{method} was not asked: {:?}", self.asked));
+        self.go(Event::Reply(tag, Ok(v)));
+    }
+
+    fn note(&mut self, method: &str, v: Value) {
+        self.go(Event::Note(method.into(), v));
+    }
+
+    fn offer(&mut self, id: &str, from: &str) {
+        self.note("file/incoming", json!({"id": id, "from": from, "from-name": from, "name": "photos.zip", "size": 48_000_000}));
+    }
+
+    fn draw(&self, theme: Theme) -> (Buffer, Option<(u16, u16)>) {
+        let mut buf = Buffer::empty(Rect::new(0, 0, self.app.size.0, self.app.size.1));
+        let cursor = ui::draw(&self.app, theme, &mut buf);
+        (buf, cursor)
+    }
+
+    fn screen(&self) -> String {
+        let (buf, _) = self.draw(DARK);
+        let rows = buf.content.chunks(buf.area.width.max(1) as usize);
+        rows.map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_string() + "\n").collect()
+    }
+
+    #[track_caller]
+    fn sees(&self, what: &str) {
+        let s = self.screen();
+        assert!(s.contains(what), "no {what:?} in:\n{s}");
+    }
+
+    #[track_caller]
+    fn misses(&self, what: &str) {
+        let s = self.screen();
+        assert!(!s.contains(what), "{what:?} in:\n{s}");
+    }
+}
+
+#[test]
+fn opens_on_the_person_who_wrote_last() {
+    let d = Desk::usual();
+    for s in ["1 of 2 online", "● mira", "○ sam", "online, direct", "are you there?", "yes  ”“ delivered", "Message mira", "Ctrl+K find"] {
+        d.sees(s);
+    }
+    assert!(d.screen().find("● mira") < d.screen().find("○ sam"));
+}
+
+#[test]
+fn a_message_goes_out_and_shows_how_far_it_got() {
+    let mut d = Desk::usual();
+    d.enter("on my way");
+    let (_, params) = d.take("msg/send").unwrap();
+    assert_eq!(params, json!({"to": "mira", "body": "on my way"}));
+    assert_eq!(d.app.draft().text, "");
+    d.note("msg/sent", json!({"id": "3", "to": "mira", "kind": "chat", "body": "on my way", "ts": NOON}));
+    d.sees("on my way  ”“ sending");
+    // The daemon tells every client; one that asked meanwhile must not show it twice.
+    d.note("msg/sent", json!({"id": "3", "to": "mira", "kind": "chat", "body": "on my way", "ts": NOON}));
+    assert_eq!(d.screen().matches("on my way").count(), 1);
+    d.note("msg/delivered", json!({"to": "mira", "msg-id": "3"}));
+    d.sees("on my way  ”“ delivered");
+}
+
+#[test]
+fn a_message_that_was_refused_comes_back_to_the_box() {
+    let mut d = Desk::usual();
+    d.enter("too long");
+    let (tag, _) = d.take("msg/send").unwrap();
+    d.go(Event::Reply(tag, Err("message too long".into())));
+    assert_eq!(d.app.draft().text, "too long");
+    d.sees("message too long");
+}
+
+#[test]
+fn typing_while_a_file_waits_never_answers_it() {
+    let mut d = Desk::usual();
+    d.offer("o1", "mira");
+    d.sees("photos.zip");
+    d.sees("F2");
+    d.typed("adosy");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.take("file/respond").is_none());
+    assert_eq!(d.take("msg/send").unwrap().1["body"], "adosy");
+    d.key(KeyCode::F(2), NONE);
+    assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "o1", "accept": true}));
+    // Another client may answer, too: either way it is gone here.
+    d.note("file/answered", json!({"id": "o1", "accepted": true}));
+    d.misses("F2");
+}
+
+#[test]
+fn a_file_can_be_declined_or_saved_elsewhere() {
+    let mut d = Desk::usual();
+    d.offer("o1", "mira");
+    d.key(KeyCode::F(4), NONE);
+    assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "o1", "accept": false}));
+    d.key(KeyCode::F(3), NONE);
+    d.sees("Save photos.zip in which folder?");
+    d.key(KeyCode::Char('u'), CTRL);
+    d.enter("/tmp/here");
+    assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "o1", "accept": true, "dir": "/tmp/here"}));
+}
+
+#[test]
+fn an_answer_key_goes_to_the_offer_first_when_it_is_out_of_sight() {
+    let mut d = Desk::usual();
+    d.offer("o1", "sam");
+    d.sees("sam sent you a file");
+    d.key(KeyCode::F(2), NONE);
+    assert!(d.take("file/respond").is_none(), "answered a file that was not in view");
+    assert_eq!(d.app.current.as_deref(), Some("sam"));
+    d.sees("Save elsewhere");
+}
+
+#[test]
+fn losing_the_daemon_is_said_and_costs_no_words() {
+    let mut d = Desk::usual();
+    d.typed("half a tho");
+    d.go(Event::Lost);
+    d.sees("Connection to the background service lost");
+    d.misses("online, direct");
+    d.enter("ught");
+    assert!(d.take("msg/send").is_none());
+    assert_eq!(d.app.draft().text, "half a thought");
+    d.go(Event::Linked);
+    d.misses("lost");
+    // Everything may have changed meanwhile.
+    assert!(d.take("contact/list").is_some());
+    assert_eq!(d.take("msg/history").unwrap().1["peer-id"], "mira");
+    d.key(KeyCode::Enter, NONE);
+    assert_eq!(d.take("msg/send").unwrap().1["body"], "half a thought");
+}
+
+#[test]
+fn a_window_in_the_background_reads_nothing() {
+    let mut d = Desk::usual();
+    d.go(Event::Focus(false));
+    d.note("msg/received", json!({"id": "9", "from": "mira", "kind": "chat", "body": "psst", "ts": NOON}));
+    d.answer("contact/list", json!([contact("mira", true, 1, NOON), contact("sam", false, 0, 1.0)]));
+    d.sees("psst");
+    assert!(d.take("msg/markRead").is_none());
+    assert_eq!(d.app.unread(), 1);
+    d.go(Event::Focus(true));
+    assert_eq!(d.take("msg/markRead").unwrap().1, json!({"peer-id": "mira"}));
+    assert_eq!(d.app.unread(), 0);
+    let s = d.screen();
+    assert!(s.contains("New ──") && s.find("New ──") < s.find("psst"), "{s}");
+}
+
+#[test]
+fn reading_further_up_keeps_its_place_and_its_unread() {
+    let mut d = Desk::usual();
+    let long: Vec<Value> = (0..60).map(|i| line(&format!("m{i}"), "mira", &format!("row {i}."), true)).collect();
+    d.note("msg/received", json!({}));
+    d.go(Event::Linked);
+    d.asked.retain(|(_, m, _)| *m != "contact/list");
+    d.answer("msg/history", json!(long));
+    d.sees("row 59.");
+    for _ in 0..12 {
+        d.key(KeyCode::Up, NONE);
+    }
+    d.misses("row 59.");
+    let before = d.screen();
+    let top = before.lines().find(|l| l.contains("row ")).unwrap().trim_end().to_string();
+    d.note("msg/received", json!({"id": "n", "from": "mira", "kind": "chat", "body": "brand new", "ts": NOON}));
+    d.sees(top.rsplit('│').next().unwrap().trim());
+    d.misses("brand new");
+    d.key(KeyCode::Esc, NONE);
+    d.sees("brand new");
+}
+
+#[test]
+fn tab_goes_to_what_is_new_and_drafts_stay_with_their_person() {
+    let mut d = Desk::usual();
+    d.typed("for mira");
+    d.note("msg/received", json!({"id": "9", "from": "sam", "kind": "chat", "body": "hey", "ts": NOON}));
+    d.answer("contact/list", json!([contact("mira", true, 0, 5.0), contact("sam", true, 2, NOON)]));
+    d.sees("sam wrote to you");
+    d.sees(" 2 ");
+    d.key(KeyCode::Tab, NONE);
+    assert_eq!(d.app.current.as_deref(), Some("sam"));
+    assert_eq!(d.app.draft().text, "");
+    d.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(d.app.current.as_deref(), Some("mira"));
+    assert_eq!(d.app.draft().text, "for mira");
+}
+
+#[test]
+fn ctrl_k_finds_people_and_things_to_do() {
+    let mut d = Desk::usual();
+    d.key(KeyCode::Char('k'), CTRL);
+    d.sees("Find a person");
+    d.enter("sa");
+    assert_eq!(d.app.current.as_deref(), Some("sam"));
+    d.key(KeyCode::Char('k'), CTRL);
+    d.enter("ticket");
+    assert!(d.take("contact/makeTicket").is_some());
+    d.key(KeyCode::Esc, NONE);
+    d.key(KeyCode::Char('k'), CTRL);
+    d.typed("zzzz");
+    d.sees("Nothing by that name");
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.app.over.is_none());
+}
+
+#[test]
+fn commands_complete_and_the_old_ones_still_work() {
+    let mut d = Desk::usual();
+    d.typed("/tra");
+    d.sees("files on their way");
+    d.key(KeyCode::Enter, NONE);
+    assert!(matches!(d.app.over, Some(Over::Page { .. })), "/tra + Enter runs /transfers");
+    assert_eq!(d.app.draft().text, "");
+    d.key(KeyCode::Esc, NONE);
+    d.enter("/to sam");
+    assert_eq!(d.app.current.as_deref(), Some("sam"));
+    d.enter("/block mira");
+    assert_eq!(d.take("config/setContactFilePolicy").unwrap().1, json!({"id": "mira", "policy": "reject"}));
+    d.enter("/files reject");
+    d.answer("config/setFilePolicy", json!({"default": "reject"}));
+    d.sees("Files from everyone are not accepted");
+    d.enter("/savedir /tmp/in");
+    assert_eq!(d.take("config/setDownloadsDir").unwrap().1, json!({"path": "/tmp/in"}));
+    // One that doesn't exist is not sent to anyone, and can be mended.
+    d.enter("/flie x");
+    assert!(d.take("msg/send").is_none());
+    assert_eq!(d.app.draft().text, "/flie x");
+    d.sees("There is no /flie command");
+    d.key(KeyCode::Char('u'), CTRL);
+    d.enter(" /etc is a folder");
+    assert_eq!(d.take("msg/send").unwrap().1["body"], "/etc is a folder");
+    d.enter("/quit");
+    assert_eq!(d.other, [Effect::Quit]);
+}
+
+#[test]
+fn removing_someone_takes_their_name() {
+    let mut d = Desk::usual();
+    d.enter("/remove sam");
+    d.sees("Remove sam?");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.take("contact/remove").is_none());
+    d.enter("sam");
+    assert_eq!(d.take("contact/remove").unwrap().1, json!({"id": "sam"}));
+}
+
+#[test]
+fn a_pasted_ticket_adds_someone_even_if_it_came_in_pieces() {
+    let mut d = Desk::new(json!([]));
+    d.sees("Welcome to gossip");
+    d.answer("contact/makeTicket", json!({"ticket": "gossip:mine"}));
+    d.sees("gossip:mine");
+    d.go(Event::Paste("│ gossip:abc │\n│   def │\n".into()));
+    d.key(KeyCode::Enter, NONE);
+    d.sees("What do you call them?");
+    d.enter("Ann B");
+    assert_eq!(d.take("contact/addTicket").unwrap().1, json!({"ticket": "gossip:abcdef", "name": "Ann B"}));
+    // In the middle of a message it is just text.
+    let mut d = Desk::usual();
+    d.typed("this is mine: ");
+    d.go(Event::Paste("gossip:abc".into()));
+    assert_eq!(d.app.draft().text, "this is mine: gossip:abc");
+}
+
+#[test]
+fn a_dropped_file_is_offered_for_sending_and_esc_keeps_it_as_text() {
+    let mut d = Desk::usual();
+    let path = std::env::current_exe().unwrap().display().to_string();
+    d.go(Event::Paste(path.clone()));
+    d.sees("Send mira a file or folder");
+    d.key(KeyCode::Esc, NONE);
+    assert_eq!(d.app.draft().text, path);
+    d.key(KeyCode::Char('u'), CTRL);
+    d.go(Event::Paste(path.clone()));
+    d.key(KeyCode::Enter, NONE);
+    assert_eq!(d.take("blob/send").unwrap().1, json!({"to": "mira", "path": path}));
+}
+
+#[test]
+fn a_transfer_is_followed_to_its_end() {
+    let mut d = Desk::usual();
+    let at = |state: &str, sent: u64| json!({"id": "t1", "to": "mira", "to-name": "mira", "name": "build.tar", "size": 1000, "sent": sent, "state": state, "error": null, "started": NOON});
+    d.note("transfer/update", at("sending", 0));
+    d.app.now = 1.0;
+    d.note("transfer/update", at("sending", 500));
+    (0..60).for_each(|_| d.go(Event::Tick));
+    d.sees("build.tar to mira");
+    d.sees("50%");
+    d.sees("500 B of 1.0 kB, 500 B/s");
+    d.note("transfer/update", at("done", 1000));
+    d.sees("✓ sent");
+    d.app.now = 20.0;
+    d.go(Event::Tick);
+    d.misses("build.tar");
+}
+
+#[test]
+fn a_file_that_did_not_get_there_never_looks_delivered() {
+    let mut d = Desk::usual();
+    let mut sent = json!({"id": "7", "from": "me", "kind": "file", "body": "build.tar", "ts": NOON, "delivered": false});
+    d.note("msg/sent", json!({"id": "7", "to": "mira", "kind": "file", "body": "build.tar", "ts": NOON}));
+    d.sees("↑ build.tar  ”“ sending");
+    d.note("msg/delivered", json!({"to": "mira", "msg-id": "7"}));
+    d.sees("↑ build.tar  ”“ sending");
+    d.asked.clear();
+    d.note("transfer/failed", json!({"transfer-id": "t", "to": "mira", "name": "build.tar", "error": "mira declined it"}));
+    sent["failed"] = json!("mira declined it");
+    d.answer("msg/history", json!([sent]));
+    d.sees("↑ build.tar  mira declined it");
+    d.note("transfer/update", json!({"id": "t2", "to": "mira", "to-name": "mira", "name": "build.tar", "size": 5, "sent": 5, "state": "done"}));
+    sent["failed"] = json!(null);
+    sent["delivered"] = json!(true);
+    d.answer("msg/history", json!([sent]));
+    d.sees("↑ build.tar  ”“ delivered");
+}
+
+#[test]
+fn nothing_a_contact_chose_is_drawn_as_a_command() {
+    let mut d = Desk::usual();
+    let evil = "\x1b[2J\x1b]52;c;AAAA\x07\r\u{202e}evil";
+    let clean = |v| crate::text::clean_value(v);
+    d.note("msg/received", clean(json!({"id": "9", "from": "mira", "kind": "chat", "body": evil, "ts": f64::MAX})));
+    d.note("file/incoming", clean(json!({"id": "o", "from": "mira", "from-name": evil, "name": evil, "size": u64::MAX})));
+    let mut c = contact("mira", true, 1, -1e300);
+    c["name"] = json!(evil);
+    d.answer("contact/list", clean(json!([c, {}, null])));
+    d.sees("evil");
+    let (buf, _) = d.draw(DARK);
+    for cell in &buf.content {
+        assert!(!cell.symbol().chars().any(|c| c.is_control() || c == '\u{202e}'), "{:?}", cell.symbol());
+    }
+}
+
+#[test]
+fn every_screen_fits_every_window() {
+    let mut d = Desk::new(json!([contact("👩‍👩‍👧‍👦 日本語のとても長い名前です、本当に長い", true, 120, NOON), contact("b", false, 0, 1.0), contact("c", true, 1, 2.0)]));
+    let id = d.app.current.clone().unwrap();
+    d.answer("msg/history", json!([line("1", &id, "日本語のテキスト 👍🏽👍🏽👍🏽 é\n\n\tindented", true), line("2", "me", "ok 👩‍👩‍👧‍👦", false)]));
+    d.offer("o1", &id);
+    d.offer("o2", "b");
+    d.app.say("a toast that goes on for a good while so that it has to wrap somewhere");
+    d.note("transfer/update", json!({"id": "t", "to": id, "to-name": id, "name": "名前.tar", "size": 0, "sent": 9, "state": "sending"}));
+    let draft = "日本語 text\nand more ".repeat(6);
+    type Prepare = fn(&mut Desk);
+    let screens: [Prepare; 9] = [
+        |_| {},
+        |d| d.key(KeyCode::Char('k'), CTRL),
+        |d| d.key(KeyCode::Char('o'), CTRL),
+        |d| d.key(KeyCode::Char('n'), CTRL),
+        |d| d.key(KeyCode::Char('t'), CTRL),
+        |d| d.key(KeyCode::F(1), NONE),
+        |d| d.enter("/transfers"),
+        |d| d.typed("/"),
+        |d| d.app.people = Some(Vec::new()),
+    ];
+    for (i, prepare) in screens.iter().enumerate() {
+        if i == 7 {
+            d.key(KeyCode::Char('c'), CTRL);
+        }
+        prepare(&mut d);
+        if i == 0 {
+            d.go(Event::Paste(draft.clone()));
+        }
+        // Around every size where the layout changes.
+        for w in [0, 1, 2, 3, 6, 11, 20, 33, 47, 48, 71, 72, 73, 200] {
+            for h in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 18, 23, 24, 80] {
+                d.go(Event::Resize(w, h));
+                for theme in [DARK, Theme::Mono] {
+                    let (_, cursor) = d.draw(theme);
+                    if let Some((x, y)) = cursor {
+                        assert!(x < w && y < h, "cursor {x},{y} outside {w}x{h} on screen {i}");
+                    }
+                }
+                d.key(KeyCode::PageUp, NONE);
+                d.key(KeyCode::Down, NONE);
+            }
+        }
+        d.app.size = (112, 32);
+        if i == 0 {
+            d.app.people.as_mut().unwrap()[0].name = "x".into();
+            while !d.app.draft().text.is_empty() {
+                d.key(KeyCode::Char('w'), CTRL);
+            }
+        }
+    }
+}
+
+#[test]
+fn it_rests_when_nothing_moves() {
+    let mut d = Desk::usual();
+    d.app.still = false;
+    d.app.now = 60.0;
+    d.go(Event::Tick);
+    assert_eq!(d.app.next_frame(), None);
+    d.note("msg/received", json!({"id": "9", "from": "mira", "kind": "chat", "body": "hi", "ts": NOON}));
+    assert!(d.app.next_frame().unwrap() < 0.05);
+    d.app.now = 70.0;
+    assert_eq!(d.app.next_frame(), None);
+    // Waiting for someone who is away may take days: nothing should turn for it.
+    d.note("msg/sent", json!({"id": "3", "to": "mira", "kind": "chat", "body": "x", "ts": NOON}));
+    d.app.now = 80.0;
+    assert!(d.app.next_frame().is_some(), "the marks take turns while it is on its way");
+    d.app.people.as_mut().unwrap().iter_mut().for_each(|p| p.online = false);
+    assert_eq!(d.app.next_frame(), None);
+    d.app.say("bye");
+    d.app.still = true;
+    let wait = d.app.next_frame().unwrap();
+    assert!(wait > 1.0, "a still screen only wakes to clear the note, not after {wait}");
+}
+
+#[test]
+fn closing_takes_two_presses_and_the_ticket_is_copied() {
+    let mut d = Desk::usual();
+    d.key(KeyCode::Char('c'), CTRL);
+    assert!(d.other.is_empty());
+    d.sees("Ctrl+C again");
+    d.key(KeyCode::Char('c'), CTRL);
+    assert_eq!(d.other, [Effect::Quit]);
+    d.other.clear();
+    d.key(KeyCode::Char('t'), CTRL);
+    d.answer("contact/makeTicket", json!({"ticket": "gossip:mine", "warning": "this ticket works on this network only"}));
+    assert_eq!(d.other, [Effect::Copy("gossip:mine".into())]);
+    d.sees("works on this network only");
+    let s = d.screen();
+    assert_eq!(s.lines().find(|l| l.contains("gossip:mine")).unwrap().replace(['│', ' '], ""), "gossip:mine");
+}

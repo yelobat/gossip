@@ -1224,6 +1224,9 @@ fn declining_a_file_tells_its_sender() {
     let mut a = Daemon::spawn(&base.join("a"), pa);
     for name in quick.iter().chain(&["late.bin"]) {
         assert_eq!(wait_transfer_state(&mut a, name, "failed", 1)["error"], "b declined it");
+        let history = a.request("msg/history", json!({"peer-id": b_id}));
+        let sent = history.as_array().unwrap().iter().find(|m| m["body"] == *name && m["kind"] == "file").unwrap();
+        assert_eq!((&sent["delivered"], &sent["failed"]), (&json!(false), &json!("b declined it")), "{sent}");
     }
     a.shutdown();
     b.shutdown();
