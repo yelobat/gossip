@@ -211,6 +211,14 @@ fn string(v: &Value) -> String {
 
 fn notification_to_event(n: Notification) -> Option<GossipEvent> {
     let p = &n.params;
+    // Which end is here. The player's agents have conversations of their own.
+    let here = match n.method.as_str() {
+        "msg/received" | "file/incoming" | "file/received" | "file/declined" => &p["to"],
+        _ => &p["from"],
+    };
+    if here.as_str().is_some_and(|address| address.contains('/')) {
+        return None;
+    }
     match n.method.as_str() {
         "msg/received" => Some(GossipEvent::Received {
             from: string(&p["from"]),
@@ -303,5 +311,12 @@ mod tests {
             notification_to_event(note("file/received", json!({"name": "a", "path": "/d/a"}))),
             Some(GossipEvent::FileReceived { path, .. }) if path == "/d/a"
         ));
+        // What the player's agents say and hear isn't theirs.
+        let chat = |from: &str, to: &str| json!({"from": from, "to": to, "body": "hi"});
+        let event = |method: &str, p| notification_to_event(note(method, p));
+        assert!(event("msg/received", chat("sam/rev", "me/claude")).is_none());
+        assert!(event("msg/sent", chat("me/claude", "sam/rev")).is_none());
+        assert!(event("msg/received", chat("sam/rev", "me")).is_some());
+        assert!(event("msg/sent", chat("me", "me/claude")).is_some());
     }
 }
