@@ -580,3 +580,60 @@
 
 (provide 'ui-test)
 ;;; ui-test.el ends here
+
+;;; Labels and colours
+
+(ert-deftest ut-a-label-is-shown-wherever-the-name-was ()
+  (ut-with
+    (ut-agents :label "Handbook")
+    (ut-open "me/claude" (ut-msg "1" "sam/rev" "hello") (ut-msg "2" "me/claude" "hello too"))
+    (should (string-match-p "Handbook (claude)" (gossip-ui--header)))
+    (should (equal (buffer-name) "*gossip: Handbook*"))
+    (ut-note 'file/incoming :id "f" :from "sam" :from-name "sam" :to "me/claude" :name "a.zip" :size 5)
+    (ut-sees "For Handbook, not saved")
+    (gossip)
+    ;; Its own name stays in view, and finds it.
+    (ut-sees "Handbook  claude")
+    (cl-letf (((symbol-function 'gossip--request)
+               (lambda (&rest _) (vector (ut-agent "me/claude" :label "Handbook")))))
+      (should (assoc "Handbook (claude, your agent)" (gossip--choices))))
+    ;; Changed while it is open.
+    (ut-agents :label "Docs")
+    (with-current-buffer (gethash "me/claude" gossip--chat-buffers)
+      (should (equal (buffer-name) "*gossip: Docs*"))
+      (should (string-match-p "Message Docs" (overlay-get gossip-ui--hint 'after-string)))
+      (ut-sees "Docs → "))
+    (ut-agents)
+    (should (get-buffer "*gossip: claude*"))
+    (ut-misses "Docs" gossip-ui--home-name)))
+
+(ert-deftest ut-labels-and-colours-are-given-at-point ()
+  (ut-with
+    (ut-agents :label "Handbook" :colour "teal")
+    (goto-char (point-min))
+    (search-forward "Handbook")
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (prompt &optional initial &rest _)
+                 (should (string-match-p "claude" prompt))
+                 (should (equal initial "Handbook"))
+                 "Docs")))
+      (ut-type "l"))
+    (should (equal (nth 1 (ut-take 'look/set)) '(:ids ["me/claude"] :label "Docs")))
+    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "pink")))
+      (ut-type "c"))
+    (should (equal (nth 1 (ut-take 'look/set)) '(:ids ["me/claude"] :colour "pink")))
+    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "automatic")))
+      (ut-type "c"))
+    (should (equal (nth 1 (ut-take 'look/set)) '(:ids ["me/claude"] :colour "")))
+    ;; The chosen colour, and otherwise always the same one.
+    (should (member (gossip-ui--tint "me/claude") '("#79d2d6" "#0b6f76")))
+    (let ((other (gossip-ui--tint "sam")))
+      (ut-agents)
+      (should (equal other (gossip-ui--tint "sam"))))))
+
+(ert-deftest ut-what-was-held-back-says-so ()
+  (ut-with
+    (ut-agents)
+    (ut-open "me/claude" (append (ut-msg "1" "sam/rev" "psst") '(:to "me/claude" :to-name "claude" :held t)))
+    (ut-sees "psst")
+    (ut-sees "Held back: claude talks only to others in its group")))

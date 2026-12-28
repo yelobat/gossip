@@ -304,8 +304,9 @@ your agents and other apps use the same one."
   gossip--node-id)
 
 (defun gossip-contacts ()
-  "Return the contact list as a list of plists."
-  (append (gossip--request 'contact/list) nil))
+  "Return the contact list as a list of plists.
+Whoever has a label goes by it; `:real' is then their own name."
+  (mapcar #'gossip-ui--labelled (gossip--request 'contact/list)))
 
 (defun gossip-my-ticket ()
   "Return (and show) an invite ticket for this node."
@@ -448,7 +449,7 @@ What your agents hear is shown with them, and otherwise left to them."
       (gossip-ui--arrived msg)
       (gossip-ui--refresh)
       (unless (or (not yours) (seq-some #'gossip-ui--shown-chat-p (gossip-ui--pages msg)))
-        (message "gossip: %s: %s" (gossip-ui--line (plist-get msg :from-name))
+        (message "gossip: %s: %s" (gossip-ui--called (plist-get msg :from) (plist-get msg :from-name))
                  (gossip-ui--said kind (plist-get msg :body)))))
      ((not yours))
      (handler (funcall handler msg))
@@ -462,7 +463,8 @@ What your agents hear is shown with them, and otherwise left to them."
   "Whom one can choose, as an alist of what to call them to their plists.
 WHICH says of each whether it is one, if not everybody."
   (mapcar (lambda (c)
-            (let ((notes (delq nil (list (cond ((gossip-ui--own-p c) "your agent")
+            (let ((notes (delq nil (list (plist-get c :real)
+                                         (cond ((gossip-ui--own-p c) "your agent")
                                                ((gossip-ui--agent-p c) "agent"))
                                          (cond ((eq (plist-get c :online) t) nil)
                                                ((gossip-ui--agent-p c) "not running")
@@ -875,7 +877,9 @@ agent of yours that isn't running can be forgotten too, until it runs again."
     ("x" "remove" gossip-remove-contact)
     ("l" "list with presence" gossip-list-contacts)
     ("F" "browse files exchanged" gossip-files)
-    ("T" "outgoing transfers" gossip-transfers)]
+    ("T" "outgoing transfers" gossip-transfers)
+    ("L" "give a label" gossip-label)
+    ("C" "choose a colour" gossip-colour)]
    ["Talk"
     ("h" "home" gossip)
     ("c" "chat" gossip-chat)
