@@ -379,7 +379,8 @@ fn commands_complete_and_the_old_ones_still_work() {
     d.typed("/tra");
     d.sees("files on their way");
     d.key(KeyCode::Enter, NONE);
-    assert!(matches!(d.app.over, Some(Over::Page { .. })), "/tra + Enter runs /transfers");
+    assert!(d.app.files().is_some(), "/tra + Enter runs /transfers");
+    d.key(KeyCode::Esc, NONE);
     assert_eq!(d.app.draft().text, "");
     d.key(KeyCode::Esc, NONE);
     d.enter("/to sam");
@@ -400,7 +401,7 @@ fn commands_complete_and_the_old_ones_still_work() {
     d.enter(" /etc is a folder");
     assert_eq!(d.take("msg/send").unwrap().1["body"], "/etc is a folder");
     d.enter("/quit");
-    assert_eq!(d.other, [Effect::Quit]);
+    assert_eq!(d.other.last(), Some(&Effect::Quit));
 }
 
 #[test]
@@ -526,7 +527,7 @@ fn every_screen_fits_every_window() {
     d.note("transfer/update", json!({"id": "t", "to": id, "to-name": id, "name": "名前.tar", "size": 0, "sent": 9, "state": "sending"}));
     let draft = "日本語 text\nand more ".repeat(6);
     type Prepare = fn(&mut Desk);
-    let screens: [Prepare; 15] = [
+    let screens: [Prepare; 19] = [
         |_| {},
         |d| d.key(KeyCode::Char('k'), CTRL),
         |d| d.key(KeyCode::Char('o'), CTRL),
@@ -566,6 +567,31 @@ fn every_screen_fits_every_window() {
         |d| {
             d.key(KeyCode::Esc, NONE);
             d.key(KeyCode::F(9), NONE);
+        },
+        |d| {
+            (0..4).for_each(|_| d.key(KeyCode::Esc, NONE));
+            d.app.everyone = None;
+            d.key(KeyCode::F(6), NONE);
+            d.key(KeyCode::F(6), NONE);
+            let odd = "日本語のとても長い名前です、本当に長い (3 files)";
+            d.asked.retain(|a| a.1 != "file/recent");
+            d.go(Event::Reply(Tag::Files, Ok(json!([
+                file("k1", "sam", true, odd, "sending", json!({"so-far": 9, "size": 0})), file("k2", "mira", false, odd, "arriving", json!({"so-far": 1u64 << 60, "size": 3})),
+                file("k4", "sam/rev", false, "x.tar.gz", "asked", json!({"offer-id": "f1"})), file("k3", "nobody", true, "", "no such state", json!({}))]))));
+            d.key(KeyCode::Esc, NONE);
+        },
+        |d| d.key(KeyCode::Enter, NONE),
+        |d| {
+            d.key(KeyCode::Esc, NONE);
+            d.key(KeyCode::Char('a'), NONE);
+            d.key(KeyCode::Char('s'), NONE);
+        },
+        |d| {
+            d.key(KeyCode::Esc, NONE);
+            (0..5).for_each(|_| d.key(KeyCode::Up, NONE));
+            d.key(KeyCode::Down, NONE);
+            d.key(KeyCode::Enter, NONE);
+            d.go(Event::Reply(Tag::Inside("k4".into()), Ok(json!({"files": 1, "first": [{"name": "日本語".repeat(40), "size": 1}]}))));
         },
     ];
     for (i, prepare) in screens.iter().enumerate() {
@@ -865,7 +891,7 @@ fn everyone_can_be_seen_at_once() {
         d.enter(way);
         d.sees("Elsewhere");
         assert_eq!(d.app.draft().text, "");
-        d.key(KeyCode::F(6), NONE);
+        d.key(KeyCode::Esc, NONE);
         d.sees("Message claude");
     }
     d.key(KeyCode::Char('k'), CTRL);
@@ -1177,6 +1203,392 @@ fn an_older_gossipd_says_that_it_cannot_arrange_anyone() {
         d.go(Event::Reply(tag, Err(format!("unknown method {method}"))));
         d.sees("unknown method");
         d.app.now += 60.0;
+    }
+}
+
+// ---- files between devices
+
+fn file(key: &str, with: &str, mine: bool, name: &str, state: &str, more: Value) -> Value {
+    let (from, to) = if mine { ("me", with) } else { (with, "me") };
+    let mut f = json!({"id": key, "key": key, "from": from, "from-name": from, "to": to, "to-name": to, "kind": "file", "body": name,
+                       "ts": NOON - 60.0, "mine": mine, "state": state, "package": name.ends_with(".tar.gz"), "size": 40_000_000});
+    if mine {
+        f["transfer-id"] = json!(format!("t-{key}"));
+    }
+    more.as_object().unwrap().iter().for_each(|(k, v)| f[k] = v.clone());
+    f
+}
+
+/// Mira gets a package, sam (away) waits for one, mira's photos arrive.
+fn files() -> Desk {
+    let mut d = everyone();
+    d.app.people.as_mut().unwrap().iter_mut().filter(|p| p.id == "sam").for_each(|p| p.online = false);
+    d.key(KeyCode::F(6), NONE);
+    d.answer("file/recent", json!([
+        file("k0", "mira", false, "notes.txt", "here", json!({"paths": ["/home/ann/Downloads/notes.txt"], "size": 300})),
+        file("k1", "sam", true, "release.tar.gz", "waiting", json!({"so-far": 0})),
+        file("k2", "mira", false, "photos/ (214 files)", "arriving", json!({"so-far": 10_000_000, "from": "mira/bot", "from-name": "mira/bot"})),
+        file("k3", "mira", true, "release.tar.gz", "sending", json!({"so-far": 20_000_000})),
+    ]));
+    d
+}
+
+#[test]
+fn files_have_a_page_beside_the_messages() {
+    let mut d = files();
+    for what in ["Messages", " Files ", "release.tar.gz", "package", "photos", "folder, 214 files, by bot", "50%", "25%", "starts when sam is online", "✓ saved in", "F6 messages"] {
+        d.sees(what);
+    }
+    // Devices only: agents are not where files go.
+    let who: Vec<&str> = d.app.everyone.as_ref().unwrap().tank.blobs.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(who, ["me", "mira", "sam"]);
+    // The newest is on top.
+    let s = d.screen();
+    assert!(s.find("photos") < s.find("starts when") && s.find("50%") < s.find("photos"), "{s}");
+    d.note("transfer/update", json!({"id": "t-k3", "state": "sending", "sent": 30_000_000, "size": 40_000_000}));
+    d.sees("75%");
+    assert!(d.take("file/recent").is_none(), "asked again for what is known");
+    d.note("transfer/arriving", json!({"key": "k2", "state": "arriving", "so-far": 24_000_000, "size": 40_000_000}));
+    d.sees("60%");
+    // Whatever else happens to a file is looked up, once at a time.
+    d.note("transfer/update", json!({"id": "t-k3", "state": "done", "sent": 40_000_000, "size": 40_000_000}));
+    d.note("file/received", json!({"from": "mira", "name": "photos", "path": "/x/photos"}));
+    let (tag, _) = d.take("file/recent").unwrap();
+    assert!(d.take("file/recent").is_none());
+    d.go(Event::Reply(tag, Ok(json!([]))));
+    assert!(d.take("file/recent").is_some(), "what came meanwhile is missed");
+    d.key(KeyCode::F(6), NONE);
+    d.misses("release.tar.gz");
+    assert!(d.app.everyone.is_some());
+    d.key(KeyCode::Esc, NONE);
+    assert!(d.app.everyone.is_none());
+}
+
+#[test]
+fn a_file_can_be_paused_and_stopped() {
+    let mut d = files();
+    let id = |d: &mut Desk, method: &str| d.take(method).map(|(_, p)| p["id"].clone());
+    d.key(KeyCode::Char('p'), NONE);
+    assert_eq!(id(&mut d, "transfer/pause"), Some(json!("t-k3")));
+    d.note("transfer/update", json!({"id": "t-k3", "state": "paused", "sent": 20_000_000, "size": 40_000_000}));
+    d.sees("paused");
+    d.key(KeyCode::Char('p'), NONE);
+    assert_eq!(id(&mut d, "transfer/resume"), Some(json!("t-k3")));
+    // Mira's is mira's to stop.
+    d.key(KeyCode::Down, NONE);
+    for key in ['p', 'x'] {
+        d.key(KeyCode::Char(key), NONE);
+        d.sees("mira/bot sends it");
+        d.app.toast = None;
+    }
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Char('x'), NONE);
+    assert_eq!(id(&mut d, "transfer/stop"), Some(json!("t-k1")));
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Char('x'), NONE);
+    d.sees("notes.txt is here already");
+    assert!(["pause", "resume", "stop"].iter().all(|m| d.take(&format!("transfer/{m}")).is_none()));
+}
+
+#[test]
+fn a_folder_is_packed_and_sent_to_several() {
+    let base = std::env::temp_dir().join(format!("gossip-form-{}", std::process::id()));
+    std::fs::create_dir_all(base.join("release")).unwrap();
+    let path = base.join("release").display().to_string();
+    let mut d = files();
+    d.key(KeyCode::Char('s'), NONE);
+    d.sees("Choose who it is for first");
+    d.key(KeyCode::Char('a'), NONE);
+    d.key(KeyCode::Char('s'), NONE);
+    d.sees("Send to mira and sam");
+    let whole = |d: &mut Desk| {
+        d.key(KeyCode::Char('u'), CTRL);
+        d.typed(&path);
+    };
+    d.key(KeyCode::Char('u'), CTRL);
+    d.typed("/no/such/thing");
+    d.key(KeyCode::Enter, NONE);
+    d.sees("There is no such file or folder");
+    whole(&mut d);
+    d.key(KeyCode::Down, NONE);
+    let (tag, asked) = d.take("file/look").unwrap();
+    assert_eq!(asked, json!({"path": path}));
+    d.go(Event::Reply(tag, Ok(json!({"name": "release", "files": 9310, "size": 1_200_000_000, "kept": {"files": 412, "size": 41_000_000}}))));
+    // As a package, without what .gitignore names, unless told otherwise.
+    for what in ["9310 files, 1.2 GB", "● one package", "✓ ignored files"] {
+        d.sees(what);
+    }
+    d.key(KeyCode::Char(' '), NONE);
+    d.sees("● a folder");
+    d.misses("ignored files");
+    d.key(KeyCode::Char(' '), NONE);
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Char(' '), NONE);
+    d.sees("· ignored files");
+    d.key(KeyCode::Char(' '), NONE);
+    d.key(KeyCode::Down, NONE);
+    d.typed("Run it and tell me");
+    d.key(KeyCode::Enter, NONE);
+    let (tag, asked) = d.take("file/pack").unwrap();
+    assert_eq!(asked, json!({"path": path, "ignored": true}));
+    d.note("file/packing", json!({"path": path, "read": 20_500_000}));
+    d.sees("50%");
+    // A second Enter packs nothing twice.
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.take("file/pack").is_none());
+    d.go(Event::Reply(tag, Ok(json!({"path": "/p/release.tar.gz", "files": 412, "size": 38_000_000}))));
+    let sent: Vec<Value> = std::iter::from_fn(|| d.take("blob/send")).map(|(_, p)| p).collect();
+    assert_eq!(sent, [json!({"to": "mira", "path": "/p/release.tar.gz"}), json!({"to": "sam", "path": "/p/release.tar.gz"})]);
+    assert_eq!(told(&mut d).into_iter().map(|(_, to, text)| (to, text)).collect::<Vec<_>>(), [("mira".to_string(), "Run it and tell me".to_string()), ("sam".into(), "Run it and tell me".into())]);
+    d.misses("Send to");
+
+    // As it is; and what is given up while it is being packed is not sent.
+    on(&mut d, "mira");
+    d.key(KeyCode::Char('s'), NONE);
+    whole(&mut d);
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Char(' '), NONE);
+    d.key(KeyCode::Enter, NONE);
+    assert_eq!(d.take("blob/send").unwrap().1, json!({"to": "mira", "path": path}));
+    d.key(KeyCode::Char('s'), NONE);
+    whole(&mut d);
+    d.key(KeyCode::Enter, NONE);
+    let (tag, _) = d.take("file/pack").unwrap();
+    d.key(KeyCode::Esc, NONE);
+    d.go(Event::Reply(tag, Ok(json!({"path": "/p/release.tar.gz", "files": 412, "size": 38_000_000}))));
+    assert!(d.take("blob/send").is_none());
+    // The same folder once more, packed in another way: what was given up
+    // may be done first, and is not what is sent.
+    d.key(KeyCode::Char('s'), NONE);
+    whole(&mut d);
+    d.key(KeyCode::Enter, NONE);
+    let (old, _) = d.take("file/pack").unwrap();
+    d.key(KeyCode::Esc, NONE);
+    d.key(KeyCode::Char('s'), NONE);
+    whole(&mut d);
+    // Losing the connection to gossipd doesn't lose the form.
+    d.go(Event::Lost);
+    d.go(Event::Linked);
+    d.sees("Send to");
+    d.key(KeyCode::Enter, NONE);
+    let (new, _) = d.take("file/pack").unwrap();
+    d.go(Event::Reply(old, Ok(json!({"path": "/p/1/release.tar.gz"}))));
+    assert!(d.take("blob/send").is_none());
+    d.go(Event::Reply(new, Ok(json!({"path": "/p/2/release.tar.gz"}))));
+    assert_eq!(d.take("blob/send").unwrap().1, json!({"to": "mira", "path": "/p/2/release.tar.gz"}));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// For a device, whether it has sent something or not; and it can be undone.
+#[test]
+fn unpacking_without_being_asked_is_turned_on_and_off() {
+    let mut d = files();
+    d.key(KeyCode::F(5), NONE); // whom the picked one goes to
+    assert_eq!(d.take("contact/setUnpack").unwrap().1, json!({"id": "mira", "on": true}));
+    d.app.act(crate::app::Action::Choose(vec!["sam".into()]));
+    d.key(KeyCode::F(5), NONE);
+    assert_eq!(d.take("contact/setUnpack").unwrap().1, json!({"id": "sam", "on": true}));
+    d.app.people.as_mut().unwrap().iter_mut().filter(|p| p.id == "sam").for_each(|p| p.unpacks = true);
+    d.sees("its packages are unpacked");
+    d.key(KeyCode::F(5), NONE);
+    assert_eq!(d.take("contact/setUnpack").unwrap().1, json!({"id": "sam", "on": false}));
+}
+
+/// `x` is for good, so what it stops never changes under the cursor.
+#[test]
+fn the_cursor_stays_on_a_file_when_another_comes() {
+    let mut d = files();
+    d.note("msg/received", json!({"id": "k9", "key": "k9", "from": "sam", "from-name": "sam", "to": "me", "to-name": "You", "kind": "file", "body": "new.txt", "ts": NOON}));
+    d.answer("file/recent", json!([file("k3", "mira", true, "release.tar.gz", "sending", json!({"so-far": 20_000_000})), file("k9", "me", true, "new.txt", "sending", json!({}))]));
+    d.key(KeyCode::Char('x'), NONE);
+    assert_eq!(d.take("transfer/stop").unwrap().1, json!({"id": "t-k3"}));
+    // Whoever is removed takes their files along.
+    d.note("contact/changed", json!({"id": "mira"}));
+    assert!(d.take("file/recent").is_some());
+}
+
+#[test]
+fn what_went_wrong_with_a_file_is_said() {
+    let mut d = files();
+    let list = json!([
+        file("k5", "mira", false, "release.tar.gz", "here", json!({"paths": ["/d/release"], "unpacked": true, "left-out": ["a.so: it leads out of the package, or nowhere", "b: x", "c: y"]})),
+        file("k6", "mira", false, "whole.tar.gz", "here", json!({"paths": ["/d/whole.tar.gz"], "unpacked": false})),
+        file("k7", "mira", false, "lost.tar.gz", "missing", json!({})),
+        file("k8", "mira", true, "sent.tar.gz", "done", json!({}))]);
+    d.note("file/received", json!({"from": "mira", "from-name": "mira", "name": "release.tar.gz", "path": "/d/release", "unpacked": true, "left-out": ["a", "b", "c"]}));
+    d.sees("3 things in it were left out");
+    d.answer("file/recent", list);
+    for what in ["✓ unpacked, 3 left out, in /d", "not saved"] {
+        d.sees(what);
+    }
+    (0..3).for_each(|_| d.key(KeyCode::Down, NONE));
+    d.key(KeyCode::Enter, NONE);
+    d.sees("a.so: it leads out");
+    assert!(d.take("file/inside").is_none(), "it is unpacked");
+    d.key(KeyCode::Esc, NONE);
+    // One that was saved is looked into where it is; what gossip has no more, not at all.
+    d.key(KeyCode::Up, NONE);
+    d.key(KeyCode::Enter, NONE);
+    let (tag, p) = d.take("file/inside").unwrap();
+    assert_eq!(p, json!({"path": "/d/whole.tar.gz"}));
+    d.go(Event::Reply(tag, Err("it is broken".into())));
+    d.sees("Cannot look inside: it is broken");
+    d.key(KeyCode::Esc, NONE);
+    (0..2).for_each(|_| d.key(KeyCode::Up, NONE));
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.take("file/inside").is_none());
+}
+
+#[test]
+fn an_offer_shows_what_is_inside_before_anything_is_saved() {
+    let mut d = files();
+    let asked = || json!([file("k9", "mira", false, "release.tar.gz", "asked", json!({"offer-id": "f9"}))]);
+    let offer = |d: &mut Desk| {
+        d.note("file/incoming", json!({"id": "f9", "from": "mira", "from-name": "mira", "name": "release.tar.gz", "size": 38_000_000}));
+        d.answer("file/recent", asked());
+        d.answer("file/inside", json!({"files": 412, "size": 41_000_000, "programs": 2, "links": 1, "top": "release",
+            "first": [{"name": "bin/gossipd", "size": 21_000_000, "program": true, "to": null}, {"name": "lib/current.so", "size": 0, "program": false, "to": "libcore.so"},
+                      {"name": "\u{1b}[2Jevil\nname", "size": 1, "program": false, "to": null}]}));
+    };
+    offer(&mut d);
+    for what in ["mira wants to send you something", "412 files, 2 of them programs, 1 link", "bin/gossipd", "21.0 MB, program", "→ libcore.so", "and 409 more", "inside release/", "F3 save and unpack", "F4 decline", "F5 always unpack"] {
+        d.sees(what);
+    }
+    d.key(KeyCode::F(3), NONE);
+    assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "f9", "accept": true, "unpack": true}));
+    // The next one comes right away: the same key, pressed twice, is not for it.
+    offer(&mut d);
+    d.key(KeyCode::F(3), NONE);
+    assert!(d.take("file/respond").is_none());
+    d.app.now += 1.0;
+    d.key(KeyCode::F(2), NONE);
+    assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "f9", "accept": true, "unpack": false}));
+    d.app.now += 1.0;
+    offer(&mut d);
+    d.key(KeyCode::F(4), NONE);
+    assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "f9", "accept": false, "unpack": false}));
+    // From now on without asking: for the device, and this one, too.
+    d.app.now += 1.0;
+    offer(&mut d);
+    d.key(KeyCode::F(5), NONE);
+    let (tag, p) = d.take("contact/setUnpack").unwrap();
+    assert_eq!(p, json!({"id": "mira", "on": true}));
+    assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "f9", "accept": true, "unpack": true}));
+    d.go(Event::Reply(tag, Ok(json!({"ok": true}))));
+    d.sees("Packages from mira are unpacked without asking");
+    // It can wait, too; Enter brings it back.
+    d.app.now += 1.0;
+    offer(&mut d);
+    d.key(KeyCode::Esc, NONE);
+    d.misses("wants to send you");
+    d.sees("waits for your answer");
+    d.key(KeyCode::Enter, NONE);
+    d.sees("wants to send you");
+}
+
+#[test]
+fn one_file_can_be_looked_at_closely() {
+    let mut d = files();
+    d.key(KeyCode::Enter, NONE);
+    assert_eq!(d.take("file/inside").unwrap().1, json!({"id": "t-k3"}));
+    for what in ["release.tar.gz → mira", "50%", "of 40.0 MB", "Way", "direct", "Sent by", "you, "] {
+        d.sees(what);
+    }
+    for i in 1..=8 {
+        d.app.now += 0.5;
+        d.note("transfer/update", json!({"id": "t-k3", "state": "sending", "sent": 20_000_000 + i * 1_000_000, "size": 40_000_000}));
+    }
+    d.sees("2.0 MB/s, 6 s");
+    d.sees("▇");
+    d.key(KeyCode::Esc, NONE);
+    d.sees("photos");
+    // Where it was saved can be opened.
+    (0..3).for_each(|_| d.key(KeyCode::Down, NONE));
+    d.key(KeyCode::Char('o'), NONE);
+    assert_eq!(d.other.pop(), Some(Effect::Show("/home/ann/Downloads/notes.txt".into())));
+}
+
+#[test]
+fn only_what_can_be_done_to_a_file_is_offered() {
+    let mut d = files();
+    d.sees("p pause   x stop");
+    d.note("transfer/update", json!({"id": "t-k3", "state": "paused", "sent": 20_000_000, "size": 40_000_000}));
+    d.sees("p go on   x stop");
+    d.key(KeyCode::Enter, NONE);
+    d.misses("open where it is");
+    d.key(KeyCode::Esc, NONE);
+    d.key(KeyCode::Down, NONE); // photos, which mira sends
+    (d.misses("p pause"), d.misses("x stop"));
+    // An unpacked package has no size, and what is inside is counted once.
+    d.note("file/received", json!({"from": "mira", "from-name": "mira", "name": "release.tar.gz", "path": "/d/release"}));
+    d.answer("file/recent", json!([file("k5", "mira", false, "release.tar.gz", "here", json!({"paths": ["/d/release"], "unpacked": true, "size": null, "offer-id": "f1"}))]));
+    d.key(KeyCode::Enter, NONE);
+    d.answer("file/inside", json!({"files": 2, "size": 9, "programs": 0, "links": 1, "top": "release",
+        "first": [{"name": "a.so", "size": 0, "program": false, "to": "b.so"}, {"name": "b.so", "size": 9, "program": false, "to": null}]}));
+    d.sees("100%");
+    d.sees("o open where it is");
+    for no in ["0 B", "more", "p pause", "x stop"] {
+        d.misses(no);
+    }
+}
+
+#[test]
+fn the_other_side_of_the_page_is_a_click_away() {
+    let mut d = files();
+    let click = |d: &mut Desk, x| d.go(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x, row: 1, modifiers: NONE }));
+    click(&mut d, 32);
+    d.sees("release.tar.gz");
+    click(&mut d, 22);
+    d.misses("release.tar.gz");
+    click(&mut d, 32);
+    d.answer("file/recent", json!([file("k1", "sam/rev", true, "a.txt", "waiting", json!({}))]));
+    // Theirs is too old for what goes to agents.
+    d.app.people.as_mut().unwrap().iter_mut().filter(|p| p.id == "sam").for_each(|p| p.outdated = true);
+    d.sees("starts when sam has updated gossip");
+    d.key(KeyCode::Esc, NONE);
+    d.key(KeyCode::Char('k'), CTRL);
+    d.enter("files, sent");
+    assert!(d.app.files().is_some());
+}
+
+/// Pieces travel while something is on its way, and only then.
+#[test]
+fn files_move_only_while_one_is_on_its_way() {
+    let mut d = files();
+    (d.app.still, d.app.now) = (false, 60.0);
+    d.go(Event::Tick);
+    for _ in 0..600 {
+        d.app.now += 0.05;
+        d.go(Event::Tick);
+    }
+    let (one, wait) = (d.screen(), d.app.next_frame().unwrap());
+    assert!(wait <= 0.1, "{wait}");
+    d.app.now += 0.3;
+    assert_ne!(one, d.screen());
+    d.note("transfer/update", json!({"id": "t-k3", "state": "paused", "sent": 20_000_000, "size": 40_000_000}));
+    d.note("transfer/arriving", json!({"key": "k2", "state": "waiting", "so-far": 24_000_000, "size": 40_000_000}));
+    for _ in 0..200 {
+        d.app.now += 0.05;
+        d.go(Event::Tick);
+    }
+    assert!(d.app.next_frame().is_none_or(|w| w > 0.5), "{:?}", d.app.next_frame());
+}
+
+/// Both ways at once: each keeps to its side, so that both can be seen.
+#[test]
+fn what_goes_and_what_comes_pass_side_by_side() {
+    let mut d = files();
+    (d.app.still, d.app.now) = (false, 60.0);
+    d.go(Event::Tick);
+    for _ in 0..40 {
+        d.app.now += 0.05;
+        d.go(Event::Tick);
+        let all = crate::ui::everyone::under_way(&d.app, d.app.everyone.as_ref().unwrap());
+        let of = |id: &str| all.iter().filter(|p| p.0 == id).map(|p| p.1).collect::<Vec<_>>();
+        // One of ours waits for sam.
+        let (out, back) = (of("me"), of("mira"));
+        assert_eq!((out.len(), back.len()), (6, 5));
+        assert!(out.iter().all(|a| back.iter().all(|b| (a.0 - b.0).abs() >= 2.0 || (a.1 - b.1).abs() >= 2.0)), "{out:?} {back:?}");
     }
 }
 

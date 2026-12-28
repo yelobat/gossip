@@ -46,6 +46,8 @@ pub struct Everyone {
     pub recent: Vec<Msg>,
     /// How many there was no room for.
     pub more: usize,
+    /// Shows files instead of messages.
+    pub files: Option<Files>,
     pub opened: f64,
     /// The message whose words are shown, and since when.
     pub words: Option<(String, f64)>,
@@ -90,6 +92,9 @@ impl Everyone {
     }
 
     fn touch(&mut self, m: &Msg, now: f64) {
+        if self.files.is_some() {
+            return;
+        }
         let told = if m.mine { self.told.remove(&m.to) } else { None };
         let place = told.filter(|(_, at)| now - at < TALK).map(|(place, _)| place);
         self.touches.push((m.from.clone(), m.to.clone(), place));
@@ -160,6 +165,12 @@ impl App {
             said.insert(&m.from, m.ts);
             said.insert(&m.to, m.ts);
         }
+        // Files go from device to device, whoever sends them.
+        if let Some(f) = &e.files {
+            all.retain(|p| p.agent.is_none());
+            said.clear();
+            said.extend(f.list.iter().rev().map(|f| (f.with.as_str(), if f.moving() { f64::MAX / 1e4 } else { f.ts })));
+        }
         let ts = |p: &Person| p.last.as_ref().map_or(0.0, |l| l.ts).max(said.get(p.id.as_str()).copied().unwrap_or(0.0));
         let chosen = |p: &Person| e.tank.chosen.contains(&p.id);
         all.sort_by_cached_key(|p| (!chosen(p), !p.online, std::cmp::Reverse((ts(p) * 1000.0) as i64), p.id.clone()));
@@ -212,6 +223,9 @@ impl App {
     pub(super) fn key_everyone(&mut self, k: KeyEvent) {
         let now = self.now;
         let me = self.me.clone();
+        if self.files().is_some() && self.key_files(k) {
+            return;
+        }
         if let KeyCode::F(n @ 7..=9) = k.code {
             return self.arrange(['g', 'l', 'c'][n as usize - 7]);
         }
@@ -256,6 +270,9 @@ impl App {
     }
 
     pub(super) fn paste_everyone(&mut self, p: &str) {
+        if self.files().is_some() {
+            return self.paste_files(p);
+        }
         let Some(e) = &mut self.everyone else { return };
         if e.tank.chosen.is_empty() {
             return self.say("Choose who it is for first");
@@ -313,24 +330,34 @@ impl App {
                 let code = match ui::key_at(self, m.column) {
                     Some("Enter") => KeyCode::Enter,
                     Some("Esc") => KeyCode::Esc,
+                    Some("Tab") => KeyCode::Tab,
+                    Some("Space") => KeyCode::Char(' '),
                     Some(f) if f.len() == 2 => KeyCode::F(f.as_bytes()[1] - b'0'),
                     Some(c) if c.len() == 1 => KeyCode::Char(c.as_bytes()[0] as char),
                     _ => return,
                 };
                 return self.key(KeyEvent::new(code, KeyModifiers::NONE));
             }
+            if ui::tab_at(self, m.column, m.row) {
+                return self.turn_page();
+            }
             if let Some(name) = ui::group_at(self, m.column, m.row) {
                 let all = self.groups.iter().find(|g| g.name == name).map_or(Vec::new(), |g| g.members.clone());
                 return self.choose(all);
             }
         }
+        let row = ui::file_at(self, m.column, m.row);
         let Some(e) = &mut self.everyone else { return };
+        let files = e.files.is_some();
+        if let (Some(f), Some(row), MouseEventKind::Down(MouseButton::Left)) = (&mut e.files, row, m.kind) {
+            f.pick = row;
+        }
         let p = (m.column as f32 + 0.5 - area.x as f32, (m.row as f32 + 0.5 - area.y as f32) * 2.0);
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 e.grab_nothing(now);
                 if !area.contains((m.column, m.row).into()) {
-                    e.writing = m.row >= area.bottom() && !e.tank.chosen.is_empty();
+                    e.writing = !files && m.row >= area.bottom() && !e.tank.chosen.is_empty();
                     return;
                 }
                 match e.tank.under(p.0, p.1).map(|b| b.id.clone()) {
@@ -364,7 +391,7 @@ impl App {
                         let mut inside = if ring.len() > 2 { e.tank.within(&ring) } else { Vec::new() };
                         inside.retain(|id| *id != me);
                         // A slip of the hand costs nothing: the words stay.
-                        e.writing = !inside.is_empty();
+                        e.writing = !files && !inside.is_empty();
                         e.tank.choose(inside, now);
                     }
                     Hand::On { id, moved: false, .. } if id != me => {
@@ -373,7 +400,7 @@ impl App {
                             return self.open(&id);
                         }
                         e.tank.toggle(&id, now);
-                        e.writing = !e.tank.chosen.is_empty();
+                        e.writing = !files && !e.tank.chosen.is_empty();
                         e.at = Some(id.clone());
                         e.clicked = Some((id, now));
                     }

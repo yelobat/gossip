@@ -167,6 +167,7 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
                         let copied = copy(&what);
                         tx.send(Msg::App(Event::Copied(copied))).ok();
                     }
+                    Effect::Show(path) => show(&path),
                     Effect::Ask { slow: true, .. } => {
                         if let Some((client, _)) = &link {
                             let (client, tx) = (client.clone(), tx.clone());
@@ -310,6 +311,18 @@ fn reach(args: &Args) -> Result<(Client, Receiver<Notification>, Value), String>
     })?;
     let init = client.request("init", args.init_params())?;
     Ok((client, notes, init))
+}
+
+/// Open the folder that has `path` in it, in the system's file manager. macOS
+/// is asked to point at it: to open a folder there can mean to run it.
+fn show(path: &str) {
+    let folder = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(path));
+    let mut c = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" });
+    if cfg!(target_os = "macos") { c.args(["-R", path]) } else { c.arg(folder) };
+    let started = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if let Ok(mut child) = started {
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 /// Put `what` on the clipboard. `None` if only the terminal was asked, which

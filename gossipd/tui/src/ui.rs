@@ -1,6 +1,7 @@
 //! Draws what the app knows. Reads the state, changes nothing.
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
+use gossip_client::serde_json::Value;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -12,8 +13,10 @@ use crate::edit::Edit;
 use crate::theme::Theme;
 use crate::{logo, paths, plain, text};
 
-mod everyone;
-pub use everyone::{group_at, tank_area};
+pub mod everyone;
+mod files;
+pub use everyone::{group_at, tab_at, tank_area};
+pub use files::file_at;
 
 // ---- time in words
 
@@ -336,11 +339,10 @@ fn outdated<'a>(app: &'a App, from: &str, to: &str) -> Option<&'a str> {
 }
 
 /// When a file that waits will be sent.
-fn starts(app: &App, f: &Transfer) -> String {
-    let from = if f.by.is_empty() { "" } else { "/" };
-    match outdated(app, from, &f.to) {
+fn starts(app: &App, from: &str, to: &str, name: &str) -> String {
+    match outdated(app, from, to) {
         Some(name) => format!("starts when {name} has updated gossip"),
-        None => format!("starts when {} is online", app.called(&f.to, &f.to_name)),
+        None => format!("starts when {name} is online"),
     }
 }
 
@@ -705,7 +707,7 @@ fn transfer(app: &App, pen: &mut Pen, f: &Transfer, r: Rect) {
         ("done", _) => text::size(f.size),
         ("sending", Some(s)) => format!("{} of {}, {}/s", text::size(f.sent), text::size(f.size), text::size(s)),
         ("sending", None) => format!("{} of {}", text::size(f.sent), text::size(f.size)),
-        ("waiting", _) => starts(app, f),
+        ("waiting", _) => starts(app, if f.by.is_empty() { "" } else { "/" }, &f.to, app.called(&f.to, &f.to_name)),
         _ => text::size(f.size),
     };
     pen.put(r.x, r.y + 2, &detail, t.dim(), r.width);
@@ -952,11 +954,21 @@ fn toast(app: &App, pen: &mut Pen, under: Rect) {
 fn keys(app: &App) -> Vec<(u16, &'static str, &'static str)> {
     let list: &[(&str, &str)] = if !app.slashes().is_empty() {
         &[("↑ ↓", "choose"), ("Tab", "fill in"), ("Enter", "run")]
+    } else if let Some(f) = app.files() {
+        match (&f.form, f.offer(), &f.look) {
+            (Some(form), ..) if form.packing.is_some() => &[("Esc", "don't send it")],
+            (Some(form), ..) if form.folder() => &[("Tab", "next line"), ("Space", "change"), ("Enter", if form.package { "pack and send" } else { "send" }), ("Esc", "back")],
+            (Some(_), ..) => &[("Tab", "next line"), ("Enter", "send"), ("Esc", "back")],
+            (_, Some(o), _) if o.package => &[("F2", "save"), ("F3", "save and unpack"), ("F4", "decline"), ("F5", "always unpack"), ("Esc", "later")],
+            (_, Some(_), _) => &[("F2", "save"), ("F4", "decline"), ("Esc", "later")],
+            (_, _, Some(_)) => &[("o", "open where it is"), ("p", "pause"), ("x", "stop"), ("Esc", "back to all"), ("F1", "help")],
+            _ => &[("s", "send files"), ("Enter", "look inside"), ("p", "pause"), ("x", "stop"), ("F6", "messages"), ("← → Space", "choose"), ("F1", "help"), ("F5", "always unpack")],
+        }
     } else if let Some(e) = &app.everyone {
         match (e.writing, e.tank.chosen.is_empty()) {
             (true, _) => &[("Enter", "send to each"), ("F7", "group"), ("F8", "label"), ("F9", "colour"), ("Esc", "choose others"), ("F1", "help")],
             (_, false) => &[("Enter", "write"), ("← → Space", "choose"), ("g", "group"), ("l", "label"), ("c", "colour"), ("a", "all"), ("Esc", "let go"), ("F1", "help")],
-            _ => &[("← → Space", "choose"), ("Enter", "open"), ("g", "group"), ("l", "label"), ("c", "colour"), ("a", "all"), ("Esc", "back"), ("F1", "help")],
+            _ => &[("← → Space", "choose"), ("Enter", "open"), ("F6", "files"), ("g", "group"), ("l", "label"), ("c", "colour"), ("a", "all"), ("Esc", "back"), ("F1", "help")],
         }
     } else if app.offer().is_some() {
         &[("F2", "save"), ("F3", "save elsewhere"), ("F4", "decline"), ("Ctrl+K", "find"), ("F1", "help")]
@@ -970,7 +982,19 @@ fn keys(app: &App) -> Vec<(u16, &'static str, &'static str)> {
     let w = app.size.0;
     let mut x = if w >= 72 { 2 } else { 0 };
     let mut keys = Vec::new();
+    let file = app.files().map(|f| f.at_hand());
     for (key, what) in list {
+        let what = match (*key, file) {
+            ("p" | "x", Some(f)) if !f.is_some_and(|f| f.ours_to_stop()) => continue,
+            ("o", Some(f)) if !f.is_some_and(|f| !f.paths.is_empty() && !f.gone) => continue,
+            ("p", Some(Some(f))) if f.state == "paused" => &"go on",
+            ("F5", Some(_)) if app.files().is_some_and(|f| f.offer().is_none()) => match app.device() {
+                Some(p) if p.unpacks => &"don't unpack",
+                Some(_) => what,
+                None => continue,
+            },
+            _ => what,
+        };
         let end = x + (text::width(key) + 1 + what.len()) as u16;
         if end > w {
             break;
@@ -1240,27 +1264,6 @@ fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
                 rows.push(row([(&format!("{what:<20}"), t.accent()), (why, t.text())]));
             }
         }
-        Page::Transfers => {
-            rows.push(row([("Files you sent", t.strong())]));
-            if app.transfers.is_empty() {
-                rows.push(row([("None this week. Ctrl+O sends one.", t.dim())]));
-            }
-            let mut all: Vec<&Transfer> = app.transfers.iter().collect();
-            all.sort_by(|a, b| b.started.total_cmp(&a.started));
-            for f in all {
-                let (state, style) = match f.state.as_str() {
-                    "done" => ("sent".to_string(), t.online()),
-                    "failed" => (format!("not sent: {}", text::line(&f.error)), t.warn()),
-                    "waiting" => (starts(app, f), t.dim()),
-                    "sending" => (format!("{}%", (f.share() * 100.0) as u32), t.accent()),
-                    other => (text::line(other), t.dim()),
-                };
-                rows.push(blank());
-                rows.push(row([(&text::clip(&f.name, (width as usize).saturating_sub(12)), t.strong()), ("  ", t.text()), (&text::size(f.size), t.dim())]));
-                let by = if f.by.is_empty() { String::new() } else { format!("{} ", f.by) };
-                rows.push(row([(&format!("{by}to {}, {}  ", app.called(&f.to, &f.to_name), when(f.started, app.clock)), t.dim()), (&state, style)]));
-            }
-        }
         Page::Help => {
             rows.push(row([("Keys", t.strong())]));
             for (key, what) in KEYS {
@@ -1288,12 +1291,14 @@ const KEYS: &[(&str, &str)] = &[
     ("Tab", "go to the next one with something new"),
     ("Ctrl+K", "find anyone, or anything you can do"),
     ("F6", "everyone: who talks to whom, and telling several"),
+    ("F6 again", "files: how far they are, and sending more"),
     ("F7, F8, F9", "there: group those you chose, label, colour"),
     ("Alt+↑, Alt+↓", "the one above or below"),
     ("Enter", "send; Alt+Enter starts a new line"),
     ("↑ ↓ PgUp PgDn", "read back, or use the mouse wheel; Esc returns"),
     ("Ctrl+O", "send a file, or drop one on the window"),
     ("F2, F3, F4", "a file for you: save, save elsewhere, decline"),
+    ("F5", "with the files: unpack packages from this device, or not"),
     ("Ctrl+N", "add someone"),
     ("Ctrl+T", "show and copy your ticket"),
     ("Ctrl+Q", "close; agents that run keep their connection"),

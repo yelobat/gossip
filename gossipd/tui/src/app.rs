@@ -11,8 +11,10 @@ use crate::plain::{parse_command, pick_contact, Command};
 use crate::{paths, text, ui};
 
 mod everyone;
+mod files;
 mod groups;
 pub use everyone::{join, Everyone, WORDS};
+pub use files::{File, Files, Form, Line, MOMENTS};
 pub use groups::Group;
 
 /// How much of a conversation is loaded at first; scrolling up doubles it.
@@ -48,6 +50,8 @@ pub enum Effect {
     /// `slow` requests must not hold up the others.
     Ask { tag: Tag, method: &'static str, params: Value, slow: bool },
     Copy(String),
+    /// Show where a file is, in the system's file manager.
+    Show(String),
     /// Take the mouse from the terminal, or give it back.
     Mouse(bool),
     Quit,
@@ -61,6 +65,13 @@ pub enum Tag {
     Talk(String),
     Recent,
     Groups,
+    Files,
+    /// What is inside the file with this key.
+    Inside(String),
+    /// How much is in the folder at this path, and that it is packed.
+    About(String),
+    /// Which packing it was, as the same folder may be packed twice.
+    Packed(u64),
     Saved(String),
     Ticket,
     Added,
@@ -120,6 +131,8 @@ pub struct Person {
     pub turned_away: bool,
     /// Their gossip is too old for what agents write or get.
     pub outdated: bool,
+    /// Whether their packages are unpacked without asking.
+    pub unpacks: bool,
     pub files: String,
     /// `None` for a person.
     pub agent: Option<Agent>,
@@ -216,7 +229,6 @@ pub struct Transfer {
     pub sent: u64,
     pub state: String,
     pub error: String,
-    pub started: f64,
     /// Time and bytes when it began moving, for the speed.
     from: Option<(f64, u64)>,
     pub ended: Option<f64>,
@@ -279,7 +291,6 @@ impl What {
 pub enum Page {
     Help,
     Ticket,
-    Transfers,
     Agent,
 }
 
@@ -287,6 +298,8 @@ pub enum Page {
 pub enum Action {
     Open(String),
     Everyone,
+    /// The page of files.
+    Sent,
     Add,
     SendFile,
     Page(Page),
@@ -333,7 +346,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/file", "<path>", "send a file or folder"),
     ("/accept", "[folder]", "save the offered file"),
     ("/decline", "", "decline the offered file"),
-    ("/transfers", "", "files on their way"),
+    ("/transfers", "", "files on their way, and what came"),
     ("/files", "accept|reject|ask", "what to do with files from everyone"),
     ("/allow", "<name>", "save their files without asking"),
     ("/ask", "<name>", "ask about each of their files"),
@@ -370,6 +383,8 @@ pub fn words(kind: &str, body: &str) -> String {
 pub struct App {
     /// Seconds since the app started, for motion; and since 1970, for dates.
     pub now: f64,
+    /// How many folders were packed.
+    packs: u64,
     pub clock: f64,
     pub size: (u16, u16),
     pub me: String,
@@ -417,6 +432,7 @@ impl App {
     pub fn new(me: String) -> Self {
         App {
             now: 0.0,
+            packs: 0,
             clock: 0.0,
             size: (80, 24),
             me,
@@ -473,6 +489,10 @@ impl App {
             Event::Linked => {
                 if self.everyone.is_some() {
                     self.ask(Tag::Recent, "msg/recent", json!({"limit": 50}));
+                }
+                if let Some(f) = self.everyone.as_mut().and_then(|e| e.files.as_mut()) {
+                    f.start_again();
+                    self.ask_files();
                 }
                 self.linked = true;
                 self.stale = true;
@@ -538,7 +558,7 @@ impl App {
             && self.talk().is_some_and(|t| t.msgs.iter().rev().take(30).any(|m| m.mine && !m.delivered && m.failed.is_none()));
         let lingering = self.transfers.iter().filter_map(|t| t.ended).map(|e| e + LINGER - now);
         let ends = lingering.chain(self.toast.as_ref().map(|t| t.until - now)).filter(|d| *d > 0.0);
-        let agents = self.people.iter().flatten().filter(|p| p.agent.is_some() && !self.still && self.focused);
+        let agents = self.people.iter().flatten().filter(|p| p.agent.is_some() && !self.still && self.focused && self.files().is_none());
         let faces = agents.filter_map(|p| Some(self.face(p).1 - now).filter(|d| d.is_finite()));
         let next = ends.chain(faces).chain(self.everyone_changes()).fold(f64::INFINITY, f64::min) + 0.01;
         if self.still {
@@ -555,6 +575,9 @@ impl App {
             || self.talk().is_some_and(|t| t.msgs.last().is_some_and(|m| since(m.born, 0.6)));
         if moving {
             Some(FAST)
+        } else if self.files().is_some_and(|f| f.list.iter().any(File::moving)) {
+            // Pieces travel.
+            Some(next.min(0.08))
         } else if waiting || !self.linked || self.people.is_none() || self.transfers.iter().any(Transfer::active) {
             Some(next.min(0.12))
         } else {
@@ -748,7 +771,6 @@ impl App {
         match page {
             Page::Ticket => self.ask_slow(Tag::Ticket, "contact/makeTicket", json!({})),
             Page::Agent => self.out.push(Effect::Copy(self.agent_command.clone())),
-            Page::Transfers => self.ask(Tag::Transfers, "transfer/list", json!({})),
             Page::Help => {}
         }
         self.show(Over::Page { page, up: 0 });
@@ -895,14 +917,14 @@ impl App {
             KeyCode::F(1) => return self.page(Page::Help),
             KeyCode::F(6) => {
                 self.over = None;
-                return self.show_everyone();
+                return self.turn_page();
             }
             _ => {}
         }
         if self.over.is_some() {
             return self.key_over(k);
         }
-        if self.everyone.is_some() && !matches!(k.code, KeyCode::F(2..=4)) {
+        if self.files().is_some() || self.everyone.is_some() && !matches!(k.code, KeyCode::F(2..=4)) {
             return self.key_everyone(k);
         }
         let page = ui::extent(self).1.saturating_sub(2).max(1) as isize;
@@ -1035,7 +1057,7 @@ impl App {
                 Some(to) => self.send_file(to, &path),
                 None => self.say("Choose someone first with Ctrl+K"),
             },
-            Command::Transfers => self.page(Page::Transfers),
+            Command::Transfers => self.act(Action::Sent),
             Command::Downloads => self.ask(Tag::Say("Received files are saved to {downloads-dir}"), "status", json!({})),
             Command::SaveDir(dir) if dir.is_empty() => self.prompt(What::Downloads),
             Command::SaveDir(dir) => self.set_downloads(&dir),
@@ -1133,6 +1155,12 @@ impl App {
                 self.everyone = None;
                 self.show_everyone();
             }
+            Action::Sent => {
+                self.everyone = None;
+                self.show_everyone();
+                self.turn_page();
+            }
+            Action::SendFile if self.files().is_some() => self.start_form(None),
             Action::SendFile if self.everyone.is_some() => self.say("Open someone first, then send them the file"),
             Action::Add => self.prompt(What::Ticket),
             Action::SendFile => match self.current.clone() {
@@ -1196,13 +1224,16 @@ impl App {
         add("Add someone".into(), "Ctrl+N".into(), Action::Add);
         add("My ticket".into(), "Ctrl+T".into(), Action::Page(Page::Ticket));
         add("Add an agent".into(), String::new(), Action::Page(Page::Agent));
-        add("Files on their way".into(), String::new(), Action::Page(Page::Transfers));
+        add("Files, sent and received".into(), "F6 F6".into(), Action::Sent);
         add("Help".into(), "F1".into(), Action::Page(Page::Help));
         if let Some(p) = person.filter(|p| p.agent.is_none()) {
             for (rule, what) in [("ask", "ask me each time"), ("accept", "save without asking"), ("reject", "don't accept")] {
                 let now = if p.files == rule { "now".into() } else { String::new() };
                 add(format!("Files from {}: {what}", p.name), now, Action::Files(p.id.clone(), rule));
             }
+            let (method, params, said) = files::set_unpack(p);
+            let what = if p.unpacks { "leave as they are" } else { "unpack without asking" };
+            add(format!("Packages from {}: {what}", p.name), String::new(), Action::Call(method, params, said));
         }
         if let Some(p) = person {
             add(format!("Label for {}", p.name), String::new(), Action::Prompt(What::Label { id: p.id.clone() }));
@@ -1371,6 +1402,12 @@ impl App {
         if tag == Tag::People {
             self.asked = false;
         }
+        if let Tag::Packed(n) = tag {
+            return self.packed(n, result);
+        }
+        if let (Tag::Inside(key), Err(e)) = (&tag, &result) {
+            return self.set_inside(key.clone(), json!({"error": e}));
+        }
         if let Tag::Talk(t) = &tag {
             let t = self.talks.entry(t.clone()).or_default();
             t.loading = t.loading.saturating_sub(1);
@@ -1386,7 +1423,7 @@ impl App {
                     Tag::Told { to, text } => return self.not_told(to, text, &e),
                     Tag::People | Tag::Transfers | Tag::Groups | Tag::Talk(_) | Tag::Saved(_) if !self.linked => return,
                     // An older daemon doesn't keep read marks.
-                    Tag::Quiet | Tag::Recent | Tag::Groups if e.starts_with("unknown method") => return,
+                    Tag::Quiet | Tag::Recent | Tag::Groups | Tag::About(_) if e.starts_with("unknown method") => return,
                     _ => {}
                 }
                 return self.warn(e);
@@ -1402,6 +1439,9 @@ impl App {
             Tag::Talk(id) => self.set_talk(&id, &v),
             Tag::Recent => self.set_recent(&v),
             Tag::Groups => self.set_groups(&v),
+            Tag::Files => self.set_files(&v),
+            Tag::Inside(key) => self.set_inside(key, v),
+            Tag::About(path) => self.set_about(path, v),
             Tag::Saved(id) => {
                 let files = v.as_array().into_iter().flatten().filter(|f| f["direction"] == "received");
                 let saved = files.filter_map(|f| Some((s(f, "key"), f["path"].as_str()?.to_string())));
@@ -1455,7 +1495,7 @@ impl App {
                 self.say(format!("{before}{value}{after}"));
             }
             Tag::Done(said) => self.say(said),
-            Tag::Sent { .. } | Tag::Told { .. } | Tag::Quiet => {}
+            Tag::Sent { .. } | Tag::Told { .. } | Tag::Packed(_) | Tag::Quiet => {}
         }
     }
 
@@ -1476,6 +1516,7 @@ impl App {
                 undelivered: c["undelivered"].as_u64().unwrap_or(0),
                 turned_away: c["turned-away"] == true,
                 outdated: c["outdated"] == true,
+                unpacks: c["unpacks"] == true,
                 files: s(c, "files"),
                 own: c["mine"] == true,
                 agent: (c["kind"] == "agent").then(|| Agent {
@@ -1597,7 +1638,6 @@ impl App {
                 sent: 0,
                 state: String::new(),
                 error: String::new(),
-                started: v["started"].as_f64().unwrap_or(0.0),
                 from: None,
                 // One that was over before we came is not news.
                 ended: (listed && over).then_some(-99.0),
@@ -1657,6 +1697,7 @@ impl App {
     }
 
     fn note(&mut self, method: &str, p: &Value) {
+        self.hear_of_files(method, p);
         match method {
             "msg/received" | "msg/sent" => self.arrived(p),
             "msg/delivered" => {
@@ -1711,7 +1752,12 @@ impl App {
             "file/answered" => self.offers.retain(|o| o.id != s(p, "id")),
             "file/received" => {
                 let (from, to) = self.ends(p);
-                self.say(format!("Saved {} to {}", text::line(&s(p, "name")), text::tilde(&s(p, "path"))));
+                let without = match p["left-out"].as_array().map_or(0, |a| a.len()) {
+                    0 => "",
+                    1 => "; 1 thing in it was left out",
+                    n => &format!("; {n} things in it were left out"),
+                };
+                self.say(format!("Saved {} to {}{without}", text::line(&s(p, "name")), text::tilde(&s(p, "path"))));
                 for page in self.pages(&from, &to) {
                     self.ask(Tag::Saved(page.clone()), "file/list", json!({"peer-id": page}));
                 }

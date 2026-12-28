@@ -7,13 +7,14 @@ use super::*;
 use crate::app::{join, Everyone, WORDS};
 use crate::blobs::{Area, Blob, HIT};
 
-/// The rows of the page: for everyone, and for what is said.
-fn split(app: &App) -> (Rect, Rect) {
+/// The rows of the page: for everyone, and for what is said or sent.
+pub(super) fn split(app: &App) -> (Rect, Rect) {
     let (w, h) = app.size;
     let top = if h >= 16 { 3 } else { 0 };
     let bottom = h - if h >= 24 { 2 } else { (h >= 8) as u16 };
     let low = match bottom - top {
         room @ 0..=1 => room,
+        room if app.files().is_some() => room / 2,
         2..=5 => 1,
         6..=11 => 3,
         _ => 6,
@@ -21,6 +22,25 @@ fn split(app: &App) -> (Rect, Rect) {
     let x = (w >= 30) as u16;
     let area = |y, height| Rect::new(x, y, w - 2 * x, height);
     (area(top, bottom - top - low), area(bottom - low, low))
+}
+
+/// The inside of the lower part, and whether it has a frame.
+pub(super) fn framed(r: Rect) -> (Rect, bool) {
+    let yes = r.height >= 6 && r.width >= 12;
+    (if yes { Rect::new(r.x + 2, r.y + 1, r.width - 4, r.height - 2) } else { r }, yes)
+}
+
+/// The two sides of this page, beside the logo.
+const TABS: [(u16, &str); 2] = [(19, " Messages "), (30, " Files ")];
+
+fn tabs(app: &App) -> bool {
+    app.size.0 >= 80 && app.size.1 >= 16 && app.linked
+}
+
+/// Whether the name of the other side is there.
+pub fn tab_at(app: &App, x: u16, y: u16) -> bool {
+    let (from, name) = TABS[app.files().is_none() as usize];
+    tabs(app) && y == 1 && (from..from + name.len() as u16).contains(&x)
 }
 
 /// Where the blobs are, if they are shown.
@@ -34,12 +54,21 @@ pub(super) fn draw(app: &App, pen: &mut Pen, e: &Everyone) -> Option<(u16, u16)>
     if h >= 16 {
         header(app, pen);
     }
+    if tabs(app) {
+        for (i, (x, name)) in TABS.into_iter().enumerate() {
+            let here = app.files().is_some() == (i == 1);
+            pen.put(x, 1, name, if here { pen.theme.key() } else { pen.theme.dim() }, 10);
+        }
+    }
     if app.pictured() && pen.theme != Theme::Mono {
         tank(app, pen, e, all);
     } else {
         list(app, pen, e, all);
     }
-    let cursor = foot(app, pen, e, low);
+    let cursor = match &e.files {
+        Some(f) => files::draw(app, pen, f),
+        None => foot(app, pen, e, low),
+    };
     toast(app, pen, low);
     if h >= 8 {
         hints(app, pen, h - 1);
@@ -144,6 +173,7 @@ fn tank(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) {
     let t = pen.theme;
     let (w, h) = (r.width as usize, r.height as usize * 2);
     let mut dots = Dots { w, h, all: vec![None; w * h] };
+    pieces(app, t, e, &mut dots);
     for b in &e.tank.blobs {
         blob(app, t, e, b, &mut dots);
     }
@@ -184,7 +214,52 @@ fn tank(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) {
     }
 }
 
+/// What is on its way between two of them, behind everybody; and at the edge
+/// of who has it, what waits.
+pub fn under_way<'a>(app: &'a App, e: &'a Everyone) -> Vec<(&'a str, (f32, f32))> {
+    let (mut seen, mut all) = (Vec::new(), Vec::new());
+    for n in e.files.iter().flat_map(|f| &f.list) {
+        let waits = matches!(n.state.as_str(), "waiting" | "paused" | "asked");
+        let key = (&n.with, n.mine, waits);
+        if !(waits || n.moving()) || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let (from, to) = if n.mine { (&app.me, &n.with) } else { (&n.with, &app.me) };
+        let at = |id: &str| e.tank.find(id).map(|i| &e.tank.blobs[i]);
+        let (Some(a), Some(b)) = (at(from), at(to)) else { continue };
+        let far = (b.x - a.x).hypot(b.y - a.y).max(1.0);
+        let (dx, dy) = ((b.x - a.x) / far, (b.y - a.y) / far);
+        // Each way has its side, as on a road.
+        let mut piece = |d: f32| all.push((from.as_str(), (a.x + dx * d - dy * 1.5, a.y + dy * d + dx * 1.5)));
+        if waits {
+            piece(a.size + 2.0);
+            continue;
+        }
+        let gap = (far - a.size - b.size).max(1.0);
+        let time = if app.still { 0.0 } else { app.now };
+        (0..5).for_each(|i| piece(a.size + gap * ((time * 0.5 + i as f64 / 5.0) % 1.0) as f32));
+    }
+    all
+}
+
+fn pieces(app: &App, t: Theme, e: &Everyone, dots: &mut Dots) {
+    for (from, (x, y)) in under_way(app, e) {
+        for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            if let Some(dot) = dots.at(x as i32 + i, y as i32 + j) {
+                *dot = hue(app, t, from).fg;
+            }
+        }
+    }
+}
+
+/// How much of what is under way to them is there.
+fn fill(app: &App, e: &Everyone, id: &str) -> Option<f32> {
+    e.files.as_ref()?.fill(id, &app.me)
+}
+
 fn blob(app: &App, t: Theme, e: &Everyone, b: &Blob, dots: &mut Dots) {
+    let fill = fill(app, e, &b.id);
     let full = matches!(t, Theme::Full { .. });
     let hue = hue(app, t, &b.id);
     let chosen = e.tank.chosen.contains(&b.id);
@@ -204,9 +279,14 @@ fn blob(app: &App, t: Theme, e: &Everyone, b: &Blob, dots: &mut Dots) {
             if cover == 0.0 || (!full && cover < 0.5) {
                 continue;
             }
+            let empty = fill.is_some_and(|k| dy < b.size * (1.0 - 2.0 * k));
+            if empty && !full && depth >= 1.3 {
+                continue;
+            }
             let shine = (dx + b.size * 0.42).hypot(dy + b.size * 0.5) < b.size * 0.2;
             let mut c = match () {
                 _ if depth < if chosen { 1.9 } else { 1.3 } => edge,
+                _ if empty => t.fade(hue, EMPTY),
                 _ if shine => t.glow(hue, 0.55),
                 _ => t.fade(hue, 0.8),
             };
@@ -242,6 +322,9 @@ fn blob(app: &App, t: Theme, e: &Everyone, b: &Blob, dots: &mut Dots) {
     }
 }
 
+/// How much of its colour the part of a blob has that is not filled yet.
+const EMPTY: f32 = 0.26;
+
 fn name(app: &App, pen: &mut Pen, e: &Everyone, b: &Blob, dots: &Dots, r: Rect) {
     let t = pen.theme;
     let chosen = e.tank.chosen.contains(&b.id);
@@ -251,16 +334,26 @@ fn name(app: &App, pen: &mut Pen, e: &Everyone, b: &Blob, dots: &Dots, r: Rect) 
     let wide = text::width(&name) as f32;
     let below = if b.agent { (b.size * 0.4).max(3.0) } else { 0.0 };
     let y = r.y + (((b.y + below) / 2.0 - 0.5).round().max(0.0) as u16).min(r.height - 1);
-    let mut x = r.x + (b.x - wide / 2.0).round().max(0.0) as u16;
     let hue = hue(app, t, &b.id);
-    for g in name.graphemes(true) {
-        let at = (y - r.y) as usize * 2 * dots.w + (x - r.x) as usize;
-        let style = match () {
-            _ if e.at.as_ref() == Some(&b.id) => t.key(),
-            _ if x < r.right() && dots.all[at].or(dots.all[at + dots.w]).is_some() => t.on(t.fade(hue, 0.8)),
-            _ => hue.add_modifier(Modifier::BOLD),
-        };
-        x = pen.put(x, y, g, style, r.right().saturating_sub(x));
+    let empty = t.fade(hue, EMPTY).fg.filter(|_| matches!(t, Theme::Full { .. }));
+    let mut say = |name: &str, wide: f32, y: u16, at_it: bool| {
+        let mut x = r.x + (b.x - wide / 2.0).round().max(0.0) as u16;
+        for g in name.graphemes(true) {
+            let at = (y - r.y) as usize * 2 * dots.w + (x - r.x) as usize;
+            let under = if x < r.right() { dots.all[at].or(dots.all[at + dots.w]) } else { None };
+            let style = match under {
+                _ if at_it => t.key(),
+                Some(c) if under == empty => hue.add_modifier(Modifier::BOLD).bg(c),
+                Some(_) => t.on(t.fade(hue, 0.8)),
+                None => hue.add_modifier(Modifier::BOLD),
+            };
+            x = pen.put(x, y, g, style, r.right().saturating_sub(x));
+        }
+    };
+    say(&name, wide, y, e.at.as_ref() == Some(&b.id));
+    if let Some(k) = fill(app, e, &b.id).filter(|_| y + 1 < r.bottom()) {
+        let share = format!("{}%", (k * 100.0) as u32);
+        say(&share, share.len() as f32, y + 1, false);
     }
     if let Some(p) = app.named(&b.id).filter(|p| p.unread > 0) {
         let (x, y) = ((b.x + b.size * 0.5) as u16, ((b.y - b.size) / 2.0).max(0.0) as u16);
@@ -351,7 +444,7 @@ fn list(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) {
 
 // ---- below: what was said, and to whom one writes
 
-fn who_style(app: &App, t: Theme, id: &str) -> Style {
+pub(super) fn who_style(app: &App, t: Theme, id: &str) -> Style {
     if id == app.me { t.strong() } else { t.person(app.colour(id)) }
 }
 
@@ -360,7 +453,7 @@ fn foot(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) -> Option<(u16, u16)> {
     if r.height == 0 || r.width == 0 {
         return None;
     }
-    let framed = r.height >= 6 && r.width >= 12;
+    let (_, framed) = framed(r);
     let edge = framed as u16;
     if framed {
         pen.frame(r, if e.tank.chosen.is_empty() { t.line() } else { t.accent() });
