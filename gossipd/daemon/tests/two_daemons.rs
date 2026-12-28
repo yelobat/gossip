@@ -1093,15 +1093,18 @@ fn half_finished_save_is_cleaned_up_on_start() {
     let stray = base.join("b/downloads/half.bin");
     std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
     std::fs::write(&stray, b"trunc").unwrap();
+    // What older versions wrote could name two places where there was one,
+    // as whoever sent the file chose its name.
+    let mine = base.join("Documents");
+    std::fs::create_dir_all(&mine).unwrap();
     let conn = rusqlite::Connection::open(base.join("b/gossip.db")).unwrap();
-    conn.execute(
-        "INSERT INTO meta(key, value) VALUES ('exporting:x', ?1)",
-        [stray.to_string_lossy().into_owned()],
-    )
-    .unwrap();
+    for (key, record) in [("exporting:x", json!([stray]).to_string()), ("exporting:y", format!("{}\n{}", stray.display(), mine.display()))] {
+        conn.execute("INSERT INTO meta(key, value) VALUES (?1, ?2)", [key, &record]).unwrap();
+    }
     drop(conn);
     let mut b = Daemon::spawn(&base.join("b"), pb);
     assert!(!stray.exists(), "a half-written save survived the restart");
+    assert!(mine.exists(), "a folder that was never ours is gone");
     let conn = rusqlite::Connection::open(base.join("b/gossip.db")).unwrap();
     let left: i64 = conn.query_row("SELECT COUNT(*) FROM meta WHERE key LIKE 'exporting:%'", [], |r| r.get(0)).unwrap();
     assert_eq!(left, 0);

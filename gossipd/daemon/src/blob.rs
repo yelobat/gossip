@@ -297,7 +297,7 @@ pub fn resume_transfers(shared: &Arc<Shared>) {
 fn clean_half_saves(shared: &Shared) {
     let store = shared.store.lock().unwrap();
     for (key, paths) in store.meta_with_prefix("exporting:") {
-        for p in paths.lines().map(Path::new) {
+        for p in &half_saved(&paths) {
             let gone = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
             if let Err(e) = gone {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -307,6 +307,17 @@ fn clean_half_saves(shared: &Shared) {
         }
         store.meta_del(&key);
     }
+}
+
+/// The record of what is being saved, and what it says.  A list, so that
+/// nothing in a name can make two places of one.  What older versions wrote
+/// can't be trusted: a half-saved file stays, then.
+fn half_saves(paths: &[PathBuf]) -> String {
+    json!(paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()).to_string()
+}
+
+fn half_saved(record: &str) -> Vec<PathBuf> {
+    serde_json::from_str(record).unwrap_or_default()
 }
 
 /// A transfer the sender crashed while preparing (chat entry written, copy
@@ -545,7 +556,26 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
     }
 }
 
+/// `name` as it can be on this disk.  It is somebody else's: a line break would
+/// make two of it in our records, and Windows takes some for devices.
+fn on_disk(name: &str, windows: bool) -> String {
+    let bad = |c: char| c.is_control() || windows && "<>:\"|?*\\".contains(c);
+    let mut name: String = name.chars().map(|c| if bad(c) { '_' } else { c }).collect();
+    if windows {
+        if name.ends_with(['.', ' ']) {
+            name.push('_');
+        }
+        let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let port = |p: &str| stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n));
+        if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) || port("COM") || port("LPT") {
+            name.insert(0, '_');
+        }
+    }
+    name
+}
+
 pub fn claim(dir: &Path, name: &str, as_dir: bool) -> std::io::Result<PathBuf> {
+    let name = &on_disk(name, cfg!(windows));
     let p = Path::new(name);
     let stem = p.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
     let ext = p
@@ -576,6 +606,7 @@ pub fn safe_rel(rel: &str) -> Option<Vec<&str>> {
     let parts: Vec<&str> = rel.split('/').collect();
     let ok = |c: &&str| {
         !c.contains('\0')
+            && (!cfg!(windows) || on_disk(c, true) == **c)
             && matches!(Path::new(c).components().collect::<Vec<_>>()[..],
                         [Component::Normal(n)] if n == std::ffi::OsStr::new(c))
     };
@@ -664,7 +695,7 @@ pub async fn received(
     } else {
         let base = Path::new(&name)
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(|n| on_disk(&n.to_string_lossy(), cfg!(windows)))
             .unwrap_or_else(|| hash.to_string());
         vec![(base, hash)]
     };
@@ -717,8 +748,7 @@ pub async fn received(
                 }
             }
         };
-        let claimed: Vec<String> = order.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        shared.store.lock().unwrap().meta_set(&export_key, &claimed.join("\n"));
+        shared.store.lock().unwrap().meta_set(&export_key, &half_saves(&order));
         if let Err(e) = shared.blobs.blobs().export(*h, &target).await {
             warn(format!("failed to save {} from {}: {e}", target.display(), peer.name));
             std::fs::remove_file(&target).ok();
@@ -1056,6 +1086,26 @@ pub fn recv_key(peer_id: &str, seq: Option<u64>, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_of_what_is_being_saved_is_one_place_for_each() {
+        let odd = [PathBuf::from("/d/x\n/home/ann/Documents"), PathBuf::from("/d/\"y\"")];
+        assert_eq!(half_saved(&half_saves(&odd)), odd);
+        assert_eq!(half_saved("/d/x\nDocuments"), Vec::<PathBuf>::new());
+        assert_eq!(half_saved("/d/x"), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn names_are_what_the_disk_can_have() {
+        for (name, unix, windows) in [
+            ("release.tar.gz", "release.tar.gz", "release.tar.gz"), ("日本語 ä.txt", "日本語 ä.txt", "日本語 ä.txt"),
+            ("x\nDocuments", "x_Documents", "x_Documents"), ("what?.txt", "what?.txt", "what_.txt"), ("a:b", "a:b", "a_b"),
+            ("NUL", "NUL", "_NUL"), ("aux.c", "aux.c", "_aux.c"), ("com1.tar.gz", "com1.tar.gz", "_com1.tar.gz"), ("com10", "com10", "com10"), ("LPT", "LPT", "LPT"),
+            ("console", "console", "console"), ("dot.", "dot.", "dot._"),
+        ] {
+            assert_eq!((on_disk(name, false).as_str(), on_disk(name, true).as_str()), (unix, windows));
+        }
+    }
 
     #[test]
     fn need_for_saved_file_is_nothing() {
