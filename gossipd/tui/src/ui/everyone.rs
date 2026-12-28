@@ -1,7 +1,7 @@
 //! Draws everyone at once: as blobs, two dots to a character, or as a list
 //! where there is no room or no colour for them.
 
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Modifier;
 
 use super::*;
 use crate::app::{join, Everyone, WORDS};
@@ -126,7 +126,7 @@ fn areas(app: &App, pen: &mut Pen, e: &Everyone, dots: &Dots, r: Rect) {
             pen.put(o.x, y, down, style, 1);
             pen.put(right, y, down, style, 1);
         }
-        pen.put(o.x + 1, o.y, &title(app, name, o.width.saturating_sub(4)), if all { t.accent() } else { t.strong() }, o.width - 2);
+        pen.put(o.x + 1, o.y, &title(app, name, o.width.saturating_sub(4)), if all { t.accent() } else { t.strong().fg(Color::Reset) }, o.width - 2);
     }
     // Between here and elsewhere, if nothing else is.
     if let [_, b] = &e.tank.areas[..] {

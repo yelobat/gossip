@@ -1148,6 +1148,15 @@ fn those_who_belong_together_are_put_together() {
     d.misses("To claude");
     grouped(&mut d, api(false));
     d.sees("╭ api ┄");
+    // Its name stands out from the line it is on, and what is behind a menu
+    // recedes as a whole.
+    let colours = |d: &Desk, what: char| {
+        let (buf, _) = d.draw(DARK);
+        let row = (0..buf.area.height).find(|y| (0..buf.area.width).any(|x| buf[(x, *y)].symbol() == "╭" && buf[(x + 2, *y)].symbol() == "a")).unwrap();
+        let x = (0..buf.area.width).find(|x| buf[(*x, row)].symbol() == "╭" && buf[(*x + 2, row)].symbol() == "a").unwrap();
+        if what == 'a' { buf[(x + 2, row)].fg } else { buf[(x, row)].fg }
+    };
+    assert_ne!(colours(&d, 'a'), colours(&d, '╭'));
     let areas = |d: &Desk| d.app.everyone.as_ref().unwrap().tank.areas.len();
     assert_eq!(areas(&d), 3);
     // By the name of one there is, others join it.
@@ -1312,6 +1321,24 @@ fn the_mouse_alone_can_arrange_them() {
     d.sees("Automatic");
 }
 
+#[test]
+fn blobs_recede_behind_a_menu_as_a_whole() {
+    let mut d = everyone();
+    // Names are on patches of colour; these are beside the menu.
+    let patches = |d: &Desk| {
+        let (buf, _) = d.draw(DARK);
+        let beside = (0..buf.area.height).flat_map(|y| (0..20).chain(92..112).map(move |x| (x, y)));
+        beside.filter_map(|at| match buf[at].bg { ratatui::style::Color::Rgb(r, g, b) => Some((at, r as u32 + g as u32 + b as u32)), _ => None }).collect::<Vec<_>>()
+    };
+    let before = patches(&d);
+    assert!(before.len() > 3, "{before:?}");
+    d.key(KeyCode::Char('k'), CTRL);
+    d.app.now += 1.0;
+    let after = patches(&d);
+    assert_eq!(before.len(), after.len());
+    assert!(before.iter().zip(&after).all(|(a, b)| a.0 == b.0 && b.1 < a.1), "{before:?}\n{after:?}");
+}
+
 /// Pictures for people: `GOSSIP_PICTURES=<folder> cargo test pictures`.
 #[test]
 fn pictures() {
@@ -1364,7 +1391,22 @@ fn pictures() {
     }
     run(&mut d, 1.6);
     save(&d, "5-told", dark);
+    d.note("group/changed", json!({}));
+    d.go(Event::Reply(Tag::Groups, Ok(json!([
+        {"name": "api", "only": true, "members": ["me/claude", "sam/rev"]},
+        {"name": "friends", "only": false, "members": ["mira", "sam"]}]))));
+    run(&mut d, 14.0);
+    save(&d, "7-groups", dark);
+    on(&mut d, "me/claude");
+    d.key(KeyCode::Char('g'), NONE);
+    run(&mut d, 1.0);
+    save(&d, "8-menu", dark);
+    d.key(KeyCode::Esc, NONE);
+    d.key(KeyCode::Char('c'), NONE);
+    run(&mut d, 1.0);
+    save(&d, "9-colours", dark);
+    d.key(KeyCode::Esc, NONE);
     d.go(Event::Resize(80, 24));
-    run(&mut d, 0.1);
+    run(&mut d, 14.0);
     save(&d, "6-small", dark);
 }

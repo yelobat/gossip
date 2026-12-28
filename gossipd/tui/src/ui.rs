@@ -3,7 +3,7 @@
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -116,7 +116,10 @@ impl Pen<'_> {
     /// Everything drawn so far steps back behind what comes next.
     fn recede(&mut self, k: f32) {
         for cell in &mut self.buf.content {
-            let style = self.theme.fade(cell.style(), 1.0 - 0.6 * k);
+            let mut style = self.theme.fade(cell.style(), 1.0 - 0.6 * k);
+            if let Color::Rgb(..) = cell.bg {
+                style.bg = self.theme.fade(Style::new().fg(cell.bg), 1.0 - 0.6 * k).fg;
+            }
             cell.set_style(style);
         }
     }
