@@ -613,6 +613,9 @@ Those who TALK may be closer."
 (defvar-local gossip-blobs--draft "" "Written to those who are chosen, but not sent.")
 (defvar-local gossip-blobs--said nil "The message whose words are shown, and since when, as a cons.")
 (defvar-local gossip-blobs--place nil "Where the words fitted last, one of `gossip-blobs--places'.")
+(defvar-local gossip-blobs--touches nil
+  "Who wrote to whom, when, and where that belongs, until both have a place.
+The newest first; each as `gossip-tank--said' takes it.")
 (defvar-local gossip-blobs--told nil "Alist of who was just told to where they were gathered, and when.")
 (defvar-local gossip-blobs--more 0 "How many there was no room for.")
 (defvar-local gossip-blobs--hand nil "What the pressed mouse is on: `loop', or (ID X Y MOVED).")
@@ -651,8 +654,8 @@ Draw a loop round those you want to write to, or choose them with \\<gossip-ever
 \\{gossip-everyone-mode-map}"
   (setq-local truncate-lines t)
   (setq gossip-blobs--tank (gossip-tank--make))
-  (add-hook 'window-size-change-functions #'gossip-blobs--go nil t)
-  (add-hook 'window-buffer-change-functions #'gossip-blobs--go nil t))
+  (add-hook 'window-size-change-functions #'gossip-blobs--resized nil t)
+  (add-hook 'window-buffer-change-functions #'gossip-blobs--resized nil t))
 
 ;;;###autoload
 (defun gossip-everyone ()
@@ -730,8 +733,14 @@ Draw a loop round those you want to write to, or choose them with \\<gossip-ever
          (told (and (gossip-ui--mine-p msg) (cdr (assoc to gossip-blobs--told)))))
     (setq gossip-blobs--told (assoc-delete-all to gossip-blobs--told)
           gossip-blobs--said (cons msg now) gossip-blobs--place nil)
-    (gossip-tank--said gossip-blobs--tank (gossip-ui--from msg) to now
-                       (and told (< (- now (cdr told)) gossip-tank--talk) (car told)))))
+    (push (list (gossip-ui--from msg) to now (and told (< (- now (cdr told)) gossip-tank--talk) (car told)))
+          gossip-blobs--touches)))
+
+(defun gossip-blobs--on (now move)
+  "Let those who talked touch, and if MOVE, everyone move on to NOW."
+  (dolist (touch (nreverse gossip-blobs--touches)) (apply #'gossip-tank--said gossip-blobs--tank touch))
+  (setq gossip-blobs--touches nil)
+  (when move (gossip-tank--advance gossip-blobs--tank now)))
 
 (defun gossip-blobs--ask-groups ()
   "Ask which groups there are."
@@ -775,6 +784,11 @@ Draw a loop round those you want to write to, or choose them with \\<gossip-ever
   "Draw the page soon."
   (gossip-blobs--in 0.0))
 
+(defun gossip-blobs--resized (&rest _)
+  "Fit the page to its window.  Before Emacs 31, any buffer may be current."
+  (when-let* ((buffer (get-buffer gossip-blobs--name)))
+    (with-current-buffer buffer (gossip-blobs--go))))
+
 (defun gossip-blobs--in (seconds)
   "Draw the page in SECONDS, or sooner if that was the plan."
   (let ((at (max gossip-blobs--wait (+ seconds (float-time)))))
@@ -791,7 +805,7 @@ Whoever types comes first, and no more than half of the time goes into this."
       (setq gossip-blobs--timer nil)
       (let ((start (float-time)))
         (cond ((not (get-buffer-window buffer 'visible))
-               (gossip-tank--advance gossip-blobs--tank start)
+               (gossip-blobs--on start (not (gossip-tank--still gossip-blobs--tank)))
                (when (gossip-tank--moving-p gossip-blobs--tank) (gossip-blobs--in 1.0)))
               ((input-pending-p) (gossip-blobs--in 0.05))
               (t (gossip-blobs--draw)
@@ -818,7 +832,8 @@ Whoever types comes first, and no more than half of the time goes into this."
   "Draw the page now."
   (let ((space (gossip-blobs--space)))
     (gossip-blobs--people space)
-    (gossip-tank--advance gossip-blobs--tank (float-time))
+    ;; In a list nobody has a place.
+    (gossip-blobs--on (float-time) space)
     (setq cursor-type (and (not space) 'box))
     (gossip-ui--redraw (lambda () (gossip-blobs--write space)))
     (if (not space)
@@ -836,13 +851,23 @@ Whoever types comes first, and no more than half of the time goes into this."
 
 (defun gossip-blobs--people (space)
   "Let everyone there is room for in SPACE live in the tank."
-  (let* ((ts (lambda (p) (if-let* ((last (plist-get p :last))) (gossip-ui--ts last) 0)))
-         (all (seq-sort (lambda (a b)
-                          (let ((on (gossip-ui--true (plist-get a :online))) (ta (funcall ts a)) (tb (funcall ts b)))
-                            (cond ((not (eq on (gossip-ui--true (plist-get b :online)))) on)
-                                  ((/= ta tb) (> ta tb))
-                                  (t (string< (plist-get a :id) (plist-get b :id))))))
-                        gossip-ui--people))
+  (let* ((said (make-hash-table :test #'equal))
+         (rank (lambda (p)
+                 (let ((id (plist-get p :id)))
+                   ;; `last' leaves out what others said to our agents.
+                   (list (cond ((member id (gossip-tank--chosen gossip-blobs--tank)) 2)
+                               ((gossip-ui--true (plist-get p :online)) 1)
+                               (t 0))
+                         (max (if-let* ((last (plist-get p :last))) (gossip-ui--ts last) 0) (gethash id said 0))
+                         id))))
+         (all (progn
+                (dolist (m (reverse gossip-blobs--recent))
+                  (puthash (gossip-ui--from m) (gossip-ui--ts m) said)
+                  (puthash (gossip-ui--to m) (gossip-ui--ts m) said))
+                (mapcar #'cdr
+                        (sort (mapcar (lambda (p) (cons (funcall rank p) p)) gossip-ui--people)
+                              (pcase-lambda (`((,a ,at ,id) . ,_) `((,b ,bt ,other) . ,_))
+                                (cond ((/= a b) (> a b)) ((/= at bt) (> at bt)) (t (string< id other))))))))
          (w (or (nth 0 space) 100.0)) (h (or (nth 1 space) 60.0))
          (n (length all))
          (who (lambda (n)
@@ -897,6 +922,12 @@ With some chosen, only what is from or to them."
              (t (push (list m) lines)))))
     lines))
 
+(defun gossip-blobs--words (m)
+  "What message M says, on one line.
+No more of it than could be shown: it may be very long."
+  (let ((body (or (plist-get m :body) "")) (kind (plist-get m :kind)))
+    (gossip-ui--said kind (if (or (equal kind "doc-invite") (<= (length body) 1000)) body (substring body 0 1000)))))
+
 (defun gossip-blobs--coloured (id name)
   "What whoever has ID and NAME is called, in their colour."
   (propertize (gossip-ui--called id name)
@@ -915,7 +946,7 @@ With some chosen, only what is from or to them."
             (if (cdr all) (propertize (gossip-blobs--names (mapcar #'gossip-ui--to all) 48) 'face 'gossip-title-face)
               (gossip-blobs--coloured to (plist-get m :to-name)))
             "  ")
-    (insert (truncate-string-to-width (gossip-ui--said (plist-get m :kind) (plist-get m :body))
+    (insert (truncate-string-to-width (gossip-blobs--words m)
                                       (max 8 (- (gossip-ui--width) (current-column) (string-width note) 4)) nil nil "…")
             (gossip-ui--right (gossip-ui--dim note)) "\n")))
 
@@ -1122,7 +1153,7 @@ With some chosen, only what is from or to them."
             (ids (append (mapcar #'gossip-ui--from all) (mapcar #'gossip-ui--to all)))
             (who (cl-loop for b across (gossip-tank--blobs gossip-blobs--tank) for disc in gossip-blobs--discs
                           when (member (gossip-blob--id b) ids) collect disc)))
-      (let* ((say (gossip-ui--said (plist-get m :kind) (plist-get m :body)))
+      (let* ((say (gossip-blobs--words m))
              (mean (lambda (n) (/ (apply #'+ (mapcar (lambda (d) (nth n d)) who)) (length who))))
              (start (lambda (n) (apply #'min (mapcar (lambda (d) (- (nth n d) (nth 2 d))) who))))
              (end (lambda (n) (apply #'max (mapcar (lambda (d) (+ (nth n d) (nth 2 d))) who))))
@@ -1306,9 +1337,23 @@ Choose them again, with the words, unless something else was begun."
                                                  (mapcar (lambda (g) (plist-get g :name)) gossip-blobs--groups))))
              (old (seq-find (lambda (g) (string= (downcase (plist-get g :name)) (downcase name))) gossip-blobs--groups)))
         (unless (string-empty-p name)
-          (gossip-blobs--set-group (or (plist-get old :name) name)
-                                   :members (vconcat (seq-uniq (append (plist-get old :members) ids))))
-          (gossip-blobs--choose nil))))))
+          (let ((said (gossip-blobs--bound (or (plist-get old :name) name) old ids)))
+            (gossip-blobs--set-group (or (plist-get old :name) name)
+                                     :members (vconcat (seq-uniq (append (plist-get old :members) ids))))
+            (gossip-blobs--choose nil)
+            (when said (message "%s" said))))))))
+
+(defun gossip-blobs--bound (name group ids)
+  "Whom it limits or frees that IDS join GROUP, called NAME, or nil.
+Everybody is in one group at most.  GROUP is nil if it is new."
+  (let* ((only (plist-get group :only))
+         (who (seq-filter (lambda (id)
+                            (and (gossip-ui--ours-p id) (not (member id (plist-get group :members)))
+                                 (or only (plist-get (gossip-blobs--group-of id) :only))))
+                          ids)))
+    (when who
+      (if only (format "%s now %s only to others in %s, and to you" (gossip-blobs--names who) (if (cdr who) "talk" "talks") name)
+        (format "%s can talk to everyone again" (gossip-blobs--names who))))))
 
 (defun gossip-blobs--change-group (group ids)
   "Ask what to do with GROUP, or with IDS, who are in it."
@@ -1329,8 +1374,13 @@ Choose them again, with the words, unless something else was begun."
           ((equal does "Another name")
            (let ((new (string-trim (read-string (format "Another name for %s: " name) name))))
              (unless (string-empty-p new) (gossip-blobs--set-group name :rename new))))
-          ((equal does take) (gossip-blobs--set-group name :members (vconcat (seq-difference members ids))))
-          ((equal does "Break up") (gossip-blobs--set-group name :members [])))))
+          ((equal does take)
+           (gossip-blobs--set-group name :members (vconcat (seq-difference members ids)))
+           (when (and only (seq-some #'gossip-ui--ours-p ids))
+             (message "%s left %s, and can talk to everyone again" (gossip-blobs--names ids) name)))
+          ((equal does "Break up")
+           (gossip-blobs--set-group name :members [])
+           (when only (message "%s is broken up; its agents can talk to everyone again" name))))))
 
 (defun gossip-blobs-label ()
   "Give the one who is chosen a label, shown here instead of their name."

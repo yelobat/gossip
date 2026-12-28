@@ -1112,6 +1112,106 @@ fn everyone_moves_only_while_something_happens() {
     assert_eq!(d.app.next_frame(), None);
 }
 
+fn people_now(d: &mut Desk, people: Value) {
+    d.note("contact/changed", json!({}));
+    d.answer("contact/list", people);
+}
+
+/// `n` people who are online.
+fn crowd(n: usize) -> impl Iterator<Item = Value> {
+    (0..n).map(|i| contact(&format!("c{i:02}"), true, 0, NOON - 50.0))
+}
+
+/// There is room for about twenty.
+#[test]
+fn who_is_chosen_or_talks_has_a_place_among_many() {
+    let mut d = everyone();
+    let mut people = vec![contact("sam", false, 0, NOON - 500.0)];
+    people.extend(crowd(5));
+    people_now(&mut d, json!(people));
+    d.app.act(crate::app::Action::Choose(vec!["sam".into(), "c01".into()]));
+    people.extend(crowd(40).skip(5));
+    // Its `last` is only what it said to the person: nothing.
+    let mut rev = contact("sam/rev", true, 0, 0.0);
+    (rev["kind"], rev["last"]) = (json!("agent"), Value::Null);
+    people.extend([rev, with_agents()[3].clone()]);
+    people_now(&mut d, json!(people));
+    let tank = |d: &Desk| d.app.everyone.as_ref().unwrap().tank.chosen.clone();
+    assert_eq!(tank(&d), ["sam", "c01"]);
+    d.note("msg/received", said("a", "sam/rev", "me/claude", "ready?"));
+    let e = d.app.everyone.as_ref().unwrap();
+    assert!(e.tank.find("sam/rev").is_some() && e.tank.find("me/claude").is_some());
+    assert_eq!(e.tank.with("sam/rev", d.app.now), ["me/claude"]);
+}
+
+/// A contact can send as much as they like, and a thousand agents.
+#[test]
+fn neither_long_messages_nor_many_people_slow_it_down() {
+    let mut d = everyone();
+    for key in ["a", "b", "c"] {
+        d.note("msg/received", said(key, "mira", "me", &"long ".repeat(200_000)));
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        d.app.now += 0.05;
+        d.screen();
+    }
+    assert!(start.elapsed().as_secs_f64() < 1.0, "{:?} for 10 pictures", start.elapsed());
+    d.go(Event::Resize(50, 12)); // a list
+    people_now(&mut d, Value::Array(crowd(1000).collect()));
+    let start = std::time::Instant::now();
+    d.note("msg/received", said("d", "c01", "me", "hi"));
+    assert!(start.elapsed().as_secs_f64() < 0.3, "{:?} with 1000 people", start.elapsed());
+}
+
+#[test]
+fn an_older_gossipd_says_that_it_cannot_arrange_anyone() {
+    let mut d = everyone();
+    d.app.act(crate::app::Action::Choose(vec!["me/claude".into()]));
+    for (key, text, method) in [(8, "Clau", "look/set"), (7, "api", "group/set")] {
+        d.app.act(crate::app::Action::Choose(vec!["me/claude".into()]));
+        d.key(KeyCode::F(key), NONE);
+        d.typed(text);
+        d.key(KeyCode::Enter, NONE);
+        let (tag, _) = d.take(method).unwrap();
+        d.go(Event::Reply(tag, Err(format!("unknown method {method}"))));
+        d.sees("unknown method");
+        d.app.now += 60.0;
+    }
+}
+
+/// Everybody is in one group at most: joining one may end a limit.
+#[test]
+fn joining_a_group_says_whom_it_limits_or_frees() {
+    let mut d = everyone();
+    let groups = json!([{"name": "api", "only": true, "members": ["me/claude", "sam/rev"]}, {"name": "off", "only": false, "members": ["mira"]}]);
+    grouped(&mut d, groups);
+    let join = |d: &mut Desk, who: &[&str], group: &str| {
+        d.app.act(crate::app::Action::Choose(who.iter().map(|w| w.to_string()).collect()));
+        d.key(KeyCode::F(7), NONE);
+        d.enter(group);
+        let (tag, _) = d.take("group/set").unwrap();
+        d.go(Event::Reply(tag, Ok(json!([]))));
+        let said = d.app.toast.as_ref().map(|t| t.text.clone());
+        d.app.toast = None;
+        said.unwrap_or_default()
+    };
+    assert_eq!(join(&mut d, &["me/claude", "sam"], "friends"), "claude can talk to everyone again");
+    assert_eq!(join(&mut d, &["me/claude", "sam"], "OFF"), "claude can talk to everyone again");
+    assert_eq!(join(&mut d, &["me/bot", "mira"], "api"), "bot now talks only to others in api, and to you");
+    assert_eq!(join(&mut d, &["sam/rev", "sam", "me/bot"], "off"), "");
+    d.app.act(crate::app::Action::Choose(vec!["me/claude".into()]));
+    for (down, end) in [(3, "claude left api, and can talk to everyone again"), (4, "api is broken up; its agents can talk to everyone again")] {
+        d.key(KeyCode::F(7), NONE);
+        (0..down).for_each(|_| d.key(KeyCode::Down, NONE));
+        d.key(KeyCode::Enter, NONE);
+        let (tag, _) = d.take("group/set").unwrap();
+        d.go(Event::Reply(tag, Ok(json!([]))));
+        d.sees(end);
+        d.app.act(crate::app::Action::Choose(vec!["me/claude".into()]));
+    }
+}
+
 fn grouped(d: &mut Desk, groups: Value) {
     d.note("group/changed", json!({}));
     d.answer("group/list", groups);

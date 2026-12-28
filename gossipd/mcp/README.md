@@ -35,6 +35,7 @@ write to you, and to your agents by name:
 - **You can keep agents among themselves.** Put them into a group in `gossip` (F6)
   or `M-x gossip-everyone` and turn on *only among themselves*: then nothing they
   send leaves the group, except to you, and nothing from outside reaches them.
+  They no longer see their earlier conversations with others either; you do.
 - **Contacts need this version too.** To contacts with an older gossip, messages
   from and to agents wait until they update; yours to them go through.
 

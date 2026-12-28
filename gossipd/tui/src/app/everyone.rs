@@ -57,6 +57,8 @@ pub struct Everyone {
     clicked: Option<(String, f64)>,
     /// Who was just told, where they were gathered, and when.
     told: HashMap<String, ((f32, f32), f64)>,
+    /// Who wrote to whom, and where that belongs, until both have a place.
+    touches: Vec<(String, String, Option<(f32, f32)>)>,
 }
 
 /// What the pressed mouse is doing, and where it was pressed.
@@ -90,7 +92,7 @@ impl Everyone {
     fn touch(&mut self, m: &Msg, now: f64) {
         let told = if m.mine { self.told.remove(&m.to) } else { None };
         let place = told.filter(|(_, at)| now - at < TALK).map(|(place, _)| place);
-        self.tank.said(&m.from, &m.to, now, place);
+        self.touches.push((m.from.clone(), m.to.clone(), place));
         self.words = Some((m.key.clone(), now));
         self.place.set(0);
     }
@@ -152,8 +154,15 @@ impl App {
         let Some(mut e) = self.everyone.take() else { return };
         let (pictured, me) = (self.pictured(), self.me.clone());
         let mut all: Vec<&Person> = self.people.iter().flatten().collect();
-        let ts = |p: &Person| p.last.as_ref().map_or(0.0, |l| l.ts);
-        all.sort_by(|a, b| b.online.cmp(&a.online).then(ts(b).total_cmp(&ts(a))).then_with(|| a.id.cmp(&b.id)));
+        // `last` leaves out what others said to our agents.
+        let mut said: HashMap<&str, f64> = HashMap::new();
+        for m in &e.recent {
+            said.insert(&m.from, m.ts);
+            said.insert(&m.to, m.ts);
+        }
+        let ts = |p: &Person| p.last.as_ref().map_or(0.0, |l| l.ts).max(said.get(p.id.as_str()).copied().unwrap_or(0.0));
+        let chosen = |p: &Person| e.tank.chosen.contains(&p.id);
+        all.sort_by_cached_key(|p| (!chosen(p), !p.online, std::cmp::Reverse((ts(p) * 1000.0) as i64), p.id.clone()));
         let (w, h) = ui::tank_area(self).filter(|_| pictured).map_or((100.0, 60.0), |r| (r.width as f32, r.height as f32 * 2.0));
         let who = |n: usize| {
             let group = |id: &str| self.group_of(id).map(|g| g.name.clone());
@@ -176,7 +185,13 @@ impl App {
         e.tank.set(&who(n), w, h, self.now);
         e.at.take_if(|at| e.tank.find(at).is_none());
         e.writing &= !e.tank.chosen.is_empty();
-        e.tank.advance(self.now);
+        for (from, to, place) in std::mem::take(&mut e.touches) {
+            e.tank.said(&from, &to, self.now, place);
+        }
+        // In a list nobody has a place.
+        if pictured {
+            e.tank.advance(self.now);
+        }
         self.everyone = Some(e);
     }
 

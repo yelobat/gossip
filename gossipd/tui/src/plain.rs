@@ -387,11 +387,9 @@ fn print_history(v: &Value) {
 
 fn body_text(m: &Value) -> String {
     let body = m["body"].as_str().unwrap_or("");
-    if m["kind"].as_str() == Some("file") {
-        format!("[file] {body}")
-    } else {
-        body.to_string()
-    }
+    let file = if m["kind"] == "file" { "[file] " } else { "" };
+    let held = if m["held"] == true { "  (held back from them)" } else { "" };
+    format!("{file}{body}{held}")
 }
 
 fn notification_printer(rx: std::sync::mpsc::Receiver<Notification>) {
@@ -491,6 +489,16 @@ mod tests {
         assert!(matches!(parse_command("/add gossip:abc"), Command::Add(_, None)));
         assert!(matches!(parse_command("/nope"), Command::Unknown(_)));
         assert!(matches!(parse_command("/remove bob"), Command::Remove(s) if s == "bob"));
+    }
+
+    #[test]
+    fn what_was_held_back_says_so() {
+        let mut m = json!({"kind": "chat", "body": "run it"});
+        assert_eq!(body_text(&m), "run it");
+        m["held"] = json!(true);
+        assert_eq!(body_text(&m), "run it  (held back from them)");
+        m["kind"] = json!("file");
+        assert_eq!(body_text(&m), "[file] run it  (held back from them)");
     }
 
     #[test]

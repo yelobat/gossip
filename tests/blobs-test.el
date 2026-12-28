@@ -63,7 +63,7 @@
 
 ;; As it is when installed: these run many thousand times.
 (mapatoms (lambda (s)
-            (when (and (string-match-p "\\`\\(?:gossip-\\(?:tank\\|blob\\)-\\|bl-\\(?:gap\\|check\\|points\\|away\\|run\\)\\'\\)" (symbol-name s)) (fboundp s))
+            (when (and (string-match-p "\\`\\(?:gossip-\\(?:tank\\|blob\\|area\\)-\\|bl-\\(?:gap\\|check\\|points\\|away\\|run\\)\\'\\)" (symbol-name s)) (fboundp s))
               (let ((f (symbol-function s)))
                 (unless (or (byte-code-function-p f) (subrp f) (macrop f))
                   (byte-compile s))))))
@@ -510,6 +510,71 @@
     (let ((a (seq-find #'gossip-area--group (gossip-tank--areas gossip-blobs--tank))))
       (bl-drag (cons (+ 5 (gossip-area--x a)) (+ 0.5 (gossip-area--y a)))))
     (should (equal (gossip-tank--chosen gossip-blobs--tank) '("me/claude" "sam/rev")))))
+
+;; Everybody is in one group at most: joining one may end a limit.
+(ert-deftest bl-joining-a-group-says-whom-it-limits-or-frees ()
+  (bl-with t
+    (bl-groups '(:name "api" :only t :members ["me/claude" "sam/rev"]) '(:name "off" :only :json-false :members ["mira"]))
+    (let (said)
+      (cl-letf (((symbol-function 'message) (lambda (f &rest args) (unless (member f '(nil "")) (setq said (apply #'format f args))))))
+        (cl-flet ((says (who answer) (setq said nil) (gossip-blobs--choose who) (bl-answering answer (ut-type "g")) said))
+          (should (equal (says '("me/claude" "sam") "friends") "claude can talk to everyone again"))
+          (should (equal (says '("me/claude" "sam") "OFF") "claude can talk to everyone again"))
+          (should (equal (says '("me/bot" "mira") "api") "bot now talks only to others in api, and to you"))
+          (should (equal (says '("sam" "me/bot") "off") nil))
+          (should (equal (says '("me/claude") "Take claude out") "claude left api, and can talk to everyone again"))
+          (should (equal (says '("me/claude") "Break up") "api is broken up; its agents can talk to everyone again")))))))
+
+;; `n' people who are online.
+(defun bl-crowd (n)
+  (cl-loop for i below n collect (ut-person (format "c%02d" i) :ts (- ut-now 50))))
+
+;; There is room for about twenty.
+(ert-deftest bl-who-is-chosen-or-talks-has-a-place-among-many ()
+  (bl-with t
+    (let ((sam (ut-person "sam" :online nil))
+          (rev (list :id "sam/rev" :name "sam/rev" :kind "agent" :online t :unread 0)))
+      (apply #'ut-people sam (bl-crowd 5))
+      (gossip-blobs--draw)
+      (gossip-blobs--choose '("sam" "c01"))
+      (apply #'ut-people sam rev (ut-person "me/claude") (bl-crowd 40))
+      (gossip-blobs--draw)
+      (should (equal (gossip-tank--chosen gossip-blobs--tank) '("sam" "c01")))
+      (should-not (gossip-tank--find gossip-blobs--tank "sam/rev"))
+      (ut-note 'msg/received :id "1" :key "1" :from "sam/rev" :from-name "sam/rev" :to "me/claude" :to-name "claude"
+               :kind "chat" :body "ready?" :ts bl-now)
+      (gossip-blobs--draw)
+      (should (equal (gossip-tank--with gossip-blobs--tank "sam/rev" bl-now) '("me/claude"))))))
+
+;; A contact can send as much as they like, and a thousand agents.
+(ert-deftest bl-neither-long-messages-nor-many-people-slow-it-down ()
+  (cl-flet ((takes (times f) (let ((start (current-time)))
+                               (dotimes (_ times) (funcall f))
+                               (string-to-number (format-time-string "%s.%3N" (time-subtract nil start) t)))))
+    (bl-with t
+      (dolist (key '("a" "b" "c"))
+        (ut-note 'msg/received :id key :key key :from "mira" :from-name "mira" :to "me" :to-name "You"
+                 :kind "chat" :body (apply #'concat (make-list 200000 "long ")) :ts bl-now))
+      (should (< (takes 5 (lambda () (bl-go 0.05))) 0.8)))
+    (bl-with nil
+      (apply #'ut-people (bl-crowd 400))
+      (gossip-blobs--draw)
+      (should (< (takes 1 (lambda ()
+                            (ut-note 'msg/received :id "1" :key "1" :from "c01" :from-name "c01" :to "me" :to-name "You" :kind "chat" :body "hi" :ts bl-now)
+                            (gossip-blobs--draw)))
+                 0.5)))))
+
+;; Emacs before 31 calls these with another buffer current.
+(ert-deftest bl-its-window-may-change-while-another-is-current ()
+  (bl-with t
+    (let ((page (current-buffer)) (hooks (list window-size-change-functions window-buffer-change-functions)))
+      (setq gossip-blobs--timer nil gossip-blobs--wait 0)
+      (with-temp-buffer
+        (dolist (hook hooks)
+          (dolist (f hook) (unless (eq f t) (funcall f (get-buffer-window page)))))
+        (should-not (local-variable-p 'gossip-blobs--timer)))
+      (should gossip-blobs--timer)
+      (cancel-timer (car gossip-blobs--timer)))))
 
 (ert-deftest bl-colours-are-for-all-who-are-chosen-and-labels-for-one ()
   (bl-with t

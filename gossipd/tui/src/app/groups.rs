@@ -85,9 +85,11 @@ impl App {
         if ids.len() < here.len() {
             let left: Vec<&String> = g.members.iter().filter(|m| !ids.contains(m)).collect();
             let who = self.names(ids, 30);
-            list.push(choice(format!("Take {who} out"), "", set(json!({"members": left}), format!("{who} left {}", g.name))));
+            let free = if g.only && ids.iter().any(|id| account(id) == self.me) { ", and can talk to everyone again" } else { "" };
+            list.push(choice(format!("Take {who} out"), "", set(json!({"members": left}), format!("{who} left {}{free}", g.name))));
         }
-        list.push(choice("Break up", "", set(json!({"members": []}), format!("{} is broken up; everyone in it stays", g.name))));
+        let end = if g.only { "its agents can talk to everyone again" } else { "everyone in it stays" };
+        list.push(choice("Break up", "", set(json!({"members": []}), format!("{} is broken up; {end}", g.name))));
         Over::Pick { title: format!("{}: {}", g.name, self.names(&here, 44)), list, pick: 0 }
     }
 
@@ -103,12 +105,22 @@ impl App {
     /// Put `ids` into the group `name`, with those who are in it already.
     pub(super) fn group(&mut self, name: &str, ids: Vec<String>) {
         let lower = name.to_lowercase();
-        let (name, mut members) = match self.groups.iter().find(|g| g.name.to_lowercase() == lower) {
-            Some(g) => (g.name.clone(), g.members.clone()),
-            None => (name.to_string(), Vec::new()),
+        let (name, mut members, only) = match self.groups.iter().find(|g| g.name.to_lowercase() == lower) {
+            Some(g) => (g.name.clone(), g.members.clone(), g.only),
+            None => (name.to_string(), Vec::new(), false),
+        };
+        // Everybody is in one group at most, so a limit may begin or end here.
+        let held = |id: &&String| self.group_of(id).is_some_and(|g| g.only);
+        let ours = ids.iter().filter(|id| account(id) == self.me && !members.contains(id));
+        let who: Vec<String> = ours.filter(|id| only || held(id)).cloned().collect();
+        let (names, talk) = (self.names(&who, 30), if who.len() == 1 { "talks" } else { "talk" });
+        let said = match only {
+            _ if who.is_empty() => String::new(),
+            true => format!("{names} now {talk} only to others in {name}, and to you"),
+            false => format!("{names} can talk to everyone again"),
         };
         members.extend(ids.into_iter().filter(|id| !members.contains(id)).collect::<Vec<_>>());
-        self.ask(Tag::Quiet, "group/set", json!({"name": name, "members": members}));
+        self.ask(if said.is_empty() { Tag::Say("") } else { Tag::Done(said) }, "group/set", json!({"name": name, "members": members}));
         self.choose(Vec::new());
     }
 

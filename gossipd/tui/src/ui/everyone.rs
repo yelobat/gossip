@@ -295,7 +295,7 @@ fn words(app: &App, pen: &mut Pen, e: &Everyone, dots: &Dots, r: Rect) {
     let far = |b: &Blob| b.ring.iter().fold(0.0, |a: f32, r| a.max(*r));
     let least = |f: &dyn Fn(&Blob) -> f32| who.iter().map(|b| f(b)).fold(f32::INFINITY, f32::min);
     let mean = |f: &dyn Fn(&Blob) -> f32| who.iter().map(|b| f(b)).sum::<f32>() / who.len().max(1) as f32;
-    let line = text::line(&words_of(m));
+    let line = words_of(m);
     let place = |i: usize| {
         let say = format!(" {} ", text::clip(&line, CUT[i / SIDES.len()].min(r.width as usize - 4)));
         let wide = text::width(&say) as f32;
@@ -381,7 +381,7 @@ fn foot(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) -> Option<(u16, u16)> {
             _ => when(m.ts, app.clock),
         };
         let end = if x + 50 < right { pen.end(right, y, &note, t.dim()) } else { right };
-        pen.put(x, y, &text::line(&words_of(m)), t.text(), end.saturating_sub(x + 1));
+        pen.put(x, y, &words_of(m), t.text(), end.saturating_sub(x + 1));
     }
     let y = r.bottom() - 1 - edge;
     let room = right.saturating_sub(x);
@@ -405,6 +405,8 @@ fn foot(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) -> Option<(u16, u16)> {
     (e.writing && x + at < app.size.0).then_some((x + at, y))
 }
 
+/// On one line, and no more of it than could be shown: it may be very long.
 fn words_of(m: &Msg) -> String {
-    super::words(&m.kind, &m.body)
+    let some = m.body.char_indices().nth(1000).map_or(&m.body[..], |(at, _)| &m.body[..at]);
+    text::line(&super::words(&m.kind, if m.kind == "doc-invite" { &m.body } else { some }))
 }

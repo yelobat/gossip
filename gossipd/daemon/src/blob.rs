@@ -207,11 +207,12 @@ pub struct Offer {
 
 impl Offer {
     /// The `file/incoming` notification.
-    pub fn note(&self) -> serde_json::Value {
+    pub fn note(&self, shared: &Shared) -> serde_json::Value {
         let from = if self.by.is_empty() { &self.from } else { &self.by };
         let name = crate::agents::address(&self.from_name, crate::agents::split(from).1);
         json!({"id": self.id, "from": from, "from-name": name, "to": self.to,
-               "name": self.name, "size": self.size})
+               "name": self.name, "size": self.size,
+               "held": crate::groups::apart(&shared.store.lock().unwrap(), &shared.my_id, from, &self.to)})
     }
 }
 
@@ -422,7 +423,11 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
     };
     // Their gossip must be able to tell whom it is from (see `sync::outgoing`).
     let named = from.contains('/') || to.contains('/');
-    let reachable = || shared.is_connected(&contact_id) && (!named || shared.knows_agents(&contact_id));
+    let reachable = || {
+        shared.is_connected(&contact_id)
+            && (!named || shared.knows_agents(&contact_id))
+            && !crate::groups::apart(&shared.store.lock().unwrap(), &shared.my_id, &from, &to)
+    };
     let failed = || shared.transfers.lock().unwrap().iter().any(|t| t.id == id && t.state == "failed");
     loop {
         if failed() {

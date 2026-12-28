@@ -238,6 +238,11 @@ impl Daemon {
                 let shared = &self.session()?.shared;
                 let all = groups::set(&shared.store.lock().unwrap(), &shared.my_id, &params).map_err(|e| (-32602, e))?;
                 self.notifier.notify("group/changed", json!({}));
+                // What a limit held back may go now.
+                let contacts = shared.store.lock().unwrap().contacts();
+                for c in contacts.iter().filter(|c| shared.is_connected(&c.id)) {
+                    ensure_peer(shared, &c.id).send(PeerCmd::Push).ok();
+                }
                 Ok(json!(all))
             }
             "look/set" => {
@@ -535,8 +540,9 @@ impl Daemon {
 
     /// Ask a client that just connected about files still waiting for an answer.
     fn announce_offers(&self, offers: &[crate::blob::Offer], origin: &crate::ClientHandle) {
+        let Some(s) = &self.session else { return };
         for offer in offers {
-            self.notifier.notify_client(origin.id(), "file/incoming", offer.note());
+            self.notifier.notify_client(origin.id(), "file/incoming", offer.note(&s.shared));
         }
     }
 
@@ -820,10 +826,7 @@ impl Daemon {
         };
         s.shared.notifier.notify("file/answered", json!({"id": id, "accepted": accept}));
         if !accept {
-            s.shared.notifier.notify(
-                "file/declined",
-                o.note(),
-            );
+            s.shared.notifier.notify("file/declined", o.note(&s.shared));
             // Someone we block isn't told: to them the file simply arrived.
             let blocked = matches!(s.shared.file_decision(&o.from), crate::state::FileDecision::Reject);
             let contact = s.shared.store.lock().unwrap().contact(&o.from);
@@ -1148,7 +1151,6 @@ impl Daemon {
             })
         };
         let mut rows = Vec::new();
-        let apart = |id: &str| !me.is_empty() && groups::apart(&store, &shared.my_id, &address(&shared.my_id, me), id);
         for c in &store.contacts() {
             let (theirs, waiting) = (agents::theirs(&store, &c.id), undelivered(c, &queued, &transfers));
             let connected = shared.is_connected(&c.id);
@@ -1168,9 +1170,6 @@ impl Daemon {
                     row["about"] = json!(a.about);
                     row["program"] = json!(a.program);
                 }
-                if apart(&id) {
-                    row["apart"] = json!(true);
-                }
                 if me.is_empty() {
                     let view = View::Talk { ours: "", peer: c.master_pub, theirs: &a.name };
                     row["path"] = json!(shared.live_connection(&c.id).map(|conn| net::path_kind(&conn)));
@@ -1187,9 +1186,6 @@ impl Daemon {
             let sessions: Vec<&agents::Live> = live.iter().filter(|l| l.agent == a.name).collect();
             let mut row = json!({"id": id, "name": a.name, "kind": "agent", "mine": true, "online": !sessions.is_empty(),
                                  "undelivered": 0, "turned-away": false, "about": info.about, "program": info.program});
-            if apart(&id) {
-                row["apart"] = json!(true);
-            }
             if me.is_empty() {
                 let (sent, received) = store.agent_counts(&shared.my_master, &a.name);
                 row["folder"] = json!(info.folder);
@@ -1205,6 +1201,13 @@ impl Daemon {
             rows.push(row);
         }
         if !me.is_empty() {
+            for row in &mut rows {
+                // Nor may it read what they say about themselves.
+                if groups::apart(&store, &shared.my_id, &address(&shared.my_id, me), row["id"].as_str().unwrap_or_default()) {
+                    row["apart"] = json!(true);
+                    row.as_object_mut().expect("an object").retain(|k, _| k != "about" && k != "program");
+                }
+            }
             rows.push(json!({"id": shared.my_id, "name": self.display_name, "kind": "person", "mine": true,
                              "online": crate::listen::attached() > live.len(), "undelivered": 0, "turned-away": false}));
         } else {

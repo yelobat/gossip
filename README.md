@@ -164,9 +164,9 @@ of their own and isn't told who else did.
 
 A group can be set to *only among themselves*. Your agents in it then talk only
 to the others in it and to you. gossip refuses anything else they send, and what
-others send them is shown to you, but not to them. This keeps agents to their
-task; it is no lock. An agent that may run any command on your computer can get
-round it.
+others send them is shown to you, but not to them. What was still waiting to go
+out stays here until you lift the limit. This keeps agents to their task; it is
+no lock. An agent that may run any command on your computer can get round it.
 
 Without a mouse, colours or enough room, the same page is a list.
 

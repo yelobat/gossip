@@ -263,7 +263,8 @@ async fn serve_first<W, R>(
                     let (from, to) = crate::agents::parties_of(shared, &peer.id, false, seq);
                     shared.notifier.notify(
                         "file/declined",
-                        json!({"from": from, "to": to, "from-name": peer.name, "name": name}),
+                        json!({"from": from, "to": to, "from-name": peer.name, "name": name,
+                               "held": crate::groups::apart(&shared.store.lock().unwrap(), &shared.my_id, &from, &to)}),
                     )
                 }
                 FileDecision::Ask => {
@@ -286,7 +287,7 @@ async fn serve_first<W, R>(
                         tracing::warn!("cannot keep an offered file: {e}");
                         return;
                     }
-                    shared.notifier.notify("file/incoming", offer.note());
+                    shared.notifier.notify("file/incoming", offer.note(shared));
                 }
             }
             write_msg(send, &WireMsg::End).await.ok();
@@ -508,9 +509,18 @@ where
 
 /// Our messages to `peer` after number `after`. Those that name an agent wait
 /// until they update gossip: an older version takes them for forgeries, and
-/// yet confirms them.
+/// yet confirms them. What an agent said that has been limited since waits too.
 fn outgoing(shared: &Shared, peer: &PeerInfo, after: u64) -> Vec<LogEntry> {
-    let mut entries = shared.store.lock().unwrap().entries_after(&shared.my_master, &peer.master, after);
+    let mut entries = {
+        let store = shared.store.lock().unwrap();
+        let mut entries = store.entries_after(&shared.my_master, &peer.master, after);
+        entries.retain(|e| {
+            let (from, to) = (crate::agents::address(&shared.my_id, &e.by), crate::agents::address(&peer.id, &e.to));
+            // The person's own answer to a file goes, whoever that was for.
+            !matches!(e.kind.as_str(), "chat" | "file") || !crate::groups::apart(&store, &shared.my_id, &from, &to)
+        });
+        entries
+    };
     if !shared.knows_agents(&peer.id) {
         entries.retain(|e| e.by.is_empty() && e.to.is_empty());
     }

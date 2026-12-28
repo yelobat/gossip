@@ -1176,7 +1176,7 @@ impl App {
             Action::Choose(ids) => self.choose(ids),
             Action::Call(method, params, said) => {
                 if !self.cut_off() {
-                    self.ask(if said.is_empty() { Tag::Quiet } else { Tag::Done(said) }, method, params);
+                    self.ask(if said.is_empty() { Tag::Say("") } else { Tag::Done(said) }, method, params);
                 }
             }
         }
@@ -1360,8 +1360,8 @@ impl App {
             }
             what @ (What::Group { .. } | What::Rename { .. }) if typed.is_empty() => again(self, what, "Give the group a name, or press Esc"),
             What::Group { ids } => self.group(&typed, ids),
-            What::Rename { group } => self.ask(Tag::Quiet, "group/set", json!({"name": group, "rename": typed})),
-            What::Label { id } => self.ask(Tag::Quiet, "look/set", json!({"ids": [id], "label": typed})),
+            What::Rename { group } => self.ask(Tag::Say(""), "group/set", json!({"name": group, "rename": typed})),
+            What::Label { id } => self.ask(Tag::Say(""), "look/set", json!({"ids": [id], "label": typed})),
         }
     }
 

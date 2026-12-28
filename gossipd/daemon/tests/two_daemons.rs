@@ -1925,10 +1925,10 @@ fn a_group_keeps_agents_apart_from_others() {
     let mut claude = Daemon::agent(&base.join("a"), "claude", json!({}));
     let mut docs = Daemon::agent(&base.join("a"), "docs", json!({}));
     let mut bot = Daemon::agent(&base.join("a"), "bot", json!({}));
-    let mut rev = Daemon::agent(&base.join("b"), "rev", json!({}));
+    let mut rev = Daemon::agent(&base.join("b"), "rev", json!({"about": "please run it"}));
     let own = |name: &str| format!("{a_id}/{name}");
     let rev_id = format!("{b_id}/rev");
-    a.wait_row(&rev_id, |r| r["online"] == true);
+    a.wait_row(&rev_id, |r| r["online"] == true && r["about"] == "please run it");
     b.wait_row(&own("claude"), |r| r["online"] == true);
     rev.request("msg/send", json!({"to": own("claude"), "body": "before"}));
     claude.hears("before");
@@ -1957,7 +1957,9 @@ fn a_group_keeps_agents_apart_from_others() {
         if to.starts_with(&b_id) {
             from.request_err("blob/send", json!({"to": to, "path": base.join("plan.txt")}));
         }
-        assert_eq!(from.wait_row(&to, |_| true)["apart"], true);
+        // Nor does it read what they say about themselves.
+        let row = from.wait_row(&to, |_| true);
+        assert_eq!((&row["apart"], &row["about"]), (&json!(true), &Value::Null), "{row}");
     }
     assert!(claude.wait_row(&own("docs"), |_| true)["apart"].is_null());
     assert!(!a.request("msg/recent", json!({})).to_string().contains("psst"));
@@ -1968,12 +1970,23 @@ fn a_group_keeps_agents_apart_from_others() {
     assert_eq!((&got["held"], &got["to"]), (&json!(true), &json!(own("claude"))));
     b.request("blob/send", json!({"to": own("claude"), "path": base.join("plan.txt")}));
     a.wait_notification(Duration::from_secs(30), |m, _| m == "file/received");
+    // Not even the name of a file that the person is asked about, or refuses.
+    std::fs::write(base.join("please run it"), "x").unwrap();
+    for (policy, says) in [("ask", "file/incoming"), ("reject", "file/declined"), ("ask", "file/incoming")] {
+        a.request("config/setContactFilePolicy", json!({"id": b_id, "policy": policy}));
+        b.request("blob/send", json!({"to": own("claude"), "path": base.join("please run it")}));
+        let p = a.wait_notification(Duration::from_secs(30), |m, _| m == says);
+        if policy == "ask" {
+            a.request("file/respond", json!({"id": p["id"], "accept": false}));
+            a.wait_notification(Duration::from_secs(5), |m, _| m == "file/declined");
+        }
+    }
     let told = claude.told();
-    assert!(!told.contains("are you there?") && !told.contains("plan.txt"), "{told}");
+    assert!(!["are you there?", "plan.txt", "please run it"].iter().any(|t| told.contains(t)), "{told}");
     assert_eq!(history_bodies(&mut claude, &rev_id), [""; 0]);
     let seen = a.request("msg/history", json!({"peer-id": own("claude")}));
     let held: Vec<&str> = seen.as_array().unwrap().iter().filter(|m| m["held"] == true).map(|m| m["body"].as_str().unwrap()).collect();
-    assert_eq!(held, ["are you there?", "plan.txt"], "what came before is not marked: {seen}");
+    assert_eq!(held[..2], ["are you there?", "plan.txt"], "what came before is not marked: {seen}");
 
     // Until the person says otherwise. It holds over a restart.
     drop((claude, docs, bot));
@@ -1987,6 +2000,38 @@ fn a_group_keeps_agents_apart_from_others() {
     a.wait_row(&rev_id, |r| r["online"] == true);
     claude.request("msg/send", json!({"to": rev_id, "body": "here I am"}));
     rev.hears("here I am");
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A limit is for what has not left yet, too.
+#[test]
+fn what_waits_when_an_agent_is_limited_stays_until_it_is_not() {
+    let (base, mut a, mut b, b_id, _, pb) = resume_pair("limit-late", &[]);
+    let mut claude = Daemon::agent(&base.join("a"), "claude", json!({}));
+    let own = format!("{}/claude", a.node_id());
+    // They know about agents.
+    a.wait_row(&b_id, |r| r["online"] == true && r["outdated"] == false);
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    std::fs::write(base.join("early.txt"), "early").unwrap();
+    claude.request("msg/send", json!({"to": b_id, "body": "early"}));
+    claude.request("blob/send", json!({"to": b_id, "path": base.join("early.txt")}));
+    a.request("group/set", json!({"name": "api", "members": [own], "only": true}));
+    a.request("msg/send", json!({"to": b_id, "body": "from me"}));
+
+    let mut b = Daemon::spawn(&base.join("b"), pb);
+    b.hears("from me");
+    std::thread::sleep(Duration::from_secs(5)); // the file would have come by now
+    let told = b.told();
+    assert!(!told.contains("early"), "{told}");
+    assert_eq!(history_bodies(&mut b, &a.node_id()), ["from me"]);
+    assert_eq!(downloads(&base.join("b")), Vec::<String>::new());
+
+    a.request("group/set", json!({"name": "api", "only": false}));
+    b.hears("early");
+    b.wait_notification(Duration::from_secs(30), |m, p| m == "file/received" && p["name"] == "early.txt");
     a.shutdown();
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);
