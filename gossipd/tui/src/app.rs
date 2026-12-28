@@ -14,6 +14,8 @@ use crate::{paths, text, ui};
 const PAGE: u32 = 200;
 /// How long a finished transfer stays in view.
 const LINGER: f64 = 8.0;
+/// How long the way a message went is shown moving.
+pub const TRAFFIC: f64 = 8.0;
 /// How long the logo takes to arrive.
 pub const SPLASH: f64 = 1.1;
 
@@ -64,6 +66,32 @@ pub struct Last {
     pub body: String,
     pub ts: f64,
     pub mine: bool,
+    pub from: String,
+    pub from_name: String,
+    pub to: String,
+    pub to_name: String,
+}
+
+/// What is known about an agent, of ours or of a contact.
+#[derive(Default)]
+pub struct Agent {
+    pub about: String,
+    pub program: String,
+    /// The rest only of ours: where it works, since when, when it was last
+    /// here, and how many messages it sent and got.
+    pub folder: String,
+    pub since: Option<f64>,
+    pub sessions: u64,
+    pub seen: f64,
+    pub sent: u64,
+    pub received: u64,
+    /// It waits for a message, from this address or (empty) from anyone.
+    pub waiting: Option<String>,
+}
+
+/// An address is an account, and for an agent a slash and its name.
+pub fn account(id: &str) -> &str {
+    id.split('/').next().unwrap_or_default()
 }
 
 pub struct Person {
@@ -75,6 +103,10 @@ pub struct Person {
     pub undelivered: u64,
     pub turned_away: bool,
     pub files: String,
+    /// `None` for a person.
+    pub agent: Option<Agent>,
+    /// One of our own agents.
+    pub own: bool,
     pub last: Option<Last>,
     /// When they came or went, and when something new arrived.
     pub moved: f64,
@@ -83,8 +115,16 @@ pub struct Person {
 
 #[derive(Clone)]
 pub struct Msg {
-    pub id: String,
+    /// Unlike its number, unique.
+    pub key: String,
+    pub from: String,
+    pub from_name: String,
+    pub to: String,
+    pub to_name: String,
+    /// Written by the person at this screen.
     pub mine: bool,
+    /// On its way from here: by them, or by an agent of theirs.
+    pub sent: bool,
     pub kind: String,
     pub body: String,
     pub ts: f64,
@@ -107,7 +147,7 @@ pub struct Talk {
     /// The first message that was new when the conversation was opened.
     pub fresh: Option<String>,
     unread_then: u64,
-    /// Where received files were saved, by message id.
+    /// Where received files were saved, by message key.
     pub saved: HashMap<String, String>,
     /// Histories asked for and not here yet, and what arrived meanwhile.
     loading: u32,
@@ -135,8 +175,11 @@ impl Talk {
 
 pub struct Offer {
     pub id: String,
-    pub from: String,
+    /// The conversation it belongs to.
+    pub page: String,
     pub from_name: String,
+    /// The agent of ours it is for, if any.
+    pub for_name: String,
     pub name: String,
     pub size: u64,
     pub born: f64,
@@ -145,6 +188,8 @@ pub struct Offer {
 pub struct Transfer {
     pub id: String,
     to: String,
+    /// The agent of ours that sends it, if any.
+    pub by: String,
     pub to_name: String,
     pub name: String,
     pub size: u64,
@@ -211,6 +256,7 @@ pub enum Page {
     Help,
     Ticket,
     Transfers,
+    Agent,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -228,16 +274,26 @@ pub enum Action {
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Eyes {
+    Open,
+    Closed,
+    Left,
+    Right,
+}
+
 pub struct Choice {
     pub name: String,
     pub note: String,
-    pub online: Option<bool>,
+    /// Somebody: whether they are an agent, and whether they are there.
+    pub who: Option<(bool, bool)>,
     pub action: Action,
 }
 
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/add", "<ticket> [name]", "add someone from their ticket"),
     ("/ticket", "", "show your ticket, to be added"),
+    ("/agent", "", "let an agent write here"),
     ("/to", "<name>", "talk to someone"),
     ("/file", "<path>", "send a file or folder"),
     ("/accept", "[folder]", "save the offered file"),
@@ -247,7 +303,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/allow", "<name>", "save their files without asking"),
     ("/ask", "<name>", "ask about each of their files"),
     ("/block", "<name>", "take no files from them (they aren't told)"),
-    ("/remove", "<name>", "forget a contact"),
+    ("/remove", "<name>", "forget a contact or an agent"),
     ("/contacts", "", "find someone"),
     ("/history", "[n]", "load the last n messages"),
     ("/downloads", "", "where received files are saved"),
@@ -255,7 +311,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/export", "<file>", "back up your whole profile"),
     ("/id", "", "show your id"),
     ("/help", "", "keys and commands"),
-    ("/quit", "", "stop gossip and close"),
+    ("/quit", "", "close gossip"),
 ];
 
 /// Kinds that belong in a conversation; others are programs talking.
@@ -301,6 +357,8 @@ pub struct App {
     pub over: Option<Over>,
     pub over_since: f64,
     pub ticket: Option<(String, Option<String>)>,
+    /// What starts an agent of ours, for Claude Code.
+    pub agent_command: String,
     /// What is typed while there is nobody to write to.
     loose: Edit,
     pub slash: usize,
@@ -336,6 +394,7 @@ impl App {
             over: None,
             over_since: -9.0,
             ticket: None,
+            agent_command: String::new(),
             loose: Edit::default(),
             slash: 0,
             quit_until: -1.0,
@@ -423,7 +482,9 @@ impl App {
             && self.talk().is_some_and(|t| t.msgs.iter().rev().take(30).any(|m| m.mine && !m.delivered && m.failed.is_none()));
         let lingering = self.transfers.iter().filter_map(|t| t.ended).map(|e| e + LINGER - now);
         let ends = lingering.chain(self.toast.as_ref().map(|t| t.until - now)).filter(|d| *d > 0.0);
-        let next = ends.fold(f64::INFINITY, f64::min) + 0.01;
+        let agents = self.people.iter().flatten().filter(|p| p.agent.is_some() && !self.still && self.focused);
+        let faces = agents.filter_map(|p| Some(self.face(p).1 - now).filter(|d| d.is_finite()));
+        let next = ends.chain(faces).fold(f64::INFINITY, f64::min) + 0.01;
         if self.still {
             return next.is_finite().then_some(next);
         }
@@ -433,7 +494,7 @@ impl App {
             || self.toast.as_ref().is_some_and(|t| since(t.born, 0.4))
             || self.transfers.iter().any(|t| t.shown != t.share())
             || self.offers.iter().any(|o| since(o.born, 0.8))
-            || self.people.iter().flatten().any(|p| since(p.moved, 1.0) || since(p.wrote, 1.2))
+            || self.people.iter().flatten().any(|p| since(p.moved, 1.0) || since(p.wrote, if p.own { 0.5 } else { 1.2 }))
             || self.talk().is_some_and(|t| t.msgs.last().is_some_and(|m| since(m.born, 0.6)));
         if moving {
             Some(FAST)
@@ -442,6 +503,35 @@ impl App {
         } else {
             next.is_finite().then_some(next)
         }
+    }
+
+    /// What an agent's eyes do, and until when.
+    pub fn face(&self, p: &Person) -> (Eyes, f64) {
+        let now = self.now;
+        let agent = p.agent.as_ref();
+        if !p.online {
+            return (Eyes::Closed, f64::INFINITY);
+        }
+        if self.still {
+            return (Eyes::Open, f64::INFINITY);
+        }
+        if now - p.moved < 0.35 {
+            return (Eyes::Closed, p.moved + 0.35);
+        }
+        if p.own && now - p.wrote < TRAFFIC {
+            // Its arrow is moving; see `ui::way`.
+            return (Eyes::Open, now + 0.16);
+        }
+        if agent.is_some_and(|a| a.waiting.is_some()) {
+            let step = (now / 0.9).floor();
+            let eyes = [Eyes::Left, Eyes::Open, Eyes::Right, Eyes::Open][step as usize % 4];
+            return (eyes, (step + 1.0) * 0.9);
+        }
+        // Each blinks now and then, in its own time.
+        let n = p.id.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+        let every = 4.0 + (n % 30) as f64 / 10.0;
+        let round = (now / every).floor() * every;
+        if now - round < 0.15 { (Eyes::Closed, round + 0.15) } else { (Eyes::Open, round + every) }
     }
 
     /// How far along something is that began at `since` and takes `span`.
@@ -484,9 +574,46 @@ impl App {
         }
     }
 
-    /// The offer the keys act on: the oldest from whoever is in view.
+    /// The offer the keys act on: the oldest in the conversation in view.
     pub fn offer(&self) -> Option<&Offer> {
-        self.offers.iter().find(|o| Some(&o.from) == self.current.as_ref())
+        self.offers.iter().find(|o| Some(&o.page) == self.current.as_ref())
+    }
+
+    /// The conversations that show what goes from one address to another: of
+    /// each agent of ours that takes part, or else with the contact.
+    fn pages(&self, from: &str, to: &str) -> Vec<String> {
+        let ours = |a: &&str| account(a) == self.me;
+        let own: Vec<String> = [from, to].iter().filter(|a| ours(a) && a.contains('/')).map(|a| a.to_string()).collect();
+        if own.is_empty() {
+            return [from, to].iter().find(|a| !ours(a)).map(|a| a.to_string()).into_iter().collect();
+        }
+        own
+    }
+
+    /// Who sent this and to whom; what the daemon leaves out is us.
+    fn ends(&self, p: &Value) -> (String, String) {
+        let or_me = |a: String| if a.is_empty() { self.me.clone() } else { a };
+        (or_me(s(p, "from")), or_me(s(p, "to")))
+    }
+
+    fn msg(&self, m: &Value) -> Msg {
+        let (from, to) = self.ends(m);
+        Msg {
+            key: m["key"].as_str().map_or_else(|| format!("{from}:{}", s(m, "id")), str::to_string),
+            from_name: text::line(&s(m, "from-name")),
+            to_name: text::line(&s(m, "to-name")),
+            mine: from == self.me,
+            sent: account(&from) == self.me,
+            // Between us and our agents nothing has to travel.
+            delivered: m["delivered"].as_bool().unwrap_or(account(&from) != self.me || account(&to) == self.me),
+            from,
+            to,
+            kind: s(m, "kind"),
+            body: s(m, "body"),
+            ts: m["ts"].as_f64().unwrap_or(0.0),
+            failed: m["failed"].as_str().map(text::line),
+            born: self.now,
+        }
     }
 
     pub fn unread(&self) -> u64 {
@@ -558,6 +685,7 @@ impl App {
     fn page(&mut self, page: Page) {
         match page {
             Page::Ticket => self.ask_slow(Tag::Ticket, "contact/makeTicket", json!({})),
+            Page::Agent => self.out.push(Effect::Copy(self.agent_command.clone())),
             Page::Transfers => self.ask(Tag::Transfers, "transfer/list", json!({})),
             Page::Help => {}
         }
@@ -604,8 +732,8 @@ impl App {
         let Some(t) = self.talks.get_mut(id).filter(|t| t.loaded) else { return };
         let n = std::mem::take(&mut t.unread_then).max(unread) as usize;
         if n > 0 {
-            let theirs = t.msgs.iter().filter(|m| !m.mine && m.kind != "file-declined").rev();
-            t.fresh = theirs.take(n).last().map(|m| m.id.clone());
+            let theirs = t.msgs.iter().filter(|m| m.to == self.me && m.kind != "file-declined").rev();
+            t.fresh = theirs.take(n).last().map(|m| m.key.clone());
         }
     }
 
@@ -622,7 +750,7 @@ impl App {
         let people = self.people.as_deref().unwrap_or_default();
         let at = people.iter().position(|p| Some(&p.id) == self.current.as_ref()).map_or(0, |i| i + 1);
         let has = |p: &&Person| Some(&p.id) != self.current.as_ref()
-            && (p.unread > 0 || self.offers.iter().any(|o| o.from == p.id));
+            && (p.unread > 0 || self.offers.iter().any(|o| o.page == p.id));
         match people[at..].iter().chain(&people[..at]).find(has).map(|p| p.id.clone()) {
             Some(id) => self.open(&id),
             None => self.say("Nothing new"),
@@ -654,7 +782,7 @@ impl App {
     /// F2, F3, F4. With no offer in view, go to one first instead.
     fn answer_key(&mut self, key: u8) {
         let Some(id) = self.offer().map(|o| o.id.clone()) else {
-            match self.offers.first().map(|o| o.from.clone()) {
+            match self.offers.first().map(|o| o.page.clone()) {
                 Some(from) => self.open(&from),
                 None => self.say("No file is waiting for an answer"),
             }
@@ -759,7 +887,8 @@ impl App {
         let what = match self.current.clone() {
             _ if !self.draft().text.is_empty() => None,
             _ if is_ticket(&p) => Some(What::Ticket),
-            Some(to) => paths::dropped(&p).map(|_| What::SendFile { to }),
+            // An agent on this computer only needs to know where it is.
+            Some(to) => paths::dropped(&p).filter(|_| account(&to) != self.me).map(|_| What::SendFile { to }),
             None => None,
         };
         match what {
@@ -814,6 +943,7 @@ impl App {
             Command::Id => self.act(Action::MyId),
             Command::Quit => self.act(Action::Quit),
             Command::Ticket => self.page(Page::Ticket),
+            Command::Agent => self.page(Page::Agent),
             Command::Add(ticket, _) if ticket.is_empty() => self.prompt(What::Ticket),
             Command::Add(ticket, name) => self.add(&ticket, name.as_deref().unwrap_or("")),
             Command::Contacts => self.show(Over::Find { edit: Edit::default(), pick: 0 }),
@@ -924,11 +1054,17 @@ impl App {
             Action::Open(id) => self.open(&id),
             Action::Add => self.prompt(What::Ticket),
             Action::SendFile => match self.current.clone() {
+                Some(to) if account(&to) == self.me => self.say("Your agents are on this computer: just tell them where the file is"),
                 Some(to) => self.prompt(What::SendFile { to }),
                 None => self.say("Choose someone first with Ctrl+K"),
             },
             Action::Page(p) => self.page(p),
             Action::Files(id, rule) => {
+                // Whoever of theirs sends them.
+                let id = account(&id).to_string();
+                if id == self.me {
+                    return self.say("That is for people: agents on this computer send you no files");
+                }
                 let name = self.named(&id).map_or(String::new(), |p| p.name.clone());
                 let done = match rule {
                     "accept" => format!("Files from {name} are saved without asking"),
@@ -939,7 +1075,13 @@ impl App {
                 self.ask(Tag::Done(done), "config/setContactFilePolicy", json!({"id": id, "policy": rule}));
             }
             Action::FilesFromAll(rule) => self.ask(Tag::Say("Files from everyone {default}"), "config/setFilePolicy", json!({"default": rule})),
-            Action::Remove(id) => self.prompt(What::Remove { id }),
+            Action::Remove(id) => match self.named(&id) {
+                Some(p) if p.agent.is_some() && !p.own => {
+                    let owner = self.named(account(&id)).map_or("them", |p| &p.name);
+                    self.say(format!("{owner}'s agents come and go with {owner}"));
+                }
+                _ => self.prompt(What::Remove { id }),
+            },
             Action::Downloads => self.prompt(What::Downloads),
             Action::Backup => self.prompt(What::Backup),
             Action::MyId => {
@@ -955,16 +1097,17 @@ impl App {
     /// People and things to do that fit `query`, best first.
     pub fn choices(&self, query: &str) -> Vec<Choice> {
         let mut all: Vec<Choice> = Vec::new();
-        let mut add = |name: String, note: String, action| all.push(Choice { name, note, online: None, action });
+        let mut add = |name: String, note: String, action| all.push(Choice { name, note, who: None, action });
         let person = self.person();
-        if let Some(p) = person {
+        if let Some(p) = person.filter(|p| !p.own) {
             add(format!("Send {} a file", p.name), "Ctrl+O".into(), Action::SendFile);
         }
         add("Add someone".into(), "Ctrl+N".into(), Action::Add);
         add("My ticket".into(), "Ctrl+T".into(), Action::Page(Page::Ticket));
+        add("Add an agent".into(), String::new(), Action::Page(Page::Agent));
         add("Files on their way".into(), String::new(), Action::Page(Page::Transfers));
         add("Help".into(), "F1".into(), Action::Page(Page::Help));
-        if let Some(p) = person {
+        if let Some(p) = person.filter(|p| p.agent.is_none()) {
             for (rule, what) in [("ask", "ask me each time"), ("accept", "save without asking"), ("reject", "don't accept")] {
                 let now = if p.files == rule { "now".into() } else { String::new() };
                 add(format!("Files from {}: {what}", p.name), now, Action::Files(p.id.clone(), rule));
@@ -973,8 +1116,9 @@ impl App {
         add("Where received files go".into(), String::new(), Action::Downloads);
         add("Back up my profile".into(), String::new(), Action::Backup);
         add("My id".into(), String::new(), Action::MyId);
-        if let Some(p) = person {
-            add(format!("Remove {}", p.name), String::new(), Action::Remove(p.id.clone()));
+        if let Some(p) = person.filter(|p| p.own || p.agent.is_none()) {
+            let what = if p.own { "Forget" } else { "Remove" };
+            add(format!("{what} {}", p.name), String::new(), Action::Remove(p.id.clone()));
         }
         add("Close gossip".into(), "Ctrl+Q".into(), Action::Quit);
         let people = self.people.iter().flatten().map(|p| Choice {
@@ -984,7 +1128,7 @@ impl App {
                 Some(l) => format!("last message {}", ui::when(l.ts, self.clock)),
                 None => String::new(),
             },
-            online: Some(p.online),
+            who: Some((p.agent.is_some(), p.online)),
             action: Action::Open(p.id.clone()),
         });
         let q = query.trim().to_lowercase();
@@ -1146,7 +1290,7 @@ impl App {
             Tag::Talk(id) => self.set_talk(&id, &v),
             Tag::Saved(id) => {
                 let files = v.as_array().into_iter().flatten().filter(|f| f["direction"] == "received");
-                let saved = files.filter_map(|f| Some((s(f, "id"), f["path"].as_str()?.to_string())));
+                let saved = files.filter_map(|f| Some((s(f, "key"), f["path"].as_str()?.to_string())));
                 self.talks.entry(id).or_default().saved.extend(saved);
             }
             Tag::Ticket => {
@@ -1174,7 +1318,11 @@ impl App {
                         self.open(&next);
                     }
                 }
-                self.say(format!("Removed {}. Your history with them is kept.", text::line(&s(&v, "name"))));
+                let name = text::line(&s(&v, "name"));
+                self.say(match account(&id) == self.me {
+                    true => format!("Forgot {name}. It is back as soon as it runs again."),
+                    false => format!("Removed {name}. Your history with them is kept."),
+                });
             }
             Tag::Say("") => match v["status"].as_str() {
                 Some("waiting") => self.say(format!("{} will be sent when they come online", text::line(&s(&v, "name")))),
@@ -1211,14 +1359,37 @@ impl App {
                 undelivered: c["undelivered"].as_u64().unwrap_or(0),
                 turned_away: c["turned-away"] == true,
                 files: s(c, "files"),
-                last: l.is_object().then(|| Last { kind: s(l, "kind"), body: s(l, "body"), ts: l["ts"].as_f64().unwrap_or(0.0), mine: l["mine"] == true }),
+                own: c["mine"] == true,
+                agent: (c["kind"] == "agent").then(|| Agent {
+                    about: text::line(&s(c, "about")),
+                    program: text::line(&s(c, "program")),
+                    folder: text::line(&s(c, "folder")),
+                    since: c["since"].as_f64(),
+                    sessions: c["sessions"].as_u64().unwrap_or(0),
+                    seen: c["seen"].as_f64().unwrap_or(0.0),
+                    sent: c["sent"].as_u64().unwrap_or(0),
+                    received: c["received"].as_u64().unwrap_or(0),
+                    waiting: (c["doing"]["state"] == "waiting").then(|| s(&c["doing"], "with")),
+                }),
+                last: l.is_object().then(|| Last {
+                    kind: s(l, "kind"),
+                    body: s(l, "body"),
+                    ts: l["ts"].as_f64().unwrap_or(0.0),
+                    mine: l["mine"] == true,
+                    from: s(l, "from"),
+                    from_name: text::line(&s(l, "from-name")),
+                    to: s(l, "to"),
+                    to_name: text::line(&s(l, "to-name")),
+                }),
                 moved: match was {
                     Some(p) if p.online == online => p.moved,
                     None if first && !online => -9.0,
                     _ => self.now,
                 },
                 wrote: match was {
-                    Some(p) if unread <= p.unread => p.wrote,
+                    // Of our own agents everything counts, said or heard.
+                    Some(p) if c["mine"] == true && p.last.as_ref().map(|l| l.ts) == l["ts"].as_f64() => p.wrote,
+                    Some(p) if c["mine"] != true && unread <= p.unread => p.wrote,
                     None if first => -9.0,
                     _ => self.now,
                 },
@@ -1227,10 +1398,26 @@ impl App {
                 unread,
             }
         }).collect();
-        // Whoever wrote last is on top.
+        // Our agents first, those that run on top; then people, with their
+        // agents below them. Otherwise whoever wrote last.
+        let ts = |p: &Person| p.last.as_ref().map_or(0.0, |l| l.ts);
+        let mut groups: HashMap<String, (f64, String)> = HashMap::new();
+        for p in &people {
+            let g = groups.entry(account(&p.id).into()).or_insert((0.0, String::new()));
+            g.0 = g.0.max(ts(p));
+            if p.agent.is_none() {
+                g.1 = p.name.to_lowercase();
+            }
+        }
         people.sort_by(|a, b| {
-            let ts = |p: &Person| p.last.as_ref().map_or(0.0, |l| l.ts);
-            ts(b).total_cmp(&ts(a)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            let (ga, gb) = (&groups[account(&a.id)], &groups[account(&b.id)]);
+            let groups = if a.own && b.own { std::cmp::Ordering::Equal } else { gb.0.total_cmp(&ga.0).then_with(|| ga.1.cmp(&gb.1)).then_with(|| account(&a.id).cmp(account(&b.id))) };
+            let on = |p: &Person| p.agent.is_some() && !p.online;
+            b.own.cmp(&a.own).then(groups)
+                .then(a.agent.is_some().cmp(&b.agent.is_some()))
+                .then(on(a).cmp(&on(b)))
+                .then_with(|| ts(b).total_cmp(&ts(a)))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         // Removed by another client: whatever is being typed was for them, so
         // nobody else is opened in their place.
@@ -1240,7 +1427,9 @@ impl App {
             }
         }
         let nobody = people.is_empty();
-        let top = people.first().filter(|_| old.is_empty()).map(|p| p.id.clone());
+        // Where something happened last.
+        let top = people.iter().rev().max_by(|a, b| ts(a).total_cmp(&ts(b)));
+        let top = top.filter(|_| old.is_empty()).map(|p| p.id.clone());
         self.people = Some(people);
         if let (None, Some(id)) = (&self.current, top) {
             self.open(&id);
@@ -1253,28 +1442,17 @@ impl App {
 
     fn set_talk(&mut self, id: &str, v: &Value) {
         let list = v.as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut msgs: Vec<Msg> = list.iter().filter(|m| shown(&s(m, "kind"))).map(|m| self.msg(m)).collect();
         let t = self.talks.entry(id.to_string()).or_default();
-        let born: HashMap<(String, bool), f64> = t.msgs.iter().map(|m| ((m.id.clone(), m.mine), m.born)).collect();
+        let born: HashMap<&str, f64> = t.msgs.iter().map(|m| (m.key.as_str(), m.born)).collect();
+        msgs.iter_mut().for_each(|m| m.born = born.get(m.key.as_str()).copied().unwrap_or(-9.0));
         t.all = (list.len() as u32) < t.limit;
-        t.msgs = list.iter().filter(|m| shown(&s(m, "kind"))).map(|m| {
-            let mine = m["from"] != id;
-            let mid = s(m, "id");
-            Msg {
-                born: born.get(&(mid.clone(), mine)).copied().unwrap_or(-9.0),
-                id: mid,
-                mine,
-                kind: s(m, "kind"),
-                body: s(m, "body"),
-                ts: m["ts"].as_f64().unwrap_or(0.0),
-                delivered: m["delivered"] != false,
-                failed: m["failed"].as_str().map(text::line),
-            }
-        }).collect();
+        t.msgs = msgs;
         t.loaded = true;
         // What came since we asked may be missing from the answer.
         let late = if t.loading == 0 { std::mem::take(&mut t.late) } else { t.late.clone() };
         for m in late {
-            if !t.msgs.iter().any(|o| o.id == m.id && o.mine == m.mine) {
+            if !t.msgs.iter().any(|o| o.key == m.key) {
                 t.msgs.push(m);
             }
         }
@@ -1291,6 +1469,7 @@ impl App {
             self.transfers.push(Transfer {
                 id,
                 to: s(v, "to"),
+                by: s(v, "from").split_once('/').map_or(String::new(), |(_, agent)| text::line(agent)),
                 to_name: text::line(&s(v, "to-name")),
                 name: text::line(&s(v, "name")),
                 size: 0,
@@ -1315,66 +1494,85 @@ impl App {
         t.state = state;
     }
 
-    fn arrived(&mut self, with: &str, mine: bool, p: &Value) {
+    /// Something was said, by whomever to whomever.
+    fn arrived(&mut self, p: &Value) {
         self.stale = true;
-        let (id, kind) = (s(p, "id"), s(p, "kind"));
-        let msg = Msg { id: id.clone(), mine, kind: kind.clone(), body: s(p, "body"), ts: p["ts"].as_f64().unwrap_or(0.0), delivered: !mine, failed: None, born: self.now };
-        let Some(t) = self.talks.get_mut(with).filter(|_| shown(&kind)) else { return };
-        if t.loading > 0 {
-            t.late.push(msg.clone());
-        }
-        if !t.loaded || t.msgs.iter().any(|m| m.id == id && m.mine == mine) {
+        let msg = self.msg(p);
+        if !shown(&msg.kind) {
             return;
         }
-        let up = t.up;
-        let reading = up > 0 && self.current.as_deref() == Some(with);
-        let before = if reading { ui::extent(self).0 } else { 0 };
-        self.talks.get_mut(with).expect("just seen").msgs.push(msg);
-        // Someone reading further up keeps their place.
-        if reading {
-            let grown = ui::extent(self).0.saturating_sub(before);
-            self.talks.get_mut(with).expect("just seen").up = up + grown;
+        for with in self.pages(&msg.from, &msg.to) {
+            let Some(t) = self.talks.get_mut(&with) else { continue };
+            if t.loading > 0 {
+                t.late.push(msg.clone());
+            }
+            if !t.loaded || t.msgs.iter().any(|m| m.key == msg.key) {
+                continue;
+            }
+            let up = t.up;
+            let reading = up > 0 && self.current.as_ref() == Some(&with);
+            let before = if reading { ui::extent(self).0 } else { 0 };
+            self.talks.get_mut(&with).expect("just seen").msgs.push(msg.clone());
+            // Someone reading further up keeps their place.
+            if reading {
+                let grown = ui::extent(self).0.saturating_sub(before);
+                self.talks.get_mut(&with).expect("just seen").up = up + grown;
+            }
         }
     }
 
-    /// A file for `to` got there, or never will: the history says which.
-    fn settled(&mut self, to: &str) {
+    /// A file got there, or never will: the history says which.
+    fn settled(&mut self, p: &Value) {
         self.stale = true;
-        if self.talks.get(to).is_some_and(|t| t.loaded) {
-            self.load(to);
+        let (from, to) = self.ends(p);
+        for page in self.pages(&from, &to) {
+            if self.talks.get(&page).is_some_and(|t| t.loaded) {
+                self.load(&page);
+            }
         }
     }
 
     fn note(&mut self, method: &str, p: &Value) {
         match method {
-            "msg/received" => self.arrived(&s(p, "from"), false, p),
-            "msg/sent" => self.arrived(&s(p, "to"), true, p),
+            "msg/received" | "msg/sent" => self.arrived(p),
             "msg/delivered" => {
                 self.stale = true;
-                let id = s(p, "msg-id");
-                if let Some(t) = self.talks.get_mut(&s(p, "to")) {
-                    // A file has only arrived once its bytes have.
-                    let sent = t.msgs.iter_mut().chain(&mut t.late).filter(|m| m.mine && m.id == id && m.kind != "file");
-                    sent.for_each(|m| m.delivered = true);
+                let (from, to) = self.ends(p);
+                let key = p["key"].as_str().map_or_else(|| format!("{from}:{}", s(p, "msg-id")), str::to_string);
+                for page in self.pages(&from, &to) {
+                    if let Some(t) = self.talks.get_mut(&page) {
+                        // A file has only arrived once its bytes have.
+                        let sent = t.msgs.iter_mut().chain(&mut t.late).filter(|m| m.key == key && m.kind != "file");
+                        sent.for_each(|m| m.delivered = true);
+                    }
                 }
             }
-            "msg/read" | "peer/presence" | "queue/update" | "contact/changed" => self.stale = true,
+            "contact/changed" => {
+                self.stale = true;
+                let by = text::line(&s(p, "added-by"));
+                if !by.is_empty() {
+                    self.say(format!("{by} added {} to your contacts", text::line(&s(p, "name"))));
+                }
+            }
+            "msg/read" | "peer/presence" | "queue/update" => self.stale = true,
             "transfer/update" => {
                 self.set_transfer(p, false);
                 if p["state"] == "done" {
-                    self.settled(&s(p, "to"));
+                    self.settled(p);
                 }
             }
             "transfer/failed" => {
-                self.settled(&s(p, "to"));
+                self.settled(p);
                 self.warn(format!("Could not send {}: {}", text::line(&s(p, "name")), text::line(&s(p, "error"))));
             }
             "file/incoming" => {
                 let id = s(p, "id");
                 if !self.offers.iter().any(|o| o.id == id) {
+                    let (from, to) = self.ends(p);
                     self.offers.push(Offer {
                         id,
-                        from: s(p, "from"),
+                        page: self.pages(&from, &to).into_iter().next().unwrap_or_default(),
+                        for_name: to.split_once('/').map_or(String::new(), |(_, agent)| text::line(agent)),
                         from_name: text::line(&s(p, "from-name")),
                         name: text::line(&s(p, "name")),
                         size: p["size"].as_u64().unwrap_or(0),
@@ -1384,9 +1582,11 @@ impl App {
             }
             "file/answered" => self.offers.retain(|o| o.id != s(p, "id")),
             "file/received" => {
-                let (from, name) = (s(p, "from"), text::line(&s(p, "name")));
-                self.say(format!("Saved {name} to {}", text::tilde(&s(p, "path"))));
-                self.ask(Tag::Saved(from.clone()), "file/list", json!({"peer-id": from}));
+                let (from, to) = self.ends(p);
+                self.say(format!("Saved {} to {}", text::line(&s(p, "name")), text::tilde(&s(p, "path"))));
+                for page in self.pages(&from, &to) {
+                    self.ask(Tag::Saved(page.clone()), "file/list", json!({"peer-id": page}));
+                }
             }
             "log" => {
                 if let Some(m) = p["message"].as_str() {

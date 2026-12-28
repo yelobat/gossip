@@ -526,7 +526,7 @@ fn every_screen_fits_every_window() {
     d.note("transfer/update", json!({"id": "t", "to": id, "to-name": id, "name": "名前.tar", "size": 0, "sent": 9, "state": "sending"}));
     let draft = "日本語 text\nand more ".repeat(6);
     type Prepare = fn(&mut Desk);
-    let screens: [Prepare; 9] = [
+    let screens: [Prepare; 11] = [
         |_| {},
         |d| d.key(KeyCode::Char('k'), CTRL),
         |d| d.key(KeyCode::Char('o'), CTRL),
@@ -536,6 +536,14 @@ fn every_screen_fits_every_window() {
         |d| d.enter("/transfers"),
         |d| d.typed("/"),
         |d| d.app.people = Some(Vec::new()),
+        |d| d.enter("/agent"),
+        |d| {
+            d.key(KeyCode::Esc, NONE);
+            d.note("contact/changed", json!({}));
+            d.go(Event::Reply(Tag::People, Ok(with_agents())));
+            d.app.open("me/claude");
+            d.app.talks.get_mut("me/claude").unwrap().draft.take();
+        },
     ];
     for (i, prepare) in screens.iter().enumerate() {
         if i == 7 {
@@ -607,4 +615,163 @@ fn closing_takes_two_presses_and_the_ticket_is_copied() {
     d.sees("works on this network only");
     let s = d.screen();
     assert_eq!(s.lines().find(|l| l.contains("gossip:mine")).unwrap().replace(['│', ' '], ""), "gossip:mine");
+}
+
+// ---- agents
+
+/// "me" with the agents claude (talking to sam's) and bot (away), and sam
+/// with an agent of theirs.
+fn with_agents() -> Value {
+    let mut claude = contact("me/claude", true, 0, NOON - 3.0);
+    let own = json!({"name": "claude", "kind": "agent", "mine": true, "about": "the api", "program": "Claude Code 2.1",
+                     "folder": "/work/api", "since": NOON - 60.0, "sessions": 1, "sent": 14, "received": 12, "seen": NOON,
+                     "doing": null, "path": null,
+                     "last": {"body": "is it ready?", "kind": "chat", "ts": NOON - 3.0, "mine": false, "delivered": true,
+                              "from": "me/claude", "from-name": "claude", "to": "sam/rev", "to-name": "sam/rev"}});
+    let set = |c: &mut Value, with: &Value| with.as_object().unwrap().iter().for_each(|(k, v)| c[k] = v.clone());
+    set(&mut claude, &own);
+    let mut bot = contact("me/bot", false, 0, NOON - 900.0);
+    set(&mut bot, &own);
+    set(&mut bot, &json!({"name": "bot", "about": "", "program": "", "since": null, "sessions": 0, "last": null, "sent": 0, "received": 0}));
+    let mut rev = contact("sam/rev", true, 0, 0.0);
+    set(&mut rev, &json!({"kind": "agent", "about": "reviews", "program": "Claude Code 2.0", "last": null}));
+    json!([contact("sam", true, 0, NOON - 500.0), rev, contact("mira", true, 0, NOON - 90.0), claude, bot])
+}
+
+fn said(key: &str, from: &str, to: &str, body: &str) -> Value {
+    let name = |a: &str| if a == "me" { "Ann".to_string() } else { a.trim_start_matches("me/").to_string() };
+    json!({"id": key, "key": key, "from": from, "from-name": name(from), "to": to, "to-name": name(to),
+           "kind": "chat", "body": body, "ts": NOON})
+}
+
+#[test]
+fn agents_and_people_are_told_apart() {
+    let mut d = Desk::new(with_agents());
+    let s = d.screen();
+    let at = |what: &str| s.find(what).unwrap_or_else(|| panic!("no {what:?} in\n{s}"));
+    // Yours first, those that run before those that don't; then people, each
+    // with their agents below them.
+    assert!(at("Agents") < at("◆ claude") && at("◆ claude") < at("◇ bot") && at("◇ bot") < at("People"), "{s}");
+    assert!(at("People") < at("● mira") && at("● mira") < at("● sam") && at("● sam") < at("◆ sam/rev"), "{s}");
+    assert_eq!(s.matches("█▜▛█").count(), 3, "a square face for each agent that runs, and in the heading\n{s}");
+    assert!(s.contains("▃▆▆▃"), "head and shoulders for a person\n{s}");
+    d.sees("1 agent running, 2 of 2 people online");
+    // Whom it talks to, and which one it is.
+    d.sees("→ sam/rev: is it ready?");
+    for what in ["claude", "Claude Code 2.1", "the api", "/work/api", "14 sent, 12 received"] {
+        d.sees(what);
+    }
+    d.key(KeyCode::Down, KeyModifiers::ALT);
+    d.sees("not running");
+    d.enter("/to sam/rev");
+    d.sees("sam's agent");
+    d.sees("reviews");
+}
+
+#[test]
+fn a_persons_agents_can_be_followed() {
+    let mut d = Desk::new(with_agents());
+    assert_eq!(d.app.current.as_deref(), Some("me/claude"), "where something happened last");
+    let mut first = said("a1", "me/claude", "sam/rev", "is it ready?");
+    first["delivered"] = json!(true);
+    d.answer("msg/history", json!([first]));
+    d.sees("claude → ◆ sam/rev");
+    // What arrives for the agent, or leaves from it, joins in; nothing of it
+    // counts as unread or as said by me.
+    d.note("msg/received", said("a2", "sam/rev", "me/claude", "nearly"));
+    d.sees("sam/rev → ◆ claude");
+    d.sees("nearly");
+    d.note("msg/sent", said("a3", "me/claude", "sam/rev", "thanks"));
+    d.sees("thanks  ”“ sending");
+    d.note("msg/delivered", json!({"msg-id": "a3", "key": "a3", "from": "me/claude", "to": "sam/rev"}));
+    d.sees("thanks  ”“ delivered");
+    assert_eq!(d.app.unread(), 0);
+    d.misses("You");
+    // Between two of mine: on both their pages, once.
+    for method in ["msg/sent", "msg/received"] {
+        d.note(method, said("a4", "me/claude", "me/bot", "your turn"));
+    }
+    assert_eq!(d.screen().matches("your turn").count(), 1);
+    // I can join in, and it is clear that it is me.
+    d.enter("stop that");
+    assert_eq!(d.take("msg/send").unwrap().1, json!({"to": "me/claude", "body": "stop that"}));
+    for method in ["msg/sent", "msg/received"] {
+        d.note(method, said("a5", "me", "me/claude", "stop that"));
+    }
+    d.sees("You → ◆ claude");
+    d.sees("stop that  ”“ delivered");
+    // None of it is in the conversation with sam.
+    d.enter("/to sam");
+    d.answer("msg/history", json!([]));
+    d.misses("nearly");
+}
+
+/// Ids are numbered per pair of accounts, so an agent's page has many alike.
+#[test]
+fn messages_with_the_same_number_are_all_shown() {
+    let mut d = Desk::new(with_agents());
+    let mut both = [said("x", "sam/rev", "me/claude", "one"), said("y", "mira/bot", "me/claude", "two")];
+    both.iter_mut().for_each(|m| m["id"] = json!("m1"));
+    d.answer("msg/history", json!([both[0]]));
+    d.note("msg/received", both[1].clone());
+    d.sees("one");
+    d.sees("two");
+}
+
+#[test]
+fn what_an_agent_waits_for_is_shown() {
+    let mut d = Desk::new(with_agents());
+    let mut list = with_agents();
+    list[3]["doing"] = json!({"state": "waiting", "with": "sam/rev"});
+    d.note("contact/changed", json!({"id": "me/claude"}));
+    d.answer("contact/list", list);
+    d.sees("waiting for sam/rev");
+    assert_eq!(d.app.next_frame(), None, "no motion was asked for");
+    d.app.still = false;
+    d.app.now = 100.0;
+    let wait = d.app.next_frame().expect("its eyes look around");
+    assert!(wait > 0.2, "that needs no more than a few pictures a second, not one every {wait}");
+    d.go(Event::Focus(false));
+    assert_eq!(d.app.next_frame(), None, "nobody is looking");
+}
+
+#[test]
+fn a_file_for_an_agent_waits_on_its_page() {
+    let mut d = Desk::new(with_agents());
+    d.enter("/to mira");
+    d.note("file/incoming", json!({"id": "o1", "from": "sam/rev", "from-name": "sam/rev", "to": "me/claude", "name": "plan.txt", "size": 5}));
+    d.sees("sam/rev sent claude a file");
+    d.key(KeyCode::Tab, NONE);
+    assert_eq!(d.app.current.as_deref(), Some("me/claude"));
+    d.key(KeyCode::F(2), NONE);
+    assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "o1", "accept": true}));
+}
+
+#[test]
+fn agents_are_managed_as_agents() {
+    let mut d = Desk::new(with_agents());
+    // On this computer there is nothing to send: a dropped file is its path.
+    let path = std::env::current_exe().unwrap().display().to_string();
+    d.go(Event::Paste(path.clone()));
+    assert_eq!(d.app.draft().text, path);
+    d.key(KeyCode::Char('u'), CTRL);
+    // Files are allowed per person, whoever of theirs sends them.
+    d.enter("/block sam/rev");
+    assert_eq!(d.take("config/setContactFilePolicy").unwrap().1, json!({"id": "sam", "policy": "reject"}));
+    d.enter("/block claude");
+    assert!(d.take("config/setContactFilePolicy").is_none());
+    d.enter("/remove sam/rev");
+    d.sees("sam's agents come and go with sam");
+    d.key(KeyCode::Char('u'), CTRL);
+    d.enter("/remove bot");
+    d.sees("Forget bot?");
+    d.enter("bot");
+    assert_eq!(d.take("contact/remove").unwrap().1, json!({"id": "me/bot"}));
+    // One of them added somebody.
+    d.note("contact/changed", json!({"id": "zoe", "name": "zoe", "added-by": "claude"}));
+    d.sees("claude added zoe to your contacts");
+    d.app.agent_command = "claude mcp add gossip -- /x/gossip-mcp".into();
+    d.enter("/agent");
+    d.sees("claude mcp add gossip -- /x/gossip-mcp");
+    assert_eq!(d.other, [Effect::Copy("claude mcp add gossip -- /x/gossip-mcp".into())]);
 }

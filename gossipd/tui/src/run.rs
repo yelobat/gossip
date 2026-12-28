@@ -71,6 +71,7 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
     let theme = Theme::detect();
     let mut app = App::new(String::new());
     app.still = args.still;
+    app.agent_command = crate::agent_command(&args.data_dir);
     if let Ok(size) = terminal.size() {
         app.size = (size.width, size.height);
     }
@@ -144,7 +145,7 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
                 match effect {
                     Effect::Quit => {
                         if let Some((client, _)) = &link {
-                            client.request_timeout("shutdown", json!({}), Duration::from_secs(3)).ok();
+                            client.request_timeout("shutdown", json!({"if-last": true}), Duration::from_secs(3)).ok();
                         }
                         return Ok(());
                     }

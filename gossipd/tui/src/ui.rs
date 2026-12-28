@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{words, App, Msg, Offer, Over, Page, Person, Talk, Transfer, What, COMMANDS, SPLASH};
+use crate::app::{account, words, App, Eyes, Last, Msg, Offer, Over, Page, Person, Talk, Transfer, What, COMMANDS, SPLASH, TRAFFIC};
 use crate::edit::Edit;
 use crate::theme::Theme;
 use crate::{logo, paths, plain, text};
@@ -144,12 +144,32 @@ fn pieces(s: &str, width: u16, style: Style) -> impl Iterator<Item = Row> {
     all.chunks(width.max(1) as usize).map(|c| row([(&c.iter().collect::<String>(), style)])).collect::<Vec<_>>().into_iter()
 }
 
+// ---- who is who: people are round, agents are square
+
+const HEAD_AND_SHOULDERS: [&str; 2] = [" ▆▆ ", "▃▆▆▃"];
+
+fn icon(app: &App, theme: Theme, p: &Person) -> ([&'static str; 2], Style) {
+    let face = match app.face(p).0 {
+        _ if p.agent.is_none() => HEAD_AND_SHOULDERS,
+        Eyes::Open => ["█▜▛█", "█▟▙█"],
+        Eyes::Closed => ["████", "█▟▙█"],
+        Eyes::Left => ["▛█▜█", "▙█▟█"],
+        Eyes::Right => ["█▛█▜", "█▙█▟"],
+    };
+    let style = if p.online { theme.fade(theme.person(&p.id), app.k(p.moved, 0.7).max(0.3)) } else { theme.line() };
+    (face, style)
+}
+
+/// Rows of the heading above a conversation: with a face, if there is room.
+const TALL: u16 = 3;
+
 // ---- where things go
 
 struct Places {
     top: bool,
     side: Option<Rect>,
-    head: Option<u16>,
+    /// Where it starts, and how many rows it has.
+    head: Option<(u16, u16)>,
     talk: Rect,
     card: Rect,
     /// With its frame, if there is room for one.
@@ -164,8 +184,9 @@ fn places(app: &App) -> Places {
     let y0 = if top { 3 } else { 0 };
     let hints = (h >= 8).then(|| h - 1);
     let bottom = h - if h >= 24 { 2 } else { hints.is_some() as u16 };
-    let side = (w >= 72).then(|| Rect::new(0, y0, 33, bottom - y0));
-    let (x, width) = if side.is_some() { (35, w - 36) } else { (0, w) };
+    let across = if w >= 100 { 39 } else { 33 };
+    let side = (w >= 72).then(|| Rect::new(0, y0, across, bottom - y0));
+    let (x, width) = if side.is_some() { (across + 2, w - across - 3) } else { (0, w) };
 
     let framed = bottom - y0 >= 6;
     let edge = framed as u16;
@@ -173,8 +194,12 @@ fn places(app: &App) -> Places {
     let ch = (typed.clamp(1, (h / 4).max(1)) + 2 * edge).min(bottom - y0);
     let compose = Rect::new(x, bottom - ch, width, ch);
 
-    let head = (compose.y - y0 >= 5).then_some(y0);
-    let start = y0 + if head.is_some() { 2 } else { 0 };
+    let head = match compose.y - y0 {
+        0..=4 => None,
+        5..=11 => Some((y0, 2)),
+        _ => Some((y0, TALL)),
+    };
+    let start = y0 + head.map_or(0, |(_, rows)| rows);
     let room = compose.y - start;
     let gap = (room >= 8) as u16;
     let card = match app.offer() {
@@ -212,7 +237,7 @@ pub fn extent(app: &App) -> (usize, usize) {
 /// The conversation's newest rows, at least `need` of them if there are.
 fn conversation(app: &App, theme: Theme, width: u16, need: usize) -> Vec<Row> {
     let (Some(person), Some(talk)) = (app.person(), app.talk()) else { return Vec::new() };
-    let newest_mine = talk.msgs.iter().rposition(|m| m.mine);
+    let newest_mine = talk.msgs.iter().rposition(|m| m.sent);
     let mut rows: Vec<Row> = Vec::new();
     for i in (0..talk.msgs.len()).rev() {
         if rows.len() >= need {
@@ -227,6 +252,8 @@ fn conversation(app: &App, theme: Theme, width: u16, need: usize) -> Vec<Row> {
     }
     if rows.len() < need {
         let first = match (talk.loaded, talk.all, talk.msgs.is_empty()) {
+            (true, true, true) if person.own => format!("{} has said and heard nothing yet.", person.name),
+            (true, true, false) if person.own => format!("The first that {} said or heard", person.name),
             (true, true, true) => format!("Say hello to {}.", person.name),
             (true, true, false) => format!("The beginning of your conversation with {}", person.name),
             _ => "Loading…".into(),
@@ -241,7 +268,7 @@ fn message(app: &App, theme: Theme, person: &Person, talk: &Talk, i: usize, widt
     let m = &talk.msgs[i];
     let before = i.checked_sub(1).map(|j| &talk.msgs[j]);
     let new_day = before.is_none_or(|b| local(b.ts).map(|t| t.date_naive()) != local(m.ts).map(|t| t.date_naive()));
-    let fresh = !m.mine && talk.fresh.as_ref() == Some(&m.id);
+    let fresh = talk.fresh.as_ref() == Some(&m.key);
     let mut rows = Vec::new();
     if new_day {
         rows.extend((i > 0).then(blank));
@@ -250,19 +277,36 @@ fn message(app: &App, theme: Theme, person: &Person, talk: &Talk, i: usize, widt
     if fresh {
         rows.push(rule("New", width, theme.accent(), theme.accent()));
     }
-    if new_day || fresh || before.is_none_or(|b| b.mine != m.mine || m.ts - b.ts > 300.0) {
+    if new_day || fresh || before.is_none_or(|b| b.from != m.from || b.to != m.to || m.ts - b.ts > 300.0) {
         rows.push(blank());
-        let (who, style) = if m.mine { ("You", theme.strong()) } else { (person.name.as_str(), theme.person(&person.id)) };
-        rows.push(row([(who, style), ("  ", theme.text()), (&plain::hhmm(m.ts), theme.dim())]));
+        let kind = |address: &str| if address.contains('/') { "◆ " } else { "● " };
+        let who = |address: &str, name: &str| match address == app.me {
+            true => ("You".to_string(), theme.strong()),
+            false if address == person.id || name.is_empty() => (person.name.clone(), theme.person(&person.id)),
+            false => (name.to_string(), theme.person(address)),
+        };
+        let mut head = row([]);
+        let (from, style) = who(&m.from, &m.from_name);
+        if person.agent.is_some() {
+            head.parts.push((kind(&m.from).into(), style));
+        }
+        head.parts.push((from, style));
+        if person.own {
+            // An agent talks to many: say to whom each time.
+            let (to, style) = who(&m.to, &m.to_name);
+            head.parts.extend([(" → ".into(), theme.dim()), (kind(&m.to).into(), style), (to, style)]);
+        }
+        head.parts.extend([("  ".into(), theme.text()), (plain::hhmm(m.ts), theme.dim())]);
+        rows.push(head);
     }
     match m.kind.as_str() {
         "file" => {
             let name = words(&m.kind, &m.body);
-            let arrow = if m.mine { ("↑ ", theme.accent()) } else { ("↓ ", theme.online()) };
+            let arrow = if m.sent { ("↑ ", theme.accent()) } else { ("↓ ", theme.online()) };
             rows.push(row([arrow, (&text::clip(&name, (width as usize).saturating_sub(2)), theme.strong())]));
-            let note = match talk.saved.get(&m.id) {
-                Some(path) if !m.mine => Some(format!("saved: {}", text::tilde(path))),
-                _ if !m.mine && app.offers.iter().any(|o| o.from == person.id && o.name == name) => Some("waiting for your answer".into()),
+            let note = match talk.saved.get(&m.key) {
+                Some(path) if !m.sent => Some(format!("saved: {}", text::tilde(path))),
+                _ if !m.sent && app.offers.iter().any(|o| o.page == person.id && o.name == name) => Some("waiting for your answer".into()),
                 _ => None,
             };
             rows.extend(note.map(|n| row([("  ", theme.text()), (&text::clip(&n, (width as usize).saturating_sub(2)), theme.dim())])));
@@ -270,7 +314,7 @@ fn message(app: &App, theme: Theme, person: &Person, talk: &Talk, i: usize, widt
         "chat" => rows.extend(para(&m.body, width, theme.text())),
         kind => rows.extend(para(&words(kind, &m.body), width, theme.dim())),
     }
-    if m.mine && m.kind != "file-declined" {
+    if m.sent && m.kind != "file-declined" {
         mark(app, theme, person, m, newest_mine, width, &mut rows);
     }
     rows
@@ -284,14 +328,15 @@ fn mark(app: &App, theme: Theme, person: &Person, m: &Msg, newest: bool, width: 
         last.parts.push((format!("  {}", text::clip(why, room)), theme.warn()));
         return;
     }
+    let to = app.named(&m.to).or_else(|| app.named(account(&m.to))).unwrap_or(person);
     let (first, second, note) = if m.delivered {
         (theme.strong(), theme.accent(), "delivered".to_string())
-    } else if person.online {
+    } else if to.online {
         let turn = !app.still && (app.now * 4.0) as u64 % 2 == 1;
         let (a, b) = if turn { (theme.line(), theme.accent()) } else { (theme.strong(), theme.line()) };
         (a, b, "sending".into())
     } else {
-        (theme.strong(), theme.line(), format!("waiting for {}", person.name))
+        (theme.strong(), theme.line(), format!("waiting for {}", to.name))
     };
     // Without colour, a mark that isn't there yet must not be drawn at all.
     let second_mark = if m.delivered || matches!(theme, Theme::Full { .. }) { logo::SECOND } else { " " };
@@ -337,8 +382,8 @@ pub fn draw(app: &App, theme: Theme, buf: &mut Buffer) -> Option<(u16, u16)> {
     }
     match app.person() {
         Some(person) => {
-            if let Some(y) = p.head {
-                heading(app, &mut pen, person, y, p.compose);
+            if let Some(at) = p.head {
+                heading(app, &mut pen, person, at, p.compose);
             }
             let need = p.talk.height as usize + app.talk().map_or(0, |t| t.up);
             let rows = conversation(app, theme, p.talk.width, need);
@@ -352,7 +397,10 @@ pub fn draw(app: &App, theme: Theme, buf: &mut Buffer) -> Option<(u16, u16)> {
                 card(app, &mut pen, o, p.card);
             }
         }
-        None => welcome(app, &mut pen, Rect { y: p.head.unwrap_or(p.talk.y), height: p.compose.y - p.head.unwrap_or(p.talk.y), ..p.talk }),
+        None => {
+            let y = p.head.map_or(p.talk.y, |(y, _)| y);
+            welcome(app, &mut pen, Rect { y, height: p.compose.y - y, ..p.talk })
+        }
     }
     let mut cursor = compose(app, &mut pen, &p);
     slash_menu(app, &mut pen, &p);
@@ -412,22 +460,50 @@ fn header(app: &App, pen: &mut Pen) {
         pen.put(x + 3, 1, "Connection to the background service lost. Trying again.", t.warn(), w.saturating_sub(x + 4));
         return;
     }
-    let people = app.people.as_deref().unwrap_or_default();
-    if !people.is_empty() {
-        let online = people.iter().filter(|p| p.online).count();
-        pen.end(w.saturating_sub(2), 1, &format!("{online} of {} online", people.len()), t.dim());
+    let all = app.people.as_deref().unwrap_or_default();
+    if all.is_empty() {
+        return;
     }
+    let people = all.iter().filter(|p| p.agent.is_none());
+    let mut say = format!("{} of {} online", people.clone().filter(|p| p.online).count(), people.count());
+    let agents = all.iter().filter(|p| p.own);
+    if agents.clone().next().is_some() {
+        let on = agents.filter(|p| p.online).count();
+        say = format!("{on} agent{} running, {}", if on == 1 { "" } else { "s" }, say.replace(" online", " people online"));
+    }
+    pen.end(w.saturating_sub(2), 1, &say, t.dim());
 }
 
 fn dot(app: &App, theme: Theme, p: &Person) -> (&'static str, Style) {
+    let agent = p.agent.is_some();
     if !p.online {
-        return ("○", theme.dim());
+        return (if agent { "◇" } else { "○" }, theme.dim());
     }
-    match app.k(p.moved, 0.7) {
-        k if k < 0.35 => ("∙", theme.online()),
-        k if k < 0.7 => ("◉", theme.online()),
-        _ => ("●", theme.online()),
-    }
+    let glyph = match app.k(p.moved, 0.7) {
+        k if k < 0.35 => "∙",
+        k if k < 0.7 => if agent { "◈" } else { "◉" },
+        _ => if agent { "◆" } else { "●" },
+    };
+    (glyph, theme.online())
+}
+
+/// Which way the last message of an agent went. A light runs along it for a
+/// while after each.
+fn way(app: &App, theme: Theme, p: &Person, l: &Last) -> Vec<(String, Style)> {
+    let out = l.from == p.id;
+    let ago = app.now - p.wrote;
+    let lit = (!app.still && (0.0..TRAFFIC).contains(&ago)).then(|| (ago / 0.16) as usize % 5);
+    let glyphs = if out { ["─", "─", "→"] } else { ["←", "─", "─"] };
+    let cell = |i: usize| {
+        let along = if out { i } else { 2 - i };
+        let style = if lit == Some(along) { theme.accent() } else { theme.dim() };
+        (glyphs[i].to_string(), style)
+    };
+    let (id, name) = if out { (&l.to, &l.to_name) } else { (&l.from, &l.from_name) };
+    let other = if *id == app.me { "you" } else { name };
+    let mut parts: Vec<_> = (0..3).map(cell).collect();
+    parts.push((format!(" {other}: "), theme.dim()));
+    parts
 }
 
 fn sidebar(app: &App, pen: &mut Pen, r: Rect) {
@@ -443,7 +519,8 @@ fn sidebar(app: &App, pen: &mut Pen, r: Rect) {
             let k = app.k(o.born, 0.35);
             let x = pen.end(right, y, &text::size(o.size), t.fade(t.dim(), k));
             pen.put(2, y, &o.name, t.fade(t.accent(), k), x.saturating_sub(3));
-            pen.put(2, y + 1, &format!("from {}", o.from_name), t.fade(t.dim(), k), 29);
+            let whom = if o.for_name.is_empty() { String::new() } else { format!(" for {}", o.for_name) };
+            pen.put(2, y + 1, &format!("from {}{whom}", o.from_name), t.fade(t.dim(), k), right - 2);
             y += 2;
         }
         if app.offers.len() > 2 {
@@ -467,52 +544,91 @@ fn sidebar(app: &App, pen: &mut Pen, r: Rect) {
     }
 
     let people = app.people.as_deref().unwrap_or_default();
-    pen.put(2, y, "People", t.strong(), 29);
-    y += 1;
-    if people.is_empty() {
-        pen.put(2, y, "Nobody yet", t.dim(), 29);
-        return;
-    }
+    let title = |i: usize| match people[i].own {
+        true if i == 0 => Some("Agents"),
+        false if i == 0 || people[i - 1].own => Some("People"),
+        _ => None,
+    };
+    let nobody = people.iter().all(|p| p.own);
+    let titles = (0..people.len()).filter(|i| title(*i).is_some()).count() + 2 * nobody as usize;
     let room = bottom.saturating_sub(y) as usize;
-    let each = if people.len() * 3 <= room + 1 { 3 } else { 2 };
-    let fit = (room / 2).max(1).min(if each == 3 { people.len() } else { room / 2 }.max(1));
+    // With a face each, if they all fit.
+    let each = if people.len() * 3 + titles <= room + 1 { 3 } else { 2 };
+    let rows = |i: usize| each + title(i).map_or(0, |_| if i > 0 && each == 2 { 2 } else { 1 });
     let at = people.iter().position(|p| Some(&p.id) == app.current.as_ref()).unwrap_or(0);
-    let from = (at + 1).saturating_sub(fit).min(people.len().saturating_sub(fit));
-    for (i, p) in people.iter().enumerate().skip(from).take(fit) {
-        let here = i == at && app.current.is_some();
-        person(app, pen, p, y, right, here);
-        y += each;
+    // As far down as it takes to see the one that is open, and no further.
+    let mut from = 0;
+    while from < at && (from..=at).map(rows).sum::<usize>() > room {
+        from += 1;
     }
-    let below = people.len().saturating_sub(from + fit);
-    if below > 0 {
-        pen.end(right, r.y, &format!("{below} more ↓"), t.dim());
+    let mut next = from;
+    while next < people.len() && (y + rows(next) as u16) <= bottom + (each == 3) as u16 {
+        if let Some(title) = title(next) {
+            y += (next > 0 && each == 2 && next > from) as u16;
+            pen.put(2, y, title, t.strong(), 29);
+            y += 1;
+        }
+        person(app, pen, &people[next], Rect::new(0, y, right, each as u16), next == at && app.current.is_some());
+        y += each as u16;
+        next += 1;
+    }
+    if nobody && y + 1 < bottom {
+        pen.put(2, y, "People", t.strong(), 29);
+        pen.put(2, y + 1, "Nobody yet", t.dim(), 29);
+    }
+    if next < people.len() {
+        pen.end(right, r.y, &format!("{} more ↓", people.len() - next), t.dim());
     }
 }
 
-fn person(app: &App, pen: &mut Pen, p: &Person, y: u16, right: u16, here: bool) {
-    let t = pen.theme;
+fn person(app: &App, pen: &mut Pen, p: &Person, r: Rect, here: bool) {
+    let (t, y, right) = (pen.theme, r.y, r.width);
+    let x = if r.height == 3 {
+        let (lines, style) = icon(app, t, p);
+        pen.put(2, y, lines[0], style, 4);
+        pen.put(2, y + 1, lines[1], style, 4);
+        7
+    } else {
+        2
+    };
     let (glyph, style) = dot(app, t, p);
-    pen.put(2, y, glyph, style, 1);
+    pen.put(x, y, glyph, style, 1);
+    let x = x + 2;
     let ts = p.last.as_ref().map_or(String::new(), |l| when(l.ts, app.clock));
-    let x = pen.end(right, y, &ts, t.dim());
-    let name = if p.online || p.unread > 0 { t.strong() } else { t.text() };
-    pen.put(4, y, &p.name, name, x.saturating_sub(5));
+    let end = pen.end(right, y, &ts, t.dim()).saturating_sub(1);
+    let style = if p.online || p.unread > 0 { t.strong() } else { t.text() };
+    match p.name.split_once('/').filter(|_| p.agent.is_some()) {
+        // Somebody's agent: theirs first, then which.
+        Some((owner, name)) => {
+            let at = pen.put(x, y, &format!("{owner}/"), t.dim(), end.saturating_sub(x));
+            pen.put(at, y, name, style, end.saturating_sub(at));
+        }
+        None => _ = pen.put(x, y, &p.name, style, end.saturating_sub(x)),
+    }
 
     let badge = (p.unread > 0).then(|| if p.unread > 99 { " 99+ ".into() } else { format!(" {} ", p.unread) });
     let end = right - badge.as_ref().map_or(0, |b| b.len() as u16 + 1);
     let k = app.k(p.wrote, 0.35);
-    let (say, style) = if p.turned_away {
-        ("hasn't added you back".into(), t.dim())
-    } else if p.undelivered > 0 && p.unread == 0 {
-        (format!("{} not delivered yet", p.undelivered), t.warn())
-    } else if let Some(l) = &p.last {
-        let mine = if l.mine { "You: " } else { "" };
-        let say = format!("{mine}{}", text::line(&words(&l.kind, &l.body)));
-        (say, if p.unread > 0 { t.text() } else { t.dim() })
-    } else {
-        ("no messages yet".into(), t.dim())
+    let agent = p.agent.as_ref();
+    let say = match &p.last {
+        _ if p.turned_away => vec![("hasn't added you back".into(), t.dim())],
+        _ if p.undelivered > 0 && p.unread == 0 => vec![(format!("{} not delivered yet", p.undelivered), t.warn())],
+        _ if p.online && agent.is_some_and(|a| a.waiting.is_some()) => vec![(waiting(app, p), t.text())],
+        Some(l) => {
+            let mut parts = match () {
+                _ if p.own => way(app, t, p, l),
+                _ if l.mine => vec![("You: ".into(), t.dim())],
+                _ => Vec::new(),
+            };
+            parts.push((text::line(&words(&l.kind, &l.body)), if p.unread > 0 { t.text() } else { t.dim() }));
+            parts
+        }
+        None => match agent.filter(|a| !a.about.is_empty()) {
+            Some(a) => vec![(a.about.clone(), t.dim())],
+            None => vec![("no messages yet".into(), t.dim())],
+        },
     };
-    pen.put(4, y + 1, &say, t.fade(style, k), end.saturating_sub(4));
+    pen.row(x, y + 1, &Row { parts: say, k }, end.saturating_sub(x));
     if let Some(b) = badge {
         let beat = app.k(p.wrote, 1.0);
         let style = if beat < 1.0 && (beat * 6.0) as u32 % 2 == 1 { t.accent() } else { t.key() };
@@ -526,9 +642,19 @@ fn person(app: &App, pen: &mut Pen, p: &Person, y: u16, right: u16, here: bool) 
     }
 }
 
+/// What an agent that is listening listens for.
+fn waiting(app: &App, p: &Person) -> String {
+    match p.agent.as_ref().and_then(|a| a.waiting.as_deref()).filter(|w| !w.is_empty()) {
+        None => "waiting for a message".into(),
+        Some(id) if id == app.me => "waiting for you".into(),
+        Some(id) => format!("waiting for {}", app.named(id).map_or("somebody", |o| &o.name)),
+    }
+}
+
 fn transfer(app: &App, pen: &mut Pen, f: &Transfer, r: Rect) {
     let t = pen.theme;
-    pen.put(r.x, r.y, &format!("{} to {}", f.name, f.to_name), t.text(), r.width);
+    let by = if f.by.is_empty() { String::new() } else { format!("{}: ", f.by) };
+    pen.put(r.x, r.y, &format!("{by}{} to {}", f.name, f.to_name), t.text(), r.width);
     let (style, state) = match f.state.as_str() {
         "done" => (t.online(), "✓ sent".to_string()),
         "failed" => (t.warn(), "not sent".into()),
@@ -549,26 +675,71 @@ fn transfer(app: &App, pen: &mut Pen, f: &Transfer, r: Rect) {
     pen.put(r.x, r.y + 2, &detail, t.dim(), r.width);
 }
 
-fn heading(app: &App, pen: &mut Pen, p: &Person, y: u16, over: Rect) {
-    let t = pen.theme;
-    let (x, right) = (over.x + 1, over.right().saturating_sub(1));
-    let how = match (p.online, p.path.as_deref()) {
-        _ if p.turned_away => "hasn't added you back".into(),
-        (true, Some("relay")) => "online, through a relay".into(),
-        (true, _) => "online, direct".into(),
-        (false, _) => match &p.last {
-            Some(l) => format!("offline, last message {}", when(l.ts, app.clock)),
-            None => "offline".to_string(),
+/// How someone can be reached right now.
+fn state(app: &App, p: &Person) -> String {
+    let last = |ts: f64| when(ts, app.clock);
+    match &p.agent {
+        Some(a) if p.own => match a.since {
+            _ if !p.online && a.seen > 0.0 => format!("not running, last seen {}", last(a.seen)),
+            _ if !p.online => "not running".into(),
+            _ if a.waiting.is_some() => waiting(app, p),
+            Some(since) => format!("running since {}", last(since)),
+            None => "running".into(),
         },
+        _ if p.turned_away => "hasn't added you back".into(),
+        Some(_) => {
+            let owner = app.named(account(&p.id)).map_or("somebody", |o| &o.name);
+            format!("{owner}'s agent, {}", if p.online { "running" } else { "not running" })
+        }
+        None => match (p.online, p.path.as_deref(), &p.last) {
+            (true, Some("relay"), _) => "online, through a relay".into(),
+            (true, ..) => "online, direct".into(),
+            (false, _, Some(l)) => format!("offline, last message {}", last(l.ts)),
+            (false, ..) => "offline".into(),
+        },
+    }
+}
+
+/// What tells this one from the others.
+fn details(app: &App, p: &Person) -> String {
+    let Some(a) = &p.agent else {
+        let theirs = app.people.iter().flatten().filter(|o| o.agent.is_some() && account(&o.id) == p.id);
+        let names: Vec<&str> = theirs.map(|o| o.name.rsplit('/').next().unwrap_or_default()).collect();
+        return if names.is_empty() { String::new() } else { format!("agents: {}", names.join(", ")) };
     };
-    let how = text::clip(&how, (right.saturating_sub(x) as usize * 2 / 3).saturating_sub(2));
+    let mut parts = vec![a.about.clone()];
+    if p.own {
+        parts.push(text::tilde(&a.folder));
+        parts.push(format!("{} sent, {} received", a.sent, a.received));
+    }
+    parts.retain(|s| !s.is_empty());
+    parts.join("  ·  ")
+}
+
+fn heading(app: &App, pen: &mut Pen, p: &Person, (y, rows): (u16, u16), over: Rect) {
+    let t = pen.theme;
+    let (mut x, right) = (over.x + 1, over.right().saturating_sub(1));
+    pen.put(x, y + rows - 1, &"─".repeat(right.saturating_sub(x) as usize), t.line(), right.saturating_sub(x));
+    if rows == TALL && over.width >= 30 {
+        let (lines, style) = icon(app, t, p);
+        pen.put(x, y, lines[0], style, 4);
+        pen.put(x, y + 1, lines[1], style, 4);
+        x += 6;
+    }
+    let how = text::clip(&state(app, p), (right.saturating_sub(x) as usize * 2 / 3).saturating_sub(2)).to_string();
     let k = app.k(p.moved, 0.5);
     let at = pen.end(right, y, &how, t.fade(t.dim(), k));
     let (glyph, style) = dot(app, t, p);
     pen.put(at.saturating_sub(2), y, glyph, style, 1);
-    pen.put(x, y, &p.name, t.person(&p.id), at.saturating_sub(x + 3));
-    let across = right.saturating_sub(x);
-    pen.put(x, y + 1, &"─".repeat(across as usize), t.line(), across);
+    let end = at.saturating_sub(3);
+    let after = pen.put(x, y, &p.name, t.person(&p.id), end.saturating_sub(x));
+    if let Some(a) = &p.agent {
+        let several = if a.sessions > 1 { format!(", {} sessions", a.sessions) } else { String::new() };
+        pen.put(after + 2, y, &format!("{}{several}", a.program), t.dim(), end.saturating_sub(after + 2));
+    }
+    if rows == TALL {
+        pen.put(x, y + 1, &details(app, p), t.dim(), right.saturating_sub(x));
+    }
 }
 
 /// Someone wants to send you a file.
@@ -586,9 +757,10 @@ fn card(app: &App, pen: &mut Pen, o: &Offer, r: Rect) {
     let (x, right) = (r.x + 2, r.right() - 2);
     let at = pen.end(right, r.y + 1, &text::size(o.size), t.fade(t.dim(), k));
     pen.put(x, r.y + 1, &o.name, t.fade(t.strong(), k), at.saturating_sub(x + 2));
-    let others = app.offers.iter().filter(|other| other.from == o.from).count() - 1;
+    let others = app.offers.iter().filter(|other| other.page == o.page).count() - 1;
     let more = if others > 0 { format!(" {others} more after this.") } else { String::new() };
-    pen.put(x, r.y + 2, &format!("Arrived, and not saved until you say so.{more}"), t.fade(t.dim(), k), right.saturating_sub(x));
+    let whom = if o.for_name.is_empty() { "Arrived, and".into() } else { format!("For {},", o.for_name) };
+    pen.put(x, r.y + 2, &format!("{whom} not saved until you say so.{more}"), t.fade(t.dim(), k), right.saturating_sub(x));
     let mut at = x;
     for (key, label) in [(" F2 ", "Save"), (" F3 ", "Save elsewhere"), (" F4 ", "Decline")] {
         at = pen.put(at, r.y + 3, key, t.key(), right.saturating_sub(at));
@@ -670,8 +842,9 @@ fn elsewhere(app: &App) -> Option<(String, &'static str)> {
         let what = if new > 0 { format!("{new} new below") } else { format!("{} lines up", t.up) };
         return Some((what, "Esc goes down"));
     }
-    if let Some(o) = app.offers.iter().find(|o| away(&o.from)) {
-        return Some((format!("{} sent you a file", o.from_name), "Tab to see it"));
+    if let Some(o) = app.offers.iter().find(|o| away(&o.page)) {
+        let whom = if o.for_name.is_empty() { "you" } else { &o.for_name };
+        return Some((format!("{} sent {whom} a file", o.from_name), "Tab to see it"));
     }
     let mut new = app.people.iter().flatten().filter(|p| p.unread > 0 && away(&p.id));
     let first = new.next()?;
@@ -740,6 +913,8 @@ fn hints(app: &App, pen: &mut Pen, y: u16) {
         &[("F2", "save"), ("F3", "save elsewhere"), ("F4", "decline"), ("Ctrl+K", "find"), ("F1", "help")]
     } else if app.person().is_none() {
         &[("Ctrl+T", "my ticket"), ("Ctrl+N", "add someone"), ("Ctrl+K", "find"), ("F1", "help")]
+    } else if app.person().is_some_and(|p| p.own) {
+        &[("Tab", "next unread"), ("Ctrl+K", "find"), ("Alt+↑ ↓", "next to this one"), ("Ctrl+T", "my ticket"), ("F1", "help")]
     } else {
         &[("Tab", "next unread"), ("Ctrl+K", "find"), ("Ctrl+O", "send a file"), ("Ctrl+T", "my ticket"), ("F1", "help")]
     };
@@ -800,8 +975,8 @@ fn overlay(app: &App, pen: &mut Pen, over: &Over, grown: f32) -> Option<(u16, u1
     match over {
         Over::Page { page, up } => {
             let rows = page_height(app, *page);
-            if *page == Page::Ticket {
-                // Nothing beside it, so that the mouse selects only the ticket.
+            if matches!(page, Page::Ticket | Page::Agent) {
+                // Nothing beside it, so that the mouse selects only that.
                 pen.clear(Rect { x: 0, width: w, ..panel_at(app, page_width(app), rows, grown) });
             }
             let r = panel(app, pen, page_width(app), rows, grown, "Any key closes, ↑ ↓ scroll");
@@ -821,9 +996,11 @@ fn overlay(app: &App, pen: &mut Pen, over: &Over, grown: f32) -> Option<(u16, u1
             }
             for (i, at) in window(list.len(), *pick, height).enumerate().take(r.height.saturating_sub(2) as usize) {
                 let (c, y) = (&list[at], r.y + 2 + i as u16);
-                let (glyph, style) = match c.online {
-                    Some(true) => ("●", t.online()),
-                    Some(false) => ("○", t.dim()),
+                let (glyph, style) = match c.who {
+                    Some((false, true)) => ("●", t.online()),
+                    Some((false, false)) => ("○", t.dim()),
+                    Some((true, true)) => ("◆", t.online()),
+                    Some((true, false)) => ("◇", t.dim()),
                     None => ("›", t.accent()),
                 };
                 pen.put(r.x, y, glyph, style, 1);
@@ -911,6 +1088,7 @@ fn asking(app: &App, what: &What) -> (String, String) {
         }
         What::Downloads => ("Save received files in which folder?".into(), "A folder that doesn't exist yet is made for you."),
         What::Backup => ("Back up your profile to which file?".into(), "It holds your identity and all your messages, so keep it private."),
+        What::Remove { id } if account(id) == app.me => (format!("Forget {}?", name(id)), "Type its name to confirm. It is back as soon as it runs again, with all it said."),
         What::Remove { id } => (format!("Remove {}?", name(id)), "Type their name to confirm. Your history with them is kept."),
     };
     (title, about.into())
@@ -953,6 +1131,22 @@ fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
                 rows.extend(para(w, width, t.warn()));
             }
         }
+        Page::Agent => {
+            rows.push(row([("Add an agent", t.strong())]));
+            rows.extend(para("Run this in the folder where it works. Claude Code sessions there then write from your account, under the name of that folder, and everything they say and hear is shown here.", width, t.dim()));
+            rows.push(blank());
+            rows.extend(pieces(&app.agent_command, width, t.accent()));
+            rows.push(blank());
+            let copied = match app.copied {
+                Some(false) => "Could not copy it: select it with the mouse instead.",
+                _ => "Copied, if your terminal allows it. If not, select it with the mouse.",
+            };
+            rows.extend(para(copied, width, t.text()));
+            rows.push(blank());
+            for (what, why) in [("--name reviewer", "calls it something else"), ("--about \"the api\"", "says what it does, here and to your contacts")] {
+                rows.push(row([(&format!("{what:<20}"), t.accent()), (why, t.text())]));
+            }
+        }
         Page::Transfers => {
             rows.push(row([("Files you sent", t.strong())]));
             if app.transfers.is_empty() {
@@ -970,7 +1164,8 @@ fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
                 };
                 rows.push(blank());
                 rows.push(row([(&text::clip(&f.name, (width as usize).saturating_sub(12)), t.strong()), ("  ", t.text()), (&text::size(f.size), t.dim())]));
-                rows.push(row([(&format!("to {}, {}  ", f.to_name, when(f.started, app.clock)), t.dim()), (&state, style)]));
+                let by = if f.by.is_empty() { String::new() } else { format!("{} ", f.by) };
+                rows.push(row([(&format!("{by}to {}, {}  ", f.to_name, when(f.started, app.clock)), t.dim()), (&state, style)]));
             }
         }
         Page::Help => {
@@ -978,6 +1173,10 @@ fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
             for (key, what) in KEYS {
                 rows.push(row([(&format!("{key:<18}"), t.accent()), (what, t.text())]));
             }
+            rows.push(blank());
+            rows.push(row([("Who is who", t.strong())]));
+            rows.push(row([("●", t.online()), (&" ".repeat(17), t.text()), ("a person", t.text())]));
+            rows.push(row([("◆", t.online()), (&" ".repeat(17), t.text()), ("an agent, running; ◇ not running", t.text())]));
             rows.push(blank());
             rows.push(row([("After your messages", t.strong())]));
             rows.push(row([(logo::FIRST, t.strong()), (&" ".repeat(17), t.text()), ("on its way", t.text())]));
@@ -993,14 +1192,14 @@ fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
 }
 
 const KEYS: &[(&str, &str)] = &[
-    ("Tab", "go to the next person with something new"),
+    ("Tab", "go to the next one with something new"),
     ("Ctrl+K", "find anyone, or anything you can do"),
-    ("Alt+↑, Alt+↓", "the person above or below"),
+    ("Alt+↑, Alt+↓", "the one above or below"),
     ("Enter", "send; Alt+Enter starts a new line"),
     ("↑ ↓ PgUp PgDn", "read back, or use the mouse wheel; Esc returns"),
     ("Ctrl+O", "send a file, or drop one on the window"),
     ("F2, F3, F4", "a file for you: save, save elsewhere, decline"),
     ("Ctrl+N", "add someone"),
     ("Ctrl+T", "show and copy your ticket"),
-    ("Ctrl+Q", "stop gossip and close"),
+    ("Ctrl+Q", "close; agents that run keep their connection"),
 ];

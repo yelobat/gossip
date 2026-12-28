@@ -1030,8 +1030,7 @@ fn agent_learns_that_queued_messages_arrived() {
 fn agent_learns_that_a_file_was_declined() {
     let (a, b, base) = paired("declined");
     // b's person watches the same profile and answers for themselves.
-    let (person, notes) = gossip_client::Client::connect(b.dir.join("gossip.port").to_str().unwrap()).unwrap();
-    person.request("init", json!({"data-dir": b.dir})).unwrap();
+    let (person, notes) = person(&b.dir);
     person.request("config/setFilePolicy", json!({"default": "ask"})).unwrap();
     let f = base.join("f.txt");
     std::fs::write(&f, "hello").unwrap();
@@ -1099,10 +1098,27 @@ fn help_explains_the_options_instead_of_starting() {
     assert!(text.contains("--relay") && text.contains("trust <contact> --for"), "{text}");
 }
 
-fn person(dir: &Path) -> (gossip_client::Client, Receiver<gossip_client::Notification>) {
-    let (person, notes) = gossip_client::Client::connect(dir.join("gossip.port").to_str().unwrap()).unwrap();
-    person.request("init", json!({"data-dir": dir})).unwrap();
-    (person, notes)
+/// The person's own app. gossipd stays for one of those until it is told to
+/// stop, so quit in the end.
+struct Person(gossip_client::Client);
+
+impl std::ops::Deref for Person {
+    type Target = gossip_client::Client;
+    fn deref(&self) -> &gossip_client::Client {
+        &self.0
+    }
+}
+
+impl Drop for Person {
+    fn drop(&mut self) {
+        self.0.request("shutdown", json!({})).ok();
+    }
+}
+
+fn person(dir: &Path) -> (Person, Receiver<gossip_client::Notification>) {
+    let (app, notes) = gossip_client::Client::connect(dir.join("gossip.port").to_str().unwrap()).unwrap();
+    app.request("init", json!({"data-dir": dir})).unwrap();
+    (Person(app), notes)
 }
 
 /// The person's app and two agents, one account: what the person asks for is

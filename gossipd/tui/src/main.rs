@@ -87,6 +87,20 @@ fn resolve_args() -> Args {
     a
 }
 
+/// What gives a Claude Code session its place in this account.
+pub fn agent_command(data_dir: &str) -> String {
+    let quote = |s: &str| if s.contains(char::is_whitespace) { format!("\"{s}\"") } else { s.to_string() };
+    let beside = std::env::current_exe().ok();
+    let beside = beside.map(|exe| exe.with_file_name(format!("gossip-mcp{}", std::env::consts::EXE_SUFFIX)));
+    let program = beside.filter(|p| p.is_file()).map_or("gossip-mcp".into(), |p| p.display().to_string());
+    let mut command = format!("claude mcp add gossip -- {}", quote(&program));
+    if data_dir != gossip_client::default_data_dir() {
+        let dir = std::path::absolute(data_dir).map_or(data_dir.into(), |d| d.display().to_string());
+        command += &format!(" --data-dir {}", quote(&dir));
+    }
+    command
+}
+
 const USAGE: &str = "\
 usage: gossip [options]
   --name <name>        what your contacts see

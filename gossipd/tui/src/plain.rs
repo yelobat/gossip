@@ -13,6 +13,7 @@ pub enum Command {
     Help,
     Id,
     Ticket,
+    Agent,
     Add(String, Option<String>),
     Contacts,
     Remove(String),
@@ -49,6 +50,7 @@ pub fn parse_command(line: &str) -> Command {
     match cmd {
         "/help" | "/h" | "/?" => Command::Help,
         "/id" => Command::Id,
+        "/agent" => Command::Agent,
         "/ticket" => Command::Ticket,
         "/contacts" | "/c" => Command::Contacts,
         "/quit" | "/q" | "/exit" => Command::Quit,
@@ -87,6 +89,7 @@ pub const HELP: &str = "\
 commands:
   /ticket            print your ticket (share it to be added)
   /add <ticket> [nm] add a contact from their ticket
+  /agent             how to let an agent write here
   /contacts          list contacts (* = online)
   /remove <name|id>  forget a contact (your history with them is kept)
   /to <name|id>      set who you are talking to
@@ -102,7 +105,7 @@ commands:
   /decline <id>              decline an offered file (its sender is told)
   /export <path>     save your whole profile (identity + history) to a file
   /id                show your node id
-  /quit              stop the daemon and exit
+  /quit              exit; gossip stops too unless an agent or app uses it
   <text>             send a chat message to current contact";
 
 /// The daemon, with whatever contacts wrote made safe to print.
@@ -131,6 +134,7 @@ pub fn run(client: Client, notifications: std::sync::mpsc::Receiver<Notification
             Command::Empty => {}
             Command::Help => println!("{HELP}"),
             Command::Id => println!("{node_id}"),
+            Command::Agent => println!("{}", crate::agent_command(&data_dir)),
             Command::Quit => break,
             Command::Ticket => match client.request("contact/makeTicket", json!({})) {
                 Ok(v) => {
@@ -236,7 +240,7 @@ pub fn run(client: Client, notifications: std::sync::mpsc::Receiver<Notification
         prompt(&target);
     }
 
-    client.request("shutdown", json!({})).ok();
+    client.request("shutdown", json!({"if-last": true})).ok();
 }
 
 fn print_transfers(list: &serde_json::Value) {
@@ -344,13 +348,26 @@ fn contact_line(c: &Value) -> String {
     if c["turned-away"] == true {
         line += "  (hasn't added you back)";
     }
+    if c["kind"] == "agent" {
+        let about = c["about"].as_str().filter(|a| !a.is_empty()).map_or(String::new(), |a| format!(": {a}"));
+        line += &format!("  ({}{about})", if c["mine"] == true { "your agent" } else { "agent" });
+    }
     line
+}
+
+/// Who wrote, and to whom if it is not to the person here.
+fn who(m: &Value) -> String {
+    let from = m["from-name"].as_str().unwrap_or("?");
+    match m["to"].as_str().filter(|to| to.contains('/') || m["from"].as_str().is_some_and(|f| f.contains('/'))) {
+        Some(_) => format!("{from} -> {}", m["to-name"].as_str().unwrap_or("?")),
+        None => from.to_string(),
+    }
 }
 
 fn print_history(v: &Value) {
     let Some(list) = v.as_array() else { return };
     for m in list {
-        let who = m["from-name"].as_str().unwrap_or("?");
+        let who = who(m);
         let ts = m["ts"].as_f64().unwrap_or(0.0);
         println!("[{}] {who}: {}", hhmm(ts), body_text(m));
     }
@@ -370,9 +387,16 @@ fn notification_printer(rx: std::sync::mpsc::Receiver<Notification>) {
         n.params = crate::text::clean_value(n.params);
         match n.method.as_str() {
             "msg/received" => {
-                let who = n.params["from-name"].as_str().unwrap_or("?");
+                let who = who(&n.params);
                 let ts = n.params["ts"].as_f64().unwrap_or(0.0);
                 println!("\n[{}] {who}: {}", hhmm(ts), body_text(&n.params));
+            }
+            "msg/sent" if n.params["from"].as_str().is_some_and(|f| f.contains('/')) => {
+                // Between two agents here, "received" says the same.
+                if n.params["from"].as_str().and_then(|f| f.split('/').next()) != n.params["to"].as_str().and_then(|t| t.split('/').next()) {
+                    let ts = n.params["ts"].as_f64().unwrap_or(0.0);
+                    println!("\n[{}] {}: {}", hhmm(ts), who(&n.params), body_text(&n.params));
+                }
             }
             "msg/sent" => {
                 let to = n.params["to-name"].as_str().unwrap_or("?");
@@ -478,5 +502,15 @@ mod tests {
         let with = |k: &str, v: Value| { let mut c = c.clone(); c[k] = v; c };
         assert_eq!(line(with("undelivered", json!(2))), "* bob  gsp1-a  (2 not delivered yet)");
         assert_eq!(line(with("turned-away", json!(true))), "* bob  gsp1-a  (hasn't added you back)");
+        let agent = json!({"id": "gsp1-a/x", "name": "x", "online": false, "kind": "agent", "mine": true, "about": "the api"});
+        assert_eq!(line(agent), "  x  gsp1-a/x  (your agent: the api)");
+    }
+
+    #[test]
+    fn who_talks_to_whom_is_said_when_an_agent_does() {
+        let m = |from: &str, to: &str| who(&json!({"from": from, "from-name": from, "to": to, "to-name": to}));
+        assert_eq!(m("sam", "me"), "sam");
+        assert_eq!(m("sam/rev", "me/claude"), "sam/rev -> me/claude");
+        assert_eq!(m("me/claude", "me"), "me/claude -> me");
     }
 }
