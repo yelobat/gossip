@@ -20,6 +20,9 @@
 (require 'gossip)
 (require 'cl-lib)
 
+;; Not there in an Emacs without windows, which shows rows.
+(declare-function font-info "font.c")
+
 ;;; How they move
 
 (defconst gossip-blob--points 40 "Distances from a blob's middle to its edge, all the way round.")
@@ -502,7 +505,8 @@ Whoever is linked through those who talk is of one party."
         (setq prev r)))))
 
 (defun gossip-tank--part (tank talk share times)
-  "Move apart whoever in TANK is closer than SHARE of their sizes allows, TIMES over."
+  "Move apart who in TANK is closer than SHARE of their sizes allows, TIMES over.
+Those who TALK may be closer."
   (let* ((blobs (gossip-tank--blobs tank)) (n (length blobs)) (w (gossip-tank--w tank)) (h (gossip-tank--h tank)))
     (dotimes (_ times)
       (dotimes (i n)
@@ -607,6 +611,7 @@ Whoever is linked through those who talk is of one party."
 (defvar-local gossip-blobs--groups nil)
 (defvar-local gossip-blobs--draft "" "Written to those who are chosen, but not sent.")
 (defvar-local gossip-blobs--said nil "The message whose words are shown, and since when, as a cons.")
+(defvar-local gossip-blobs--place nil "Where the words fitted last, one of `gossip-blobs--places'.")
 (defvar-local gossip-blobs--told nil "Alist of who was just told to where they were gathered, and when.")
 (defvar-local gossip-blobs--more 0 "How many there was no room for.")
 (defvar-local gossip-blobs--hand nil "What the pressed mouse is on: `loop', or (ID X Y MOVED).")
@@ -796,7 +801,7 @@ Whoever types comes first, and no more than half of the time goes into this."
                    (gossip-blobs--in (+ next 0.01)))))))))
 
 (defun gossip-blobs--space ()
-  "The room for blobs, W by H, and how many pixels one unit is; nil if there is none."
+  "The room for blobs, W by H, and the pixels of one unit; nil if there is none."
   (when-let* (((gossip-ui--graphic-p))
               (window (or (get-buffer-window) (get-buffer-window nil 'visible)))
               (z (float (frame-char-width (window-frame window))))
@@ -1101,13 +1106,12 @@ With some chosen, only what is from or to them."
                 (gossip-blobs--svg-box (+ x 2) y (+ 2 (string-width title)) 1.8 0 (format "fill='%s'" bg))
                 (gossip-blobs--svg-text (+ x 3) (+ y 0.9) title (if all ink (gossip-ui--colour 'default)) t "start"))))))
 
-(defvar-local gossip-blobs--place nil "Where the words fitted last: (COLUMNS ABOVE SHIFT).")
-
 (defconst gossip-blobs--places
   (cl-loop for columns in '(66 40 24)
            append (cl-loop for shift in '(0.0 -0.25 0.25 -0.45 0.45)
-                           append (list (list columns t shift) (list columns nil shift))))
-  "Where words may be: cut to so many columns, above or below, and how far aside.")
+                           append (list (list columns 'above shift) (list columns 'below shift)))
+           append (list (list columns 'right) (list columns 'left)))
+  "Where words may be: cut to so many columns, on which side, and how far aside.")
 
 (defun gossip-blobs--svg-words (now)
   "What was just said, at NOW, next to those who talk but never on anybody."
@@ -1118,14 +1122,17 @@ With some chosen, only what is from or to them."
             (who (cl-loop for b across (gossip-tank--blobs gossip-blobs--tank) for disc in gossip-blobs--discs
                           when (member (gossip-blob--id b) ids) collect disc)))
       (let* ((say (gossip-ui--said (plist-get m :kind) (plist-get m :body)))
-             (middle (/ (apply #'+ (mapcar #'car who)) (length who)))
-             (top (apply #'min (mapcar (lambda (d) (- (nth 1 d) (nth 2 d))) who)))
-             (bottom (apply #'max (mapcar (lambda (d) (+ (nth 1 d) (nth 2 d))) who)))
+             (mean (lambda (n) (/ (apply #'+ (mapcar (lambda (d) (nth n d)) who)) (length who))))
+             (start (lambda (n) (apply #'min (mapcar (lambda (d) (- (nth n d) (nth 2 d))) who))))
+             (end (lambda (n) (apply #'max (mapcar (lambda (d) (+ (nth n d) (nth 2 d))) who))))
              (box (lambda (place)
-                    (pcase-let* ((`(,columns ,above ,shift) place)
+                    (pcase-let* ((`(,columns ,side ,shift) place)
                                  (cut (truncate-string-to-width say columns nil nil "…")) (wide (+ 3.0 (string-width cut)))
-                                 (x (max 0.3 (min (- (gossip-tank--w gossip-blobs--tank) wide 0.3) (+ middle (* wide (- shift 0.5))))))
-                                 (y (if above (- top 3.4) (+ bottom 0.4))))
+                                 (x (pcase side ('right (+ (funcall end 0) 0.4)) ('left (- (funcall start 0) wide 0.4))
+                                           (_ (max 0.3 (min (- (gossip-tank--w gossip-blobs--tank) wide 0.3)
+                                                            (+ (funcall mean 0) (* wide (- shift 0.5))))))))
+                                 (y (pcase side ('above (- (funcall start 1) 3.4)) ('below (+ (funcall end 1) 0.4))
+                                           (_ (- (funcall mean 1) 1.5)))))
                       (when (gossip-blobs--free-p x y wide 3.0) (list x y wide cut)))))
              ;; Where they were, while that is possible: they don't jump about.
              (place (seq-find box (cons (or gossip-blobs--place (car gossip-blobs--places)) gossip-blobs--places)))

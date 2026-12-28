@@ -4,13 +4,6 @@
 
 (require 'gossip-blobs)
 
-;; As it is when installed: these run many thousand times.
-(mapatoms (lambda (s)
-            (when (and (string-match-p "\\`gossip-\\(?:tank\\|blob\\)--" (symbol-name s)) (fboundp s))
-              (let ((f (symbol-function s)))
-                (unless (or (byte-code-function-p f) (subrp f) (macrop f))
-                  (byte-compile s))))))
-
 ;;; How they move
 
 (defun bl-who (n &optional groups)
@@ -68,27 +61,37 @@
       (when (and every (zerop (mod i every))) (bl-check tank now what)))
     now))
 
-(ert-deftest bl-only-those-who-talk-touch-and-all-come-to-rest ()
-  (cl-loop
-   for (n w h groups) in '((2 118 46) (7 118 46) (7 118 46 t) (12 200 90) (7 78 26) (12 78 26 t) (20 118 46))
-   for what = (format "%d in %dx%d%s" n w h (if groups ", grouped" ""))
-   for tank = (bl-tank (bl-who n groups) w h) do
-   (random (format "%d" n))
-   (let ((now 0.0) (last 0.0))
-     (dotimes (_ 12)
-       (gossip-tank--said tank (format "p%02d" (random n)) (format "p%02d" (random n)) now)
-       (setq last now
-             now (bl-run tank now (+ now 0.2 (/ (random 20) 10.0)) 5 what)))
-     (while (gossip-tank--moving-p tank)
-       (setq now (bl-run tank now (+ now 0.5) 10 what))
-       (should (< now (+ last gossip-tank--talk gossip-tank--calm 0.7))))
-     (let ((at (mapcar #'gossip-blob--x (gossip-tank--blobs tank))))
-       (gossip-tank--advance tank (+ now 100))
-       (should (equal at (mapcar #'gossip-blob--x (gossip-tank--blobs tank)))))
-     (when (<= n 10)
-       (seq-doseq (b (gossip-tank--blobs tank))
-         (unless (< (bl-away b) 1.5)
-           (ert-fail (format "%s: %s is not home" what (gossip-blob--id b)))))))))
+;; As it is when installed: these run many thousand times.
+(mapatoms (lambda (s)
+            (when (and (string-match-p "\\`\\(?:gossip-\\(?:tank\\|blob\\)-\\|bl-\\(?:gap\\|check\\|points\\|away\\|run\\)\\'\\)" (symbol-name s)) (fboundp s))
+              (let ((f (symbol-function s)))
+                (unless (or (byte-code-function-p f) (subrp f) (macrop f))
+                  (byte-compile s))))))
+
+(defun bl-long-talk (n w h &optional groups)
+  "Let N of them talk at random in W by H, some of them in GROUPS, and then rest."
+  (let ((what (format "%d in %dx%d%s" n w h (if groups ", grouped" "")))
+        (tank (bl-tank (bl-who n groups) w h)) (now 0.0) (last 0.0))
+    (random (format "%d" n))
+    (dotimes (_ 12)
+      (gossip-tank--said tank (format "p%02d" (random n)) (format "p%02d" (random n)) now)
+      (setq last now
+            now (bl-run tank now (+ now 0.2 (/ (random 20) 10.0)) 5 what)))
+    (while (gossip-tank--moving-p tank)
+      (setq now (bl-run tank now (+ now 0.5) 10 what))
+      (should (< now (+ last gossip-tank--talk gossip-tank--calm 0.7))))
+    (let ((at (mapcar #'gossip-blob--x (gossip-tank--blobs tank))))
+      (gossip-tank--advance tank (+ now 100))
+      (should (equal at (mapcar #'gossip-blob--x (gossip-tank--blobs tank)))))
+    (when (<= n 10)
+      (seq-doseq (b (gossip-tank--blobs tank))
+        (unless (< (bl-away b) 1.5)
+          (ert-fail (format "%s: %s is not home" what (gossip-blob--id b))))))))
+
+;; Only those who talk touch, nothing leaves the picture, and all come to rest.
+(ert-deftest bl-few-talk () (bl-long-talk 2 118 46) (bl-long-talk 7 118 46) (bl-long-talk 7 118 46 t) (bl-long-talk 7 78 26))
+(ert-deftest bl-many-talk () (bl-long-talk 12 200 90) (bl-long-talk 12 78 26 t))
+(ert-deftest bl-as-many-as-can-be-talk () (bl-long-talk 20 118 46))
 
 (ert-deftest bl-who-talks-meets-and-parts-again ()
   (dolist (still '(nil t))
@@ -378,6 +381,18 @@
       (ut-sees "a <b> & \"c\"")
       (bl-go 24)
       (should-not (gossip-blobs--next)))))
+
+;; Among many there is hardly ever room for a long line right above them.
+(ert-deftest bl-words-go-aside-or-get-shorter-before-they-go-missing ()
+  (bl-with t
+    (pcase-dolist (`(,from ,to) '(("sam/rev" "me/claude") ("mira" "me/claude") ("sam" "me/bot") ("sam/rev" "me/bot")))
+      (ut-note 'msg/received :id "1" :key (concat from to) :from from :from-name from :to to :to-name to
+               :kind "chat" :body "Two things: rounding is done twice, and the total has no test." :ts bl-now)
+      (let ((seen 0))
+        (dotimes (_ 12)
+          (bl-go 0.2)
+          (when (string-search ">Two things" (bl-svg)) (setq seen (1+ seen))))
+        (unless (>= seen 6) (ert-fail (format "%s to %s: seen %d of 12 times" from to seen)))))))
 
 (ert-deftest bl-without-animation-nothing-moves ()
   (bl-with t

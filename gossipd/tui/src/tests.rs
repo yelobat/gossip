@@ -1321,6 +1321,33 @@ fn the_mouse_alone_can_arrange_them() {
     d.sees("Automatic");
 }
 
+/// Among many there is hardly ever room for a long line right above them.
+#[test]
+fn words_go_aside_or_get_shorter_before_they_go_missing() {
+    let mut d = everyone();
+    let (mut jumps, mut last) = (0, None);
+    for (key, from, to) in [("a", "sam/rev", "me/claude"), ("b", "mira", "me/claude"), ("c", "sam", "me/bot"), ("d", "sam/rev", "me/bot")] {
+        d.note("msg/received", said(key, from, to, "Two things: rounding is done twice, and the total has no test."));
+        let mut seen = 0;
+        for _ in 0..24 {
+            for _ in 0..3 {
+                d.app.now += 0.033;
+                d.go(Event::Tick);
+            }
+            // In the list below it always is.
+            let area = ui::tank_area(&d.app).unwrap();
+            let screen = d.screen();
+            let at = screen.lines().take(area.bottom() as usize).position(|l| l.contains(" Two things"));
+            seen += at.is_some() as i32;
+            let place = d.app.everyone.as_ref().unwrap().place.get();
+            jumps += (at.is_some() && last.replace(place).is_some_and(|l| l != place)) as i32;
+        }
+        // Half of the time it is there to be read.
+        assert!(seen >= 12, "{from} to {to}: seen {seen} of 24 times\n{}", d.screen());
+    }
+    assert!(jumps <= 12, "{jumps} jumps");
+}
+
 #[test]
 fn blobs_recede_behind_a_menu_as_a_whole() {
     let mut d = everyone();

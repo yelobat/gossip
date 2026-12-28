@@ -268,6 +268,22 @@ fn name(app: &App, pen: &mut Pen, e: &Everyone, b: &Blob, dots: &Dots, r: Rect) 
     }
 }
 
+#[derive(Clone, Copy)]
+enum Side {
+    Above(f32),
+    Below(f32),
+    Right,
+    Left,
+}
+
+/// Where words may be, and how far aside; first whole, then cut shorter.
+const SIDES: [Side; 12] = {
+    use Side::*;
+    [Above(0.0), Below(0.0), Above(-0.25), Below(-0.25), Above(0.25), Below(0.25),
+     Above(-0.45), Below(-0.45), Above(0.45), Below(0.45), Right, Left]
+};
+const CUT: [usize; 3] = [66, 40, 24];
+
 /// What was just said, next to those who talk but never on anybody.
 fn words(app: &App, pen: &mut Pen, e: &Everyone, dots: &Dots, r: Rect) {
     let Some((key, since)) = &e.words else { return };
@@ -276,19 +292,31 @@ fn words(app: &App, pen: &mut Pen, e: &Everyone, dots: &Dots, r: Rect) {
     let Some((m, all)) = lines.iter().find(|(_, all)| all.iter().any(|m| m.key == *key)).filter(|_| left > 0.0) else { return };
     let part = |b: &&Blob| all.iter().any(|m| m.from == b.id || m.to == b.id);
     let who: Vec<&Blob> = e.tank.blobs.iter().filter(part).collect();
-    let ends = |b: &&Blob| {
-        let r = b.ring.iter().fold(0.0, |a: f32, r| a.max(*r));
-        (b.y - r, b.y + r)
+    let far = |b: &Blob| b.ring.iter().fold(0.0, |a: f32, r| a.max(*r));
+    let least = |f: &dyn Fn(&Blob) -> f32| who.iter().map(|b| f(b)).fold(f32::INFINITY, f32::min);
+    let mean = |f: &dyn Fn(&Blob) -> f32| who.iter().map(|b| f(b)).sum::<f32>() / who.len().max(1) as f32;
+    let line = text::line(&words_of(m));
+    let place = |i: usize| {
+        let say = format!(" {} ", text::clip(&line, CUT[i / SIDES.len()].min(r.width as usize - 4)));
+        let wide = text::width(&say) as f32;
+        let aside = |shift: f32| (mean(&|b| b.x) + wide * (shift - 0.5)).clamp(0.0, (r.width as f32 - wide).max(0.0));
+        let level = (mean(&|b| b.y) / 2.0).floor();
+        let (x, y) = match SIDES[i % SIDES.len()] {
+            Side::Above(shift) => (aside(shift), (least(&|b| b.y - far(b)) / 2.0).floor() - 1.0),
+            Side::Below(shift) => (aside(shift), (-least(&|b| -b.y - far(b)) / 2.0).ceil()),
+            Side::Right => (1.0 - least(&|b| -b.x - far(b)), level),
+            Side::Left => (least(&|b| b.x - far(b)) - 1.0 - wide, level),
+        };
+        if x < 0.0 || y < 0.0 || x + wide > r.width as f32 || y as u16 >= r.height {
+            return None;
+        }
+        let x = x as usize;
+        let free = |row: usize| dots.all[row * dots.w + x..row * dots.w + x + wide as usize].iter().all(Option::is_none);
+        (free(2 * y as usize) && free(2 * y as usize + 1)).then_some((i, x, y, say))
     };
-    let (top, bottom) = who.iter().map(ends).fold((f32::INFINITY, 0.0), |a: (f32, f32), b| (a.0.min(b.0), a.1.max(b.1)));
-    let say = format!(" {} ", text::clip(&text::line(&words_of(m)), 66.min(r.width as usize - 4)));
-    let wide = text::width(&say) as f32;
-    let x = (who.iter().map(|b| b.x).sum::<f32>() / who.len().max(1) as f32 - wide / 2.0).clamp(0.0, (r.width as f32 - wide).max(0.0)) as usize;
-    let free = |y: &f32| {
-        let (above, y, wide) = (*y < 0.0, *y as usize, wide as usize);
-        !above && y < r.height as usize && [2 * y, 2 * y + 1].iter().all(|y| dots.all[y * dots.w + x..y * dots.w + x + wide].iter().all(Option::is_none))
-    };
-    let Some(y) = [(top / 2.0).floor() - 1.0, (bottom / 2.0).ceil()].into_iter().find(free) else { return };
+    // Where they were, while that is possible: they don't jump about.
+    let Some((i, x, y, say)) = std::iter::once(e.place.get()).chain(0..CUT.len() * SIDES.len()).find_map(place) else { return };
+    e.place.set(i);
     let style = if m.to == app.me { pen.theme.key() } else { pen.theme.fade(who_style(app, pen.theme, &m.from), (left / 0.4) as f32) };
     pen.put(r.x + x as u16, r.y + y as u16, &say, style, r.width);
 }

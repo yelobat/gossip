@@ -49,6 +49,8 @@ pub struct Everyone {
     pub opened: f64,
     /// The message whose words are shown, and since when.
     pub words: Option<(String, f64)>,
+    /// Where they fitted last, as the drawing counts places.
+    pub place: std::cell::Cell<usize>,
     /// What the mouse draws.
     pub ring: Vec<(f32, f32)>,
     hand: Hand,
@@ -90,6 +92,7 @@ impl Everyone {
         let place = told.filter(|(_, at)| now - at < TALK).map(|(place, _)| place);
         self.tank.said(&m.from, &m.to, now, place);
         self.words = Some((m.key.clone(), now));
+        self.place.set(0);
     }
 
     pub fn arrived(&mut self, m: &Msg, now: f64) {
