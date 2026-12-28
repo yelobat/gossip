@@ -349,7 +349,7 @@ terminal or Bevy client can attach to the same identity."
      (run-hook-with-args 'gossip-delivery-functions params)
      (gossip-ui--delivered (plist-get params :to) (plist-get params :msg-id))
      (gossip-ui--refresh))
-    ('msg/read (gossip-ui--refresh))
+    ((or 'msg/read 'contact/changed) (gossip-ui--refresh))
     ('file/incoming (gossip-ui--offered params))
     ('file/answered (gossip-ui--answered (plist-get params :id)))
     ('file/declined

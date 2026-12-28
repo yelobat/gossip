@@ -288,14 +288,100 @@
 
 (ert-deftest ut-what-contacts-choose-cannot-draw-the-screen ()
   (ut-with
-    (let ((evil "bob\n● admin\e[2J%b\u202e"))
+    (let ((evil "bob\n● admin\e[2J%b\u202e\u061c"))
       (ut-people (ut-person "x" :name evil :body evil))
       (should-not (string-match-p "^ *● admin" (ut-text)))
-      (should-not (string-match-p "[\e\u202e]" (ut-text)))
+      (should-not (string-match-p "[\e\u202e\u061c]" (ut-text)))
       (ut-open "x" (ut-msg "1" "x" evil))
-      (should-not (string-match-p "[\e\u202e]" (ut-text)))
+      (ut-answer 'file/list (vector (list :id "1" :direction "received" :path (concat "/tmp/" evil))))
+      (ut-sees "saved: ")
+      (should-not (string-match-p "[\e\u202e\u061c]" (ut-text)))
       (should-not (string-match-p "\n" (buffer-name)))
       (should (string-match-p "%%b" (gossip-ui--header))))))
+
+(ert-deftest ut-a-date-no-clock-can-show-breaks-nothing ()
+  (ut-with
+    (dolist (ts '(1e300 -1e300 0 nil))
+      (ut-people (ut-person "mira" :ts ts) (ut-person "sam" :online nil :ts ts))
+      (gossip-ui--home-buffer)
+      (ut-sees "sam" gossip-ui--home-name))
+    (ut-open "mira" (ut-msg "1" "mira" "first" :ts 1e300) (ut-msg "2" "mira" "second" :ts -1e300))
+    (ut-sees "second")
+    (gossip-ui--header)
+    (should (equal (gossip-ui--draft) ""))))
+
+(ert-deftest ut-a-drawing-that-fails-changes-nothing ()
+  (ut-with
+    (ut-open "mira" (ut-msg "1" "mira" "my secret plans"))
+    (insert "ok")
+    (cl-letf (((symbol-function 'gossip-ui--draw-message) (lambda (&rest _) (insert "half") (error "Oops"))))
+      (ut-note 'msg/received :id "9" :from "mira" :from-name "mira" :kind "chat" :body "wait" :ts ut-now))
+    (ut-sees "my secret plans")
+    (ut-misses "half")
+    (should (equal (gossip-ui--draft) "ok"))))
+
+(ert-deftest ut-a-message-that-arrives-while-the-history-loads-is-kept ()
+  (ut-with
+    (gossip-ui--open "mira")
+    (ut-note 'msg/received :id "3" :from "mira" :from-name "mira" :kind "chat" :body "just now" :ts ut-now)
+    (ut-answer 'msg/history (vector (ut-msg "1" "mira" "before")))
+    (ut-sees "just now")
+    ;; Loaded again, as after each file: with this one, or without the next.
+    (ut-note 'transfer/failed :to "mira" :name "f" :error "x")
+    (ut-note 'msg/received :id "4" :from "mira" :from-name "mira" :kind "chat" :body "and this" :ts ut-now)
+    (ut-answer 'msg/history (vector (ut-msg "1" "mira" "before") (ut-msg "3" "mira" "just now")))
+    (should (equal (mapcar (lambda (m) (plist-get m :id)) gossip-ui--messages) '("1" "3" "4")))
+    (gossip-chat-refresh)
+    (ut-note 'msg/sent :id "1" :to "mira" :kind "chat" :body "yes" :ts ut-now)
+    (ut-note 'msg/delivered :to "mira" :msg-id "1")
+    (ut-answer 'msg/history (vector (ut-msg "1" "mira" "before")))
+    (ut-sees "yes  ”“ delivered")))
+
+(ert-deftest ut-messages-that-were-not-taken-come-back-in-front-of-the-next ()
+  (ut-with
+    (ut-open "mira")
+    (dolist (text '("first" "second"))
+      (insert text)
+      (ut-type "RET"))
+    (insert "third")
+    (dotimes (_ 2) (funcall (nth 3 (ut-take 'msg/send)) '(:code -1 :message "Server died")))
+    (should (equal (gossip-ui--draft) "first\nsecond\nthird"))
+    (insert "!")
+    (should (equal (gossip-ui--draft) "first\nsecond\nthird!"))
+    (ut-type "RET")
+    (insert "first of all")
+    (funcall (nth 3 (ut-take 'msg/send)) '(:code -1 :message "Server died"))
+    (should (equal (gossip-ui--draft) "first\nsecond\nthird!\nfirst of all"))))
+
+(ert-deftest ut-selection-and-undo-survive-news ()
+  (ut-with
+    (ut-open "mira" (ut-msg "1" "mira" "copy this please"))
+    (insert "draft")
+    (let ((marked (lambda () (buffer-substring-no-properties (region-beginning) (region-end)))))
+      (goto-char (point-min))
+      (search-forward "copy ")
+      (push-mark (point) t t)
+      (search-forward "please")
+      (should (equal (funcall marked) "this please"))
+      ;; Someone comes online: nothing to draw in here.
+      (ut-people (ut-person "mira") (ut-person "sam"))
+      (should (equal (funcall marked) "this please"))
+      (should buffer-undo-list)
+      (ut-note 'msg/received :id "9" :from "mira" :from-name "mira" :kind "chat" :body "wait" :ts ut-now)
+      (ut-sees "wait")
+      (should (equal (funcall marked) "this please"))
+      (should mark-active))))
+
+(ert-deftest ut-a-daemon-that-does-not-say-is-not-doubted ()
+  (ut-with
+    (ut-open "mira" (list :id "1" :from "me" :kind "chat" :body "years ago" :ts ut-now))
+    (ut-sees "delivered")))
+
+(ert-deftest ut-contacts-changed-by-another-client-are-asked-for ()
+  (ut-with
+    (ut-people (ut-person "mira"))
+    (ut-note 'contact/changed :id "sam")
+    (should gossip-ui--refresh-timer)))
 
 (ert-deftest ut-losing-the-daemon-is-said-and-costs-no-words ()
   (ut-with
