@@ -4,8 +4,10 @@
 //! `gsp1-…/claude` an agent of theirs.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gossipd_core::log::{agent_name_ok, LogEntry};
+use iroh::endpoint::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -141,25 +143,49 @@ fn changed(shared: &Arc<Shared>, agent: &str) {
 }
 
 pub fn tell_contacts(shared: &Arc<Shared>) {
-    let list = ours(shared);
     {
         let mut told = shared.told.lock().unwrap();
+        let list = ours(shared);
         if *told == list {
             return;
         }
-        told.clone_from(&list);
+        *told = list;
     }
     let links: Vec<_> = shared.conns.lock().unwrap().clone().into_iter().collect();
     for (_, conn) in links.into_iter().filter(|(id, _)| shared.knows_agents(id)) {
-        let list = list.clone();
-        tokio::spawn(async move {
-            if let Ok((mut send, _recv)) = conn.open_bi().await {
-                if crate::sync::write_msg(&mut send, &WireMsg::Agents { list }).await.is_ok() {
-                    send.finish().ok();
-                    send.stopped().await.ok();
-                }
-            }
-        });
+        tokio::spawn(tell(shared.clone(), conn));
+    }
+}
+
+/// Send our agents over this link, and again if they change meanwhile. One list
+/// at a time: an older one that arrived after a newer one would stay.
+async fn tell(shared: Arc<Shared>, conn: Connection) {
+    let link = conn.stable_id();
+    {
+        let mut telling = shared.telling.lock().unwrap();
+        if let Some(again) = telling.get_mut(&link) {
+            *again = true;
+            return;
+        }
+        telling.insert(link, false);
+    }
+    loop {
+        let list = ours(&shared);
+        let taken_in = async {
+            let (mut send, mut recv) = conn.open_bi().await.ok()?;
+            crate::sync::write_msg(&mut send, &WireMsg::Agents { list }).await.ok()?;
+            send.finish().ok()?;
+            // They close their end once they are done with it.
+            recv.read_to_end(64).await.ok()
+        };
+        tokio::time::timeout(Duration::from_secs(10), taken_in).await.ok();
+        let mut telling = shared.telling.lock().unwrap();
+        // With the next link they are told anyway.
+        if telling.get(&link) != Some(&true) || conn.close_reason().is_some() {
+            telling.remove(&link);
+            return;
+        }
+        telling.insert(link, false);
     }
 }
 

@@ -2451,6 +2451,41 @@ fn what_waits_when_an_agent_is_limited_stays_until_it_is_not() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// However quickly agents come and go, their person's contacts know in the end
+/// who is there.
+#[test]
+fn contacts_know_which_agents_are_there_in_the_end() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("whoisthere", &[]);
+    let dir = base.join("b");
+    let mut one = Daemon::agent(&dir, "n0", json!({}));
+    a.wait_row(&format!("{b_id}/n0"), |r| r["online"] == true);
+    for n in 1..=300 {
+        // The one leaves just as the other arrives, a little later each time.
+        let left = std::mem::replace(&mut one, Daemon::log_in(&dir, |token| json!({"auth": token, "agent": format!("n{}", n % 2)})));
+        let line = left.stream.as_ref().unwrap().try_clone().unwrap();
+        let leaving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(n % 60 * 25));
+            line.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        one.request("init", json!({"data-dir": dir}));
+        leaving.join().unwrap();
+        let (here, gone) = (format!("{b_id}/n{}", n % 2), format!("{b_id}/n{}", (n + 1) % 2));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let list = a.request("contact/list", json!({}));
+            let online = |id: &str| list.as_array().unwrap().iter().any(|r| r["id"] == id && r["online"] == true);
+            if online(&here) && !online(&gone) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{n}: {here} is there and {gone} is not: {list}");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// What was said stays to be seen, whoever is gone or forgotten since.
 #[test]
 fn conversations_outlive_agents_and_contacts() {

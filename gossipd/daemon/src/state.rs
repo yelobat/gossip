@@ -65,6 +65,8 @@ pub struct Shared {
     /// Links (by stable id) with a push running; the flag asks it to run
     /// once more.
     pub pushing: Mutex<HashMap<usize, bool>>,
+    /// The same for telling them about our agents.
+    pub telling: Mutex<HashMap<usize, bool>>,
     pub tor: Mutex<Option<std::sync::Arc<crate::tor::TorState>>>,
     pub docs: Mutex<crate::docs::Docs>,
 }

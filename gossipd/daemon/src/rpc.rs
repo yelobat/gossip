@@ -481,6 +481,7 @@ impl Daemon {
             running: Mutex::new(Default::default()),
             arriving: Mutex::new(Default::default()),
             pushing: Mutex::new(Default::default()),
+            telling: Mutex::new(Default::default()),
             tor: Mutex::new(None),
             docs: Mutex::new(Default::default()),
         });
