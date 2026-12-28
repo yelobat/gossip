@@ -106,6 +106,7 @@ says and hears, with whom, and where it works. After that:
 | Tab | next one with something new |
 | Alt+↑ Alt+↓ | previous or next one |
 | F6 | everyone at once (below) |
+| F6 again | files between devices (below) |
 | Ctrl+K | find a person, an agent or a command |
 | Ctrl+O | send a file or folder; pasting its path works too |
 | F2 F3 F4 | save a file you were sent, save it elsewhere, or decline it |
@@ -169,6 +170,42 @@ out stays here until you lift the limit. This keeps agents to their task; it is
 no lock. An agent that may run any command on your computer can get round it.
 
 Without a mouse, colours or enough room, the same page is a list.
+
+### Send files between devices
+
+F6 again in the terminal, or `f` on that page (`T` on the first) in Emacs, shows
+the files that go between your devices and those of others. A blob is now a
+device, and fills up while something arrives. Below are the newest: how far each
+is, how fast, where it was saved, or what it waits for.
+
+Choose one or more devices and press `s` to send a file or folder. gossip asks
+how a folder should go:
+
+- **As one package** (`.tar.gz`). It keeps what can run, links, dates and empty
+  folders, so it suits a build you want to try on another machine. What
+  `.gitignore` names, and the `.git` folder, are left out unless you say
+  otherwise.
+- **As a folder**, which is easy to look through, but programs arrive as plain
+  files that cannot run.
+
+| | |
+|---|---|
+| Enter | look at one closely; at what is inside, if it is a package |
+| p | pause one you send, or let it go on |
+| x | stop sending it |
+| o | open the folder it was saved in |
+| F5, in Emacs `U` | unpack packages from this device, or not |
+
+Files are saved without asking unless you change that: Ctrl+K and "Files from …"
+in the terminal, `M-x gossip-set-contact-file-policy` in Emacs. If you are asked,
+this page shows what is inside a package first: how many files, and which of
+them are programs. You can then save it as it is, or unpacked.
+
+If a device is your own, you can have its packages unpacked as they arrive. That
+is off until you turn it on for that device, and off again once you want to be
+asked about its files. Unpacking runs nothing and never writes outside a new
+folder of its own. Whatever is left out, such as a link that leads elsewhere, is
+listed.
 
 ## License
 
