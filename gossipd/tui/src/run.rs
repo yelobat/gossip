@@ -275,7 +275,7 @@ fn reach(args: &Args) -> Result<(Client, Receiver<Notification>, String), String
     let log = format!("{}/gossipd.log", args.data_dir);
     std::fs::create_dir_all(&args.data_dir).ok();
     let sink = || std::fs::File::create(&log).map_or_else(|_| Stdio::null(), Stdio::from);
-    let (client, notes) = Client::connect_or_spawn_logging(&args.control_file(), &args.daemon_cmd, sink).map_err(|e| {
+    let (client, notes) = Client::connect_or_spawn_logging(&args.control_file(), &args.daemon_cmd, None, sink).map_err(|e| {
         let last = std::fs::read_to_string(&log).ok().and_then(|l| l.lines().rfind(|l| !l.trim().is_empty()).map(text::clean));
         let why = last.map_or(String::new(), |l| format!("\n{l}"));
         format!("cannot reach or start the background service {}: {e}{why}", args.daemon_cmd[0])

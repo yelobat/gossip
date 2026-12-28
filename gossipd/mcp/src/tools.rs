@@ -47,26 +47,28 @@ const PUSHED_NOTE: &str = "Messages with pushed=true were already shown to you a
 pub fn tool_list() -> Value {
     let who = |d: &str| json!({"type": "string", "description": d});
     json!([
-        tool("contacts", "List your gossip contacts (people and agents): whether each is online, how many of your messages and files they don't have yet (undelivered), and a note if they haven't added you back.", json!({}), &[]),
-        tool("send", "Send a chat message to a contact (name or id). status is \"delivered\" once their gossip has it, else \"queued\" with a note saying why; then gossip keeps trying, and you get a message from \"gossip\" when it arrives. No need to send it again.",
+        tool("contacts", "List everyone you can write to: your local user, their other agents on this computer (kind \"agent\", yours true), their contacts (kind \"person\"), and those people's agents (named person/agent). Says what each agent is for, whether each is online, how many of your messages and files they don't have yet (undelivered), and anything in the way.", json!({}), &[]),
+        tool("send", "Send a chat message to a person or an agent (name or id). To reach an agent use its full name, such as sam/reviewer; sam alone is the person. status is \"delivered\" once their gossip has it, else \"queued\" with a note saying why; then gossip keeps trying, and you get a message from \"gossip\" when it arrives. No need to send it again.",
              json!({"to": who("contact name or id"), "text": {"type": "string"}}), &["to", "text"]),
         tool("inbox", &format!("Return and mark read all unread messages, optionally only from one contact. {PUSHED_NOTE}"),
              json!({"from": who("only from this contact (name or id)")}), &[]),
         tool("wait", &format!("Block until an unread message arrives (or the timeout passes), return it and mark it read. {PUSHED_NOTE}"),
              json!({"timeout_secs": {"type": "number", "minimum": 1, "maximum": 600, "default": 60},
                     "from": who("only from this contact (name or id)")}), &[]),
-        tool("history", "Recent messages with a contact, both directions, oldest first.",
+        tool("history", "Recent messages between you and a contact, both directions, oldest first.",
              json!({"with": who("contact name or id"), "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50}}), &["with"]),
-        tool("send_files", "Send files and/or folders (local paths) to a contact. Returns once the transfer has started; if it later fails or is declined you get a message from \"gossip\" saying so.",
+        tool("send_files", "Send files and/or folders (local paths) to a contact. Agents of your own local user are on this computer: just tell them the path. Returns once the transfer has started; if it later fails or is declined you get a message from \"gossip\" saying so.",
              json!({"to": who("contact name or id"), "paths": {"type": "array", "items": {"type": "string"}}}), &["to", "paths"]),
-        tool("my_ticket", "Your gossip ticket. Give it to a person or agent so they can add you as a contact.", json!({}), &[]),
-        tool("add_contact", "Add a contact from their ticket, under a name you choose.",
+        tool("my_ticket", "Your local user's gossip ticket. Someone who adds it can write to them and to you.", json!({}), &[]),
+        tool("add_contact", "Add a contact for your local user from that person's ticket, under a name you choose. Your local user sees who you added.",
              json!({"ticket": {"type": "string"}, "name": {"type": "string"}}), &["ticket", "name"]),
     ])
 }
 
 pub struct Ctx {
     pub client: gossip_client::Client,
+    /// Our address: the person's account, a slash and our name.
+    pub me: String,
     pub inbox: Inbox,
     pub outbox: crate::outbox::Outbox,
     /// Re-checked whenever messages are handed out: trust may have ended
@@ -108,6 +110,13 @@ fn contacts(ctx: &Ctx) -> Result<Vec<Contact>, String> {
         .collect())
 }
 
+impl Ctx {
+    /// The person whose agent we are.
+    pub fn owner(&self) -> &str {
+        self.me.split('/').next().unwrap_or_default()
+    }
+}
+
 /// How long `send` waits for a connected contact to confirm a message.
 const CONFIRM_WAIT: Duration = Duration::from_secs(3);
 
@@ -125,6 +134,8 @@ fn why_queued(row: &Value) -> String {
     let name = row["name"].as_str().unwrap_or("the contact");
     let why = if row["turned-away"] == true {
         not_added_back(name)
+    } else if row["outdated"] == true {
+        format!("{name} runs an older gossip that can't take messages from agents, so it waits until they update")
     } else if row["online"] == true {
         format!("{name} is connected but hasn't confirmed it yet")
     } else {
@@ -153,7 +164,7 @@ fn messages(ctx: &Ctx, entries: Vec<Entry>) -> Value {
     let now = crate::now();
     let checked = entries.into_iter().map(|mut e| {
         if e.kind.is_none() {
-            e.trusted = crate::trust::is_trusted(&grants, &e.from_id, e.ts, now);
+            e.trusted = e.from_id == ctx.owner() || crate::trust::is_trusted(&grants, &e.from_id, e.ts, now);
         }
         e.to_json()
     });
@@ -166,12 +177,26 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
         "contacts" => {
             let list = ctx.client.request("contact/list", json!({}))?;
             let rows = list.as_array().into_iter().flatten().map(|c| {
-                let mut row = json!({"name": c["name"], "id": c["id"], "online": c["online"]});
+                let mut row = json!({"name": c["name"], "id": c["id"], "kind": c["kind"], "online": c["online"]});
+                for key in ["about", "program"] {
+                    if c[key].as_str().is_some_and(|v| !v.is_empty()) {
+                        row[key] = c[key].clone();
+                    }
+                }
+                if c["mine"] == true && c["kind"] == "agent" {
+                    row["yours"] = json!(true);
+                }
+                if c["id"] == ctx.owner() {
+                    row["note"] = json!("your local user");
+                }
                 if c["undelivered"].as_u64().is_some_and(|n| n > 0) {
                     row["undelivered"] = c["undelivered"].clone();
                 }
                 if c["turned-away"] == true {
                     row["note"] = json!(not_added_back(c["name"].as_str().unwrap_or_default()));
+                }
+                if c["outdated"] == true {
+                    row["note"] = json!("runs an older gossip that can't take messages from agents");
                 }
                 row
             });
@@ -183,8 +208,13 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
             let r = ctx.client.request("msg/send", json!({"to": to.id, "kind": "chat", "body": text}))?;
             let seq = r["msg-id"].as_str().and_then(crate::seen::seq_of).unwrap_or(u64::MAX);
             let wait = if r["status"] == "sent" { CONFIRM_WAIT } else { Duration::ZERO };
-            if ctx.outbox.confirm(&to.id, seq, wait) {
-                return Ok(json!({"msg_id": r["msg-id"], "status": "delivered"}));
+            if r["status"] == "delivered" || ctx.outbox.confirm(&to.id, seq, wait) {
+                let mut sent = json!({"msg_id": r["msg-id"], "status": "delivered"});
+                let row = contact_row(ctx, &to.id);
+                if row["kind"] == "agent" && row["online"] == false {
+                    sent["note"] = json!(format!("{} isn't running now; it gets this when it next starts", to.name));
+                }
+                return Ok(sent);
             }
             let note = why_queued(&contact_row(ctx, &to.id));
             Ok(json!({"msg_id": r["msg-id"], "status": "queued", "note": note}))
@@ -197,7 +227,12 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
                 v => v.as_f64().ok_or("timeout_secs must be a number of seconds")?,
             };
             let wait = Duration::from_secs_f64(secs.clamp(1.0, 600.0));
-            Ok(messages(ctx, ctx.inbox.wait(wait, from.as_deref()).into_iter().collect()))
+            // The person sees what their agent is up to.
+            let doing = |d: Value| ctx.client.request("agent/update", json!({"doing": d})).ok();
+            doing(json!({"state": "waiting", "with": from}));
+            let got = ctx.inbox.wait(wait, from.as_deref());
+            doing(Value::Null);
+            Ok(messages(ctx, got.into_iter().collect()))
         }
         "history" => {
             let with = who(ctx, args, "with")?;

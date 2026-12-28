@@ -1,5 +1,6 @@
 //! Command line and environment for one agent.
 
+use gossipd_core::log::agent_name_ok;
 use serde_json::{json, Value};
 
 /// What this invocation does.
@@ -19,7 +20,10 @@ pub enum Command {
 #[derive(Debug)]
 pub struct Config {
     pub name: String,
+    /// The person's profile, which their agents share.
     pub data_dir: String,
+    /// What the person says this agent is for.
+    pub about: String,
     pub daemon_cmd: Vec<String>,
     pub relays: Vec<String>,
     pub tor: bool,
@@ -28,8 +32,18 @@ pub struct Config {
 }
 
 impl Config {
-    /// The `transport` object for the daemon's `init`.
+    /// Where this agent keeps what only it needs: whom the person trusts to
+    /// give it work, and what it has seen.
+    pub fn agent_dir(&self) -> std::path::PathBuf {
+        std::path::Path::new(&self.data_dir).join("agents").join(&self.name)
+    }
+
+    /// The `transport` object for the daemon's `init`, or null: then it goes
+    /// by what the person last used.
     pub fn transport_json(&self) -> Value {
+        if self.relays.is_empty() && !self.tor && self.advertise.is_empty() {
+            return Value::Null;
+        }
         json!({
             "allow-relays": !self.relays.is_empty(),
             "relay-urls": self.relays,
@@ -40,20 +54,21 @@ impl Config {
 }
 
 pub const USAGE: &str = "\
-usage: gossip-mcp [options]                     serve an agent (Claude Code runs this)
-       gossip-mcp [options] <command>           manage it, from a terminal
+usage: gossip-mcp [options]                     let an agent use your gossip (Claude Code runs this)
+       gossip-mcp [options] <command>           manage that agent, from a terminal
 commands:
-  trust <contact> --for <30m|2h|1d>   let a contact give the agent work
+  trust <contact> --for <30m|2h|1d>   let a contact, or another agent, give it work
   trust --list                        who may, and until when
   revoke <contact>                    end that now
   remove <contact>                    forget a contact
-  --print-ticket                      print the agent's ticket
+  --print-ticket                      print your ticket
 options:
-  --name <name>        which agent (default: agent)
+  --name <name>        which agent (default: named after the folder it works in)
+  --about <text>       what it is for; you and your contacts see this
   --relay public       also reach contacts on other networks (or --relay <url>)
   --advertise <addr>   an address contacts can reach this machine at
   --tor                connect over Tor
-  --data-dir <dir>     where the agent's profile is
+  --data-dir <dir>     where your gossip profile is
   --version, --help";
 
 fn list(v: Option<String>) -> Vec<String> {
@@ -61,40 +76,20 @@ fn list(v: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether two directory paths name the same place. Resolves the way the
-/// kernel will when we later create and use the dir: component by
-/// component, following symlinks as far as the path exists, so
-/// `<link-to-human>/missing/..` still lands on the human's dir.
-fn same_dir(a: &str, b: &str) -> bool {
-    resolve(a) == resolve(b)
-}
-
-fn resolve(p: &str) -> std::path::PathBuf {
-    use std::path::{Component, Path, PathBuf};
-    let abs = std::path::absolute(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p));
-    let mut out = PathBuf::new();
-    for c in abs.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out = std::fs::canonicalize(&out).unwrap_or(out);
-                out.pop();
-            }
-            other => {
-                out.push(other);
-                if let Ok(real) = std::fs::canonicalize(&out) {
-                    out = real;
-                }
-            }
-        }
-    }
-    out
+/// A name for an agent that works in `folder`.
+fn name_for(folder: &std::path::Path) -> String {
+    let last = folder.file_name().unwrap_or_default().to_string_lossy();
+    let plain = last.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' });
+    let name: String = plain.skip_while(|c| *c == '.').take(32).collect();
+    if agent_name_ok(&name) { name } else { "agent".into() }
 }
 
 /// `env` is a lookup so tests don't touch the process environment.
 pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Config, String> {
-    let mut name = env("GOSSIP_AGENT_NAME").unwrap_or_else(|| "agent".into());
-    let mut data_dir = env("GOSSIP_AGENT_DATA_DIR");
+    let folder = std::env::current_dir().unwrap_or_default();
+    let mut name = env("GOSSIP_AGENT_NAME").unwrap_or_else(|| name_for(&folder));
+    let mut about = env("GOSSIP_AGENT_ABOUT").unwrap_or_default();
+    let mut data_dir = env("GOSSIP_AGENT_DATA_DIR").or_else(|| env("GOSSIP_DATA_DIR"));
     let mut relays = list(env("GOSSIP_AGENT_RELAYS"));
     let mut tor = match env("GOSSIP_AGENT_TOR").map(|v| v.to_ascii_lowercase()).as_deref() {
         None | Some("" | "0" | "false" | "no" | "off") => false,
@@ -111,6 +106,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         let mut value = || it.next().cloned().ok_or(format!("{a} needs a value"));
         match a.as_str() {
             "--name" => name = value()?,
+            "--about" => about = value()?,
             "--data-dir" => data_dir = Some(value()?),
             "--relay" => flag_relays.push(value()?),
             "--advertise" => flag_adv.push(value()?),
@@ -146,22 +142,15 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         advertise = flag_adv;
     }
 
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
-        return Err(format!("agent name {name:?} must be a plain word (it names a directory)"));
+    if !agent_name_ok(&name) {
+        return Err(format!("agent name {name:?}: use up to 32 of a-z, A-Z, 0-9, \".\", \"_\" and \"-\""));
     }
-    let data_dir = data_dir.unwrap_or_else(|| {
-        format!("{}/agents/{name}", gossip_client::default_data_dir())
-    });
-    let human = [Some(gossip_client::default_data_dir()), env("GOSSIP_DATA_DIR")];
-    if human.iter().flatten().any(|h| same_dir(h, &data_dir)) {
-        return Err(format!(
-            "{data_dir} is the human's gossip profile; give the agent its own --data-dir"
-        ));
-    }
+    let data_dir = data_dir.unwrap_or_else(gossip_client::default_data_dir);
     let daemon = env("GOSSIPD").unwrap_or_else(gossip_client::default_daemon);
     Ok(Config {
         name,
         data_dir,
+        about,
         daemon_cmd: vec![daemon],
         relays,
         tor,
@@ -177,10 +166,30 @@ mod tests {
     #[test]
     fn defaults() {
         let c = parse(&[], &|k| (k == "HOME").then(|| "/h".into())).unwrap();
-        assert_eq!(c.name, "agent");
-        assert!(c.data_dir.ends_with("/agents/agent"));
+        assert_eq!(c.name, "mcp", "the folder these tests run in");
+        assert_eq!(c.data_dir, gossip_client::default_data_dir(), "the person's own account");
+        assert_eq!(c.agent_dir(), std::path::Path::new(&c.data_dir).join("agents/mcp"));
         assert_eq!(c.daemon_cmd, vec!["gossipd"]);
-        assert_eq!(c.transport_json()["allow-relays"], false);
+        assert_eq!(c.transport_json(), Value::Null);
+    }
+
+    #[test]
+    fn agents_are_named_after_their_folder() {
+        for (folder, name) in [("/work/api", "api"), ("/work/my app", "my-app"), ("/home/x/.config", "config"),
+                               ("/", "agent"), ("/work/...", "agent"), ("/work/caf\u{e9}", "caf-")] {
+            assert_eq!(name_for(std::path::Path::new(folder)), name);
+        }
+        assert_eq!(name_for(std::path::Path::new(&format!("/{}", "x".repeat(99)))).len(), 32);
+    }
+
+    #[test]
+    fn where_the_account_is() {
+        let env = |k: &str| (k == "GOSSIP_DATA_DIR").then(|| "/person".to_string());
+        assert_eq!(parse(&[], &env).unwrap().data_dir, "/person");
+        let env = |k: &str| Some(k.to_string()).filter(|k| k.ends_with("DATA_DIR"));
+        assert_eq!(parse(&[], &env).unwrap().data_dir, "GOSSIP_AGENT_DATA_DIR");
+        assert_eq!(parse(&argv(&["--data-dir", "/d", "--about", "the api"]), &env).unwrap().data_dir, "/d");
+        assert_eq!(parse(&argv(&["--about", "the api"]), &env).unwrap().about, "the api");
     }
 
     #[test]
@@ -217,55 +226,11 @@ mod tests {
     }
 
     #[test]
-    fn ignores_human_data_dir_env() {
-        let c = parse(&[], &|k| (k == "GOSSIP_DATA_DIR").then(|| "/human".into())).unwrap();
-        assert_ne!(c.data_dir, "/human");
-    }
-
-    #[test]
-    fn refuses_human_dir() {
-        let args: Vec<String> = ["--data-dir", "/human/"].map(String::from).to_vec();
-        let e = parse(&args, &|k| (k == "GOSSIP_DATA_DIR").then(|| "/human".into())).unwrap_err();
-        assert!(e.contains("human's gossip profile"), "{e}");
-        let args: Vec<String> = vec!["--data-dir".into(), gossip_client::default_data_dir()];
-        assert!(parse(&args, &|_| None).is_err());
-    }
-
-    #[test]
     fn rejects_path_like_names() {
-        for bad in ["..", ".", "a/b", "a\\b", ""] {
+        for bad in ["..", ".", "a/b", "a\\b", "", "a b", ".x"] {
             let args: Vec<String> = vec!["--name".into(), bad.into()];
             assert!(parse(&args, &|_| None).is_err(), "name {bad:?} accepted");
         }
-    }
-
-    #[test]
-    fn refuses_human_dir_spelled_differently() {
-        let human = gossip_client::default_data_dir();
-        for spelled in [format!("{human}/."), format!("{human}/agents/.."), format!("{human}//")] {
-            let args: Vec<String> = vec!["--data-dir".into(), spelled.clone()];
-            assert!(parse(&args, &|_| None).is_err(), "{spelled} accepted");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn refuses_symlink_to_human_dir_through_a_missing_component() {
-        let tmp = std::env::temp_dir().join(format!("gossip-mcp-cfg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let human = tmp.join("human");
-        std::fs::create_dir_all(&human).unwrap();
-        let link = tmp.join("link");
-        std::os::unix::fs::symlink(&human, &link).unwrap();
-        let h = human.to_string_lossy().to_string();
-        let env = move |k: &str| (k == "GOSSIP_DATA_DIR").then(|| h.clone());
-        for spelled in [link.clone(), link.join("agents/.."), link.join("missing/../.")] {
-            let args = vec!["--data-dir".to_string(), spelled.to_string_lossy().into()];
-            assert!(parse(&args, &env).is_err(), "{} accepted", spelled.display());
-        }
-        let fine = vec!["--data-dir".to_string(), link.join("agents/bot").to_string_lossy().into()];
-        assert!(parse(&fine, &env).is_ok());
-        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

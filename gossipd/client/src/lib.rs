@@ -46,19 +46,35 @@ impl Client {
     /// holds `port\ntoken` (written by the daemon). Dropping this client leaves
     /// the daemon running for other clients.
     pub fn connect(control_file: &str) -> std::io::Result<(Self, Receiver<Notification>)> {
+        Self::connect_as(control_file, None)
+    }
+
+    /// The same, as `agent` of the person whose profile it is, if given.
+    fn connect_as(control_file: &str, agent: Option<&str>) -> std::io::Result<(Self, Receiver<Notification>)> {
         let (port, token) = read_control(control_file)?;
         let mut stream = TcpStream::connect(("127.0.0.1", port))?;
         stream.set_nodelay(true).ok();
         let reader = Box::new(stream.try_clone()?);
-        let auth = encode_frame(json!({"auth": token}).to_string().as_bytes());
+        let mut login = json!({"auth": token});
+        if let Some(agent) = agent {
+            login["agent"] = json!(agent);
+        }
+        let auth = encode_frame(login.to_string().as_bytes());
         stream.write_all(&auth)?;
         stream.flush()?;
         let (client, notes) = Self::from_io(reader, Box::new(stream), None);
         // A TCP accept proves nothing: a stale control file may point at a
         // port some other program (or another profile's daemon) now owns.
-        client
+        let me = client
             .request_timeout("identity/get", json!({}), Duration::from_secs(2))
             .map_err(|e| std::io::Error::other(format!("no gossipd answering on port {port}: {e}")))?;
+        if agent.is_some_and(|a| me["agent"] != a) {
+            // It let us in as the person themselves.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the gossip that is running is an older version, without agents; update and restart it",
+            ));
+        }
         Ok((client, notes))
     }
 
@@ -68,19 +84,26 @@ impl Client {
         control_file: &str,
         command: &[String],
     ) -> std::io::Result<(Self, Receiver<Notification>)> {
-        Self::connect_or_spawn_logging(control_file, command, Stdio::inherit)
+        Self::connect_or_spawn_logging(control_file, command, None, Stdio::inherit)
     }
 
     /// The same, with the log of a daemon we start going to `log`: a program
     /// that draws on the whole terminal can't have it written there. Only called
-    /// if we do start one, as another may be writing to the same file.
+    /// if we do start one, as another may be writing to the same file. `agent`:
+    /// see `connect_as`.
     pub fn connect_or_spawn_logging(
         control_file: &str,
         command: &[String],
+        agent: Option<&str>,
         log: impl FnOnce() -> Stdio,
     ) -> std::io::Result<(Self, Receiver<Notification>)> {
-        if let Ok(c) = Self::connect(control_file) {
-            return Ok(c);
+        // None: nobody there (yet).
+        let attach = || match Self::connect_as(control_file, agent) {
+            Err(e) if e.kind() != std::io::ErrorKind::Unsupported => None,
+            done => Some(done),
+        };
+        if let Some(done) = attach() {
+            return done;
         }
         let mut child = Command::new(&command[0])
             .args(&command[1..])
@@ -94,9 +117,9 @@ impl Client {
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut exited = None;
         loop {
-            if let Ok(c) = Self::connect(control_file) {
+            if let Some(done) = attach() {
                 std::thread::spawn(move || child.wait());
-                return Ok(c);
+                return done;
             }
             if exited.is_none() {
                 if let Ok(Some(status)) = child.try_wait() {

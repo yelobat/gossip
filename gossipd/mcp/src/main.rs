@@ -1,4 +1,5 @@
-//! gossip-mcp: give a running agent session its own gossip identity.
+//! gossip-mcp: let a running agent session write through its person's gossip
+//! account, under its own name.
 //! See README.md.
 
 mod config;
@@ -33,31 +34,39 @@ fn fatal(msg: &str) -> ! {
     std::process::exit(1);
 }
 
-/// How long the agent's daemon outlives its last session (so a restart can
-/// reattach) before it shuts down and the agent shows offline.
+/// How long a daemon we started outlives its last client (so a restart can
+/// reattach) before it shuts down and everyone shows offline.
 const IDLE_EXIT_MS: &str = "1500";
 
-/// Reach (or start) this agent's daemon and bring its session up. The daemon
-/// stops by itself once no session is attached (GOSSIPD_IDLE_EXIT_MS), so no
+/// Join the person's account, starting its daemon if it isn't running. One we
+/// start stops by itself once nothing is attached (GOSSIPD_IDLE_EXIT_MS), so no
 /// session ever has to decide whether it may stop a daemon others use.
-fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>), String> {
-    std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("cannot create {}: {e}", cfg.data_dir))?;
+fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>, String), String> {
+    let dir = cfg.agent_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let control = format!("{}/gossip.port", cfg.data_dir);
-    let (client, notes) = Client::connect_or_spawn(&control, &cfg.daemon_cmd)
+    let inherit = std::process::Stdio::inherit;
+    let (client, notes) = Client::connect_or_spawn_logging(&control, &cfg.daemon_cmd, Some(&cfg.name), inherit)
         .map_err(|e| format!("cannot reach or start daemon {:?}: {e}", cfg.daemon_cmd[0]))?;
-    client.request(
-        "init",
-        json!({"data-dir": cfg.data_dir, "display-name": cfg.name, "transport": cfg.transport_json()}),
-    )?;
-    // No human sits beside the agent to answer offers; senders are mutual contacts.
-    client.request("config/setFilePolicy", json!({"default": "accept"}))?;
+    let folder = std::env::current_dir().unwrap_or_default();
+    let mut params = json!({"data-dir": cfg.data_dir, "folder": folder.to_string_lossy()});
+    if !cfg.about.is_empty() {
+        params["about"] = json!(cfg.about);
+    }
+    if !cfg.transport_json().is_null() {
+        params["transport"] = cfg.transport_json();
+    }
+    let me = client.request("init", params)?;
     warn_ignored_transport(cfg, &client);
-    Ok((client, notes))
+    Ok((client, notes, me["node-id"].as_str().unwrap_or_default().to_string()))
 }
 
 /// `init` on a daemon that is already up keeps its transport, so flags given
 /// to a later session would silently do nothing. Say so.
 fn warn_ignored_transport(cfg: &Config, client: &Client) {
+    if cfg.transport_json().is_null() {
+        return;
+    }
     let Ok(st) = client.request("status", json!({})) else { return };
     let mut differ = Vec::new();
     let relays_on = !st["relay"].as_str().unwrap_or("").starts_with("disabled");
@@ -72,10 +81,9 @@ fn warn_ignored_transport(cfg: &Config, client: &Client) {
     }
     if !differ.is_empty() {
         log(format!(
-            "this agent's daemon is already running with different {} settings; \
-             they apply once every session of {} has exited",
-            differ.join("/"),
-            cfg.name
+            "gossip is already running with different {} settings; \
+             they apply once every app and agent that uses it has exited",
+            differ.join("/")
         ));
     }
 }
@@ -143,20 +151,27 @@ fn note(ctx: &Ctx, out: &Out, kind: &str, text: String) {
 struct TrustWatch {
     file: trust::TrustFile,
     agent: String,
+    /// The local user themselves.
+    owner: String,
     /// Grants active at the last check, to tell when one ends.
     active: std::sync::Mutex<std::collections::HashMap<String, trust::Grant>>,
 }
 
 impl TrustWatch {
-    fn new(data_dir: &str, agent: &str) -> Self {
-        let file = trust::TrustFile::new(std::path::Path::new(data_dir));
+    fn new(cfg: &Config, owner: &str) -> Self {
+        let file = trust::TrustFile::new(&cfg.agent_dir());
         let now = now();
         let active = file.load().into_iter().filter(|(_, g)| now < g.until).collect();
-        Self { file, agent: agent.into(), active: std::sync::Mutex::new(active) }
+        Self { file, agent: cfg.name.clone(), owner: owner.into(), active: std::sync::Mutex::new(active) }
     }
 
     fn trusted(&self, id: &str, msg_ts: f64) -> bool {
-        trust::is_trusted(&self.file.load(), id, msg_ts, now())
+        id == self.owner || trust::is_trusted(&self.file.load(), id, msg_ts, now())
+    }
+
+    /// Whether this is a trusted contact dropping its own trust.
+    fn drops_trust(&self, id: &str, trusted: bool, body: &str) -> bool {
+        trusted && id != self.owner && is_self_revoke(body)
     }
 
     /// Grants that ended since the last check: (id, name, reason). An
@@ -179,6 +194,22 @@ impl TrustWatch {
         }
         *active = current.into_iter().filter(|(_, g)| now < g.until).collect();
         out
+    }
+
+    /// End the trust in contacts who were removed, wherever that was done.
+    fn drop_removed(&self, ctx: &Ctx) {
+        let grants = self.file.load();
+        if grants.is_empty() {
+            return;
+        }
+        let Ok(list) = ctx.client.request("contact/list", json!({})) else { return };
+        let Some(rows) = list.as_array() else { return };
+        for id in grants.keys() {
+            let account = id.split('/').next().unwrap_or_default();
+            if !rows.iter().any(|c| c["id"] == account) {
+                self.file.revoke(id).ok();
+            }
+        }
     }
 
     /// Tell the session and the contact about every grant that ended.
@@ -233,7 +264,7 @@ fn catch_up(ctx: &Ctx, seen: &Seen, watch: &TrustWatch) -> Vec<Entry> {
                 let body = m["body"].as_str().unwrap_or_default();
                 let ts = m["ts"].as_f64().unwrap_or(0.0);
                 let trusted = watch.trusted(id, ts);
-                if trusted && is_self_revoke(body) {
+                if watch.drops_trust(id, trusted, body) {
                     // Success is announced by the trust check; failure too.
                     if let Err(e) = self_revoke(ctx, watch, id) {
                         backlog.push(Entry {
@@ -264,10 +295,12 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
     for n in notes {
         watch.announce(&ctx, &out);
         let p = &n.params;
+        // We hear of what we send, too.
+        let to_us = p["to"] == ctx.me;
         let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
         let (from, from_id) = (s("from-name"), s("from"));
         match n.method.as_str() {
-            "msg/received" if p["kind"] == "chat" => {
+            "msg/received" if to_us && p["kind"] == "chat" => {
                 let msg_id = s("id");
                 // Skip what catch-up already delivered.
                 if seq_of(&msg_id).is_some_and(|seq| !seen.mark(&from_id, seq)) {
@@ -275,7 +308,7 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                 }
                 let (body, ts) = (s("body"), p["ts"].as_f64().unwrap_or(0.0));
                 let trusted = watch.trusted(&from_id, ts);
-                if trusted && is_self_revoke(&body) {
+                if watch.drops_trust(&from_id, trusted, &body) {
                     // Only ever drops access; not passed on as an instruction.
                     if let Err(e) = self_revoke(&ctx, &watch, &from_id) {
                         note(&ctx, &out, "trust_ended", format!(
@@ -288,7 +321,11 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                 push_channel(&out, &e);
                 ctx.inbox.push(e);
             }
-            "file/received" => {
+            "file/incoming" if to_us => {
+                let text = format!("{from} wants to send you {}; your local user has to accept it in gossip first", s("name"));
+                note(&ctx, &out, "file_offered", text);
+            }
+            "file/received" if to_us => {
                 let files: Vec<String> = p["paths"]
                     .as_array()
                     .into_iter()
@@ -336,26 +373,15 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
     std::process::exit(1);
 }
 
-/// `--print-ticket`: bring the identity up and print its ticket. The daemon
+/// `--print-ticket`: bring the account up and print its ticket. The daemon
 /// stops by itself once nothing else is attached.
-fn print_ticket(cfg: &Config, client: &Client, notes: &Receiver<Notification>) {
-    // Wait only while this daemon's Tor is actually bootstrapping: one that
-    // was already up either finished long ago (and won't announce it again)
-    // or runs without Tor (already warned about in `start`).
-    let tor_state = client.request("status", json!({})).map(|s| s["tor"].clone()).unwrap_or_default();
-    if cfg.tor && tor_state == "bootstrapping" {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        loop {
-            let left = end.saturating_duration_since(std::time::Instant::now());
-            match notes.recv_timeout(left) {
-                Ok(n) if n.method == "tor/status" && n.params["state"] == "done" => break,
-                Ok(n) if n.method == "tor/status" && n.params["state"] == "failed" => {
-                    fatal("tor failed to bootstrap")
-                }
-                Ok(_) => {}
-                Err(_) => fatal("tor did not bootstrap within 120s"),
-            }
+fn print_ticket(cfg: &Config, client: &Client) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while cfg.tor && client.request("status", json!({})).is_ok_and(|s| s["tor"] == "bootstrapping") {
+        if std::time::Instant::now() > end {
+            fatal("tor did not bootstrap within 120s");
         }
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
     match client.request("contact/makeTicket", json!({})) {
         Ok(t) => {
@@ -396,7 +422,7 @@ fn left(secs: f64) -> String {
 
 /// `trust --list`: the file only, no daemon needed.
 fn trust_list(cfg: &Config) {
-    let grants = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir))
+    let grants = trust::TrustFile::new(&cfg.agent_dir())
         .try_load()
         .unwrap_or_else(|e| fatal(&format!("trust file is unreadable ({e}); nobody is trusted until it's fixed")));
     if grants.is_empty() {
@@ -412,19 +438,16 @@ fn trust_list(cfg: &Config) {
 }
 
 /// `trust <contact> --for <d>` (secs = Some) or `revoke <contact>` (None).
-/// `client` is the running agent's daemon, or None if the agent is offline:
-/// then only a contact id works (names live in the daemon), and we never
-/// start the daemon ourselves (it would go online with this shell's
-/// transport settings, e.g. without Tor).
+/// `client` is the account's daemon, or None if it isn't running: then only a
+/// contact id works (names live in the daemon), and we never start the daemon
+/// ourselves (it would go online with this shell's transport settings, e.g.
+/// without Tor).
 fn trust_cmd(cfg: &Config, client: Option<&Client>, query: &str, secs: Option<f64>) {
     let Some(client) = client else {
         if !query.starts_with("gsp1-") {
-            fatal(&format!(
-                "the agent {} isn't running, so contact names can't be looked up; start it, or give the contact's id (gsp1-...)",
-                cfg.name
-            ));
+            fatal("gossip isn't running, so contact names can't be looked up; start it, or give the contact's id (gsp1-...)");
         }
-        let label = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir))
+        let label = trust::TrustFile::new(&cfg.agent_dir())
             .load()
             .get(query)
             .map_or_else(|| query.to_string(), |g| g.name.clone());
@@ -438,12 +461,15 @@ fn trust_cmd(cfg: &Config, client: Option<&Client>, query: &str, secs: Option<f6
 /// and adding someone else as `luke`, for the local user to trust.
 fn remove_cmd(cfg: &Config, client: Option<&Client>, query: &str) {
     let Some(client) = client else {
-        fatal(&format!("the agent {} isn't running; start it, then remove {query}", cfg.name));
+        fatal(&format!("gossip isn't running; start it, then remove {query}"));
     };
     let c = find_contact(client, query);
     // First, so whatever happens next they aren't trusted any more.
-    let trust = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir));
-    trust.revoke(&c.id).unwrap_or_else(|e| fatal(&e));
+    let trust = trust::TrustFile::new(&cfg.agent_dir());
+    let theirs = format!("{}/", c.id);
+    for id in trust.load().into_keys().filter(|id| *id == c.id || id.starts_with(&theirs)) {
+        trust.revoke(&id).unwrap_or_else(|e| fatal(&e));
+    }
     client.request("contact/remove", json!({"id": c.id})).unwrap_or_else(|e| fatal(&e));
     println!("removed {} ({})", trust::printable(&c.name), c.id);
 }
@@ -465,7 +491,7 @@ fn find_contact(client: &Client, query: &str) -> tools::Contact {
 
 fn apply_trust(cfg: &Config, id: &str, name: &str, secs: Option<f64>) {
     let c = tools::Contact { id: id.to_string(), name: name.to_string(), online: false };
-    let file = trust::TrustFile::new(std::path::Path::new(&cfg.data_dir));
+    let file = trust::TrustFile::new(&cfg.agent_dir());
     match secs {
         Some(secs) => {
             let g = file.grant(&c.id, &c.name, secs, now()).unwrap_or_else(|e| fatal(&e));
@@ -495,13 +521,17 @@ fn main() {
         return trust_list(&cfg);
     }
     if matches!(cfg.command, Command::Trust { .. } | Command::Revoke { .. } | Command::Remove { .. }) {
-        if !std::path::Path::new(&cfg.data_dir).join("identity.key").exists() {
+        if !cfg.agent_dir().is_dir() {
+            let known = std::fs::read_dir(cfg.agent_dir().with_file_name("")).into_iter().flatten().flatten();
+            let known: Vec<String> = known.map(|e| e.file_name().to_string_lossy().into_owned()).collect();
             fatal(&format!(
-                "no agent at {} (check --name / --data-dir, or start the agent once first)",
-                cfg.data_dir
+                "no agent {} in {} (known: {}); check --name and --data-dir, or start the agent once first",
+                cfg.name,
+                cfg.data_dir,
+                if known.is_empty() { "none".into() } else { known.join(", ") }
             ));
         }
-        // Only ever attach to a running agent; see trust_cmd.
+        // Only ever attach to a running daemon; see trust_cmd.
         let control = format!("{}/gossip.port", cfg.data_dir);
         let client = Client::connect(&control).ok().map(|(c, _notes)| c);
         return match &cfg.command {
@@ -511,21 +541,22 @@ fn main() {
             _ => unreachable!(),
         };
     }
-    let (client, notes) = start(&cfg).unwrap_or_else(|e| fatal(&e));
-    match &cfg.command {
-        Command::PrintTicket => return print_ticket(&cfg, &client, &notes),
-        _ => {}
+    let (client, notes, owner) = start(&cfg).unwrap_or_else(|e| fatal(&e));
+    if cfg.command == Command::PrintTicket {
+        return print_ticket(&cfg, &client);
     }
     let ctx = Arc::new(Ctx {
         client,
+        me: format!("{owner}/{}", cfg.name),
         inbox: Inbox::new(),
         outbox: Default::default(),
-        trust: trust::TrustFile::new(std::path::Path::new(&cfg.data_dir)),
+        trust: trust::TrustFile::new(&cfg.agent_dir()),
     });
     let out = Out::new(Box::new(std::io::stdout()));
-    let seen = Arc::new(Seen::load(std::path::Path::new(&cfg.data_dir).join("mcp-seen.json")));
+    let seen = Arc::new(Seen::load(cfg.agent_dir().join("seen.json")));
     // Before the pump starts, so its duplicate check covers the backlog.
-    let watch = Arc::new(TrustWatch::new(&cfg.data_dir, &cfg.name));
+    let watch = Arc::new(TrustWatch::new(&cfg, &owner));
+    watch.drop_removed(&ctx);
     let backlog = catch_up(&ctx, &seen, &watch);
     for e in &backlog {
         // Not pushed yet: that waits for the client's `initialized`.
@@ -545,23 +576,26 @@ fn main() {
         let (ctx, watch, out) = (ctx.clone(), watch.clone(), out.clone());
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(every));
+            watch.drop_removed(&ctx);
             watch.announce(&ctx, &out);
         });
     }
     let call_ctx = ctx.clone();
-    let (ready_out, ready_ctx) = (out.clone(), ctx.clone());
+    let (ready_out, ready_ctx, ready_watch) = (out.clone(), ctx.clone(), watch.clone());
     mcp::serve(
         std::io::stdin().lock(),
         out,
         tools::tool_list(),
         Arc::new(move |name, args| tools::call(&call_ctx, name, args)),
-        Box::new(move || {
+        Box::new(move |program| {
+            if !program.is_empty() {
+                ready_ctx.client.request("agent/update", json!({"program": program})).ok();
+            }
             // Trust may have ended since the backlog was gathered.
-            let grants = ready_ctx.trust.load();
             let backlog: Vec<Entry> = backlog
                 .into_iter()
                 .map(|mut e| {
-                    e.trusted = trust::is_trusted(&grants, &e.from_id, e.ts, now());
+                    e.trusted = ready_watch.trusted(&e.from_id, e.ts);
                     e
                 })
                 .collect();
@@ -571,7 +605,7 @@ fn main() {
         }),
     );
     // stdin closed: the session is over. Exiting drops our control
-    // connection; the daemon then goes offline by itself after the idle grace
-    // (the same happens if we're killed), and peers queue for the next session.
+    // connection. A daemon that nothing else uses then goes offline by itself
+    // after the idle grace (the same happens if we're killed).
     std::process::exit(0); // even if a `wait` call is still blocked
 }
