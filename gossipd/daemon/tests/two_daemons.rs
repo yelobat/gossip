@@ -1583,7 +1583,7 @@ fn every_file_is_listed_with_what_became_of_it() {
     assert_eq!(of(&mut b, "refused.txt").0, "declined");
     assert_eq!(recent_file(&mut a, "declined.txt")["error"], "b declined it");
     let kept = recent_file(&mut b, "kept.txt");
-    assert_eq!(kept["paths"], json!([base.join("b/downloads/kept.txt")]));
+    assert_eq!(kept["paths"], json!([base.join("b").join("downloads").join("kept.txt")]));
     assert_eq!((&kept["from"], &kept["from-name"]), (&json!(a_id), &json!("a")));
     // The newest last, like messages.
     let names: Vec<Value> = a.request("file/recent", json!({"limit": 2})).as_array().unwrap().iter().map(|f| f["body"].clone()).collect();
@@ -1962,10 +1962,20 @@ fn a_taken_port_is_replaced_only_while_it_is_taken() {
     d.shutdown();
     assert!(!first.is_empty());
 
+    // It can stay taken for a moment after gossipd has ended, on Windows.
+    let hold = |port: &u16| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::net::UdpSocket::bind(("0.0.0.0", *port)) {
+                Ok(socket) => return socket,
+                Err(e) => assert!(Instant::now() < deadline, "{port} is never free: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     let squatters: Vec<_> = first
         .iter()
-        .flat_map(|p| [format!("0.0.0.0:{p}"), format!("[::]:{p}")])
-        .filter_map(|a| std::net::UdpSocket::bind(a).ok())
+        .map(|p| (hold(p), std::net::UdpSocket::bind(("::", *p))))
         .collect();
     let mut d = Daemon::spawn(&dir, 0);
     let meanwhile = ticket_ports(&mut d);
