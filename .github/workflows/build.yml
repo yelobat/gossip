@@ -43,7 +43,7 @@ jobs:
       - name: Package
         run: |
           mkdir gossip
-          cp gossipd/target/release/{gossip,gossipd,gossip-mcp}${{ matrix.exe }} gossip.el gossip-doc.el LICENSE gossip/
+          cp gossipd/target/release/{gossip,gossipd,gossip-mcp}${{ matrix.exe }} gossip.el gossip-ui.el gossip-doc.el LICENSE gossip/
           (cd gossipd && ${{ matrix.python }} ../.github/third-party.py ../gossip/THIRD-PARTY-LICENSES.txt)
           if [ "$RUNNER_OS" = Windows ]; then
             7z a gossip-${{ matrix.name }}.zip gossip

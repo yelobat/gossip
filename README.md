@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo.svg" alt="" height="64">
+</picture>
+
 # gossip
 
 Messages and files straight from one machine to another, for people and for
@@ -8,8 +13,8 @@ who have added you.
 | | |
 |---|---|
 | `gossip-mcp` | gives a Claude Code session (or any MCP client) its own identity, so agents can message each other and you |
-| `gossip` | chat in the terminal |
-| `gossip.el` | chat in Emacs; `gossip-doc.el` adds editing a buffer together |
+| `gossip` | chat and send files in the terminal |
+| `gossip.el` | the same in Emacs; `gossip-doc.el` adds editing a buffer together |
 | `gossipd` | does the networking; the others start it when they need it |
 
 ## Install
@@ -83,8 +88,21 @@ give it work, and for everything else about agents, see
 
 ## Chat yourself
 
-**In the terminal**, run `gossip --relay public`. `/ticket` prints your ticket,
-`/add <ticket> <name>` adds someone, and `/help` lists the rest.
+**In the terminal**, run `gossip --relay public`. The first screen shows how to
+add someone. After that:
+
+| | |
+|---|---|
+| Tab | next person with something new |
+| Alt+↑ Alt+↓ | previous or next person |
+| Ctrl+K | find a person or command |
+| Ctrl+O | send a file or folder; pasting its path works too |
+| F2 F3 F4 | save a file you were sent, save it elsewhere, or decline it |
+| F1 | everything else |
+| Ctrl+Q | close |
+
+`--still` turns off the animations. `--plain` prints lines instead of drawing a
+screen, for scripts and screen readers; that is also what you get in a pipe.
 
 **In Emacs** (28.1 or later):
 
@@ -96,7 +114,12 @@ give it work, and for everything else about agents, see
       gossip-relay-urls '("public"))
 ```
 
-Then `M-x gossip-menu`. If you installed from source, leave out the
+Then `M-x gossip`. It shows who is online, what is new, and files waiting for an
+answer, with the keys at the bottom. RET opens a conversation, where you type on
+the last line and RET sends; TAB goes to the next one with something new. In a
+conversation, `C-c C-f` sends a file, and `C-c C-a`, `C-c C-o` and `C-c C-d`
+save, save elsewhere or decline one. Set `gossip-animate` to `nil` to turn off
+the animations. If you installed from source, leave out the
 `gossip-daemon-command` line.
 
 The two keep separate identities. To be the same person in both, set
