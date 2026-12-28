@@ -39,7 +39,7 @@ pub fn dropped(s: &str) -> Option<PathBuf> {
     let one = s.trim();
     let looks = one.starts_with(['/', '\'', '"']) || one.starts_with("~/") || one.starts_with("file://") || one.get(1..3) == Some(":\\");
     let path = expand(one);
-    (looks && !one.contains('\n') && path.is_absolute() && path.components().count() > 1 && path.exists()).then_some(path)
+    (looks && !one.contains('\n') && path.is_absolute() && path.parent().is_some() && path.exists()).then_some(path)
 }
 
 pub struct Entry {

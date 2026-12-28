@@ -22,6 +22,11 @@ struct Desk {
     other: Vec<Effect>,
 }
 
+/// `path` as this system writes it, with a drive on Windows.
+fn full(path: &str) -> String {
+    std::path::absolute(path).unwrap().display().to_string()
+}
+
 fn contact(id: &str, online: bool, unread: u64, ts: f64) -> Value {
     json!({"id": id, "name": id, "online": online, "path": online.then_some("direct"), "undelivered": 0,
            "turned-away": false, "unread": unread, "files": "default",
@@ -262,7 +267,7 @@ fn a_file_can_be_declined_or_saved_elsewhere() {
     d.sees("Save photos.zip in which folder?");
     d.key(KeyCode::Char('u'), CTRL);
     d.enter("/tmp/here");
-    assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "o1", "accept": true, "dir": "/tmp/here"}));
+    assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "o1", "accept": true, "dir": full("/tmp/here")}));
 }
 
 #[test]
@@ -385,7 +390,7 @@ fn commands_complete_and_the_old_ones_still_work() {
     d.answer("config/setFilePolicy", json!({"default": "reject"}));
     d.sees("Files from everyone are not accepted");
     d.enter("/savedir /tmp/in");
-    assert_eq!(d.take("config/setDownloadsDir").unwrap().1, json!({"path": "/tmp/in"}));
+    assert_eq!(d.take("config/setDownloadsDir").unwrap().1, json!({"path": full("/tmp/in")}));
     // One that doesn't exist is not sent to anyone, and can be mended.
     d.enter("/flie x");
     assert!(d.take("msg/send").is_none());
