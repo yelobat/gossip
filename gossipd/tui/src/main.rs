@@ -1,4 +1,5 @@
 mod app;
+mod blobs;
 mod edit;
 mod logo;
 mod paths;

@@ -127,6 +127,28 @@ impl Theme {
         }
     }
 
+    /// Text on a patch of this colour.
+    pub fn on(&self, patch: Style) -> Style {
+        let ink = match (self, patch.fg) {
+            // Whichever can be read on it.
+            (Theme::Full { bg, fg }, Some(Color::Rgb(r, g, b))) => {
+                let far = |c: Rgb| (light(c) - light((r, g, b))).abs();
+                rgb(if far(*bg) >= far(*fg) { *bg } else { *fg })
+            }
+            (_, Some(Color::DarkGray)) => Color::White,
+            _ => Color::Black,
+        };
+        Style::new().bg(patch.fg.unwrap_or(Color::Gray)).fg(ink).add_modifier(Modifier::BOLD)
+    }
+
+    /// `style` with light on it, more of it with more `k`.
+    pub fn glow(&self, style: Style, k: f32) -> Style {
+        match (self, style.fg) {
+            (Theme::Full { .. }, Some(Color::Rgb(r, g, b))) => style.fg(rgb(mix((r, g, b), (255, 255, 255), k))),
+            _ => style,
+        }
+    }
+
     /// `style` as it looks when only `k` (0 to 1) of it has appeared.
     pub fn fade(&self, style: Style, k: f32) -> Style {
         if k >= 1.0 {

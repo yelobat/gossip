@@ -18,6 +18,7 @@ pub enum Command {
     Contacts,
     Remove(String),
     To(String),
+    Everyone,
     History(u32),
     File(String),
     Quit,
@@ -55,6 +56,7 @@ pub fn parse_command(line: &str) -> Command {
         "/contacts" | "/c" => Command::Contacts,
         "/quit" | "/q" | "/exit" => Command::Quit,
         "/to" => Command::To(rest.to_string()),
+        "/everyone" => Command::Everyone,
         "/remove" => Command::Remove(rest.to_string()),
         "/file" => Command::File(rest.to_string()),
         "/downloads" => Command::Downloads,
@@ -162,6 +164,7 @@ pub fn run(client: std::sync::Arc<Client>, notifications: std::sync::mpsc::Recei
                 Ok(v) => print_contacts(&v),
                 Err(e) => warn(&e),
             },
+            Command::Everyone => println!("This needs the full screen: start gossip in a terminal, without --plain."),
             Command::To(who) => match resolve_contact(&client, &who) {
                 Ok(c) => {
                     println!("talking to {}", c.1);

@@ -12,6 +12,9 @@ use crate::edit::Edit;
 use crate::theme::Theme;
 use crate::{logo, paths, plain, text};
 
+mod everyone;
+pub use everyone::tank_area;
+
 // ---- time in words
 
 fn local(ts: f64) -> Option<DateTime<Local>> {
@@ -390,17 +393,37 @@ pub fn draw(app: &App, theme: Theme, buf: &mut Buffer) -> Option<(u16, u16)> {
         splash(app, &mut pen);
         return None;
     }
+    let mut cursor = match &app.everyone {
+        Some(e) => everyone::draw(app, &mut pen, e),
+        None => page(app, &mut pen),
+    };
+    let appear = app.k(SPLASH, 0.35);
+    if appear < 1.0 {
+        pen.recede((1.0 - appear) * 1.6);
+    }
+    if let Some(over) = &app.over {
+        let k = app.k(app.over_since, 0.18);
+        pen.recede(k);
+        // Slows down as it arrives.
+        cursor = overlay(app, &mut pen, over, 1.0 - (1.0 - k).powi(3));
+    }
+    cursor
+}
+
+/// The one in view, and who else there is.
+fn page(app: &App, pen: &mut Pen) -> Option<(u16, u16)> {
+    let theme = pen.theme;
     let p = places(app);
     if p.top {
-        header(app, &mut pen);
+        header(app, pen);
     }
     if let Some(side) = p.side {
-        sidebar(app, &mut pen, side);
+        sidebar(app, pen, side);
     }
     match app.person() {
         Some(person) => {
             if let Some(at) = p.head {
-                heading(app, &mut pen, person, at, p.compose);
+                heading(app, pen, person, at, p.compose);
             }
             let need = p.talk.height as usize + app.talk().map_or(0, |t| t.up);
             let rows = conversation(app, theme, p.talk.width, need);
@@ -411,29 +434,19 @@ pub fn draw(app: &App, theme: Theme, buf: &mut Buffer) -> Option<(u16, u16)> {
                 pen.row(p.talk.x, y0 + i as u16, r, p.talk.width);
             }
             if let Some(o) = app.offer() {
-                card(app, &mut pen, o, p.card);
+                card(app, pen, o, p.card);
             }
         }
         None => {
             let y = p.head.map_or(p.talk.y, |(y, _)| y);
-            welcome(app, &mut pen, Rect { y, height: p.compose.y - y, ..p.talk })
+            welcome(app, pen, Rect { y, height: p.compose.y - y, ..p.talk })
         }
     }
-    let mut cursor = compose(app, &mut pen, &p);
-    slash_menu(app, &mut pen, &p);
-    toast(app, &mut pen, &p);
+    let cursor = compose(app, pen, &p);
+    slash_menu(app, pen, &p);
+    toast(app, pen, p.compose);
     if let Some(y) = p.hints {
-        hints(app, &mut pen, y);
-    }
-    let appear = app.k(SPLASH, 0.35);
-    if appear < 1.0 {
-        pen.recede((1.0 - appear) * 1.6);
-    }
-    if let Some(over) = &app.over {
-        let k = app.k(app.over_since, 0.18);
-        pen.recede(k);
-        // Slows down as it arrives.
-        cursor = overlay(app, &mut pen, over, 1.0 - (1.0 - k).powi(3));
+        hints(app, pen, y);
     }
     cursor
 }
@@ -906,34 +919,40 @@ fn chosen(pen: &mut Pen, r: Rect, y: u16, yes: bool) {
     }
 }
 
-fn toast(app: &App, pen: &mut Pen, p: &Places) {
+fn toast(app: &App, pen: &mut Pen, under: Rect) {
     let Some(toast) = &app.toast else { return };
     let t = pen.theme;
-    let width = p.compose.width.saturating_sub(4).max(1);
+    let width = under.width.saturating_sub(4).max(1);
     let rows = text::wrap(&toast.text, width as usize);
-    let n = rows.len().min(4).min(p.compose.y as usize) as u16;
+    let n = rows.len().min(4).min(under.y as usize) as u16;
     let k = app.k(toast.born, 0.25).min(app.k(app.now - (toast.until - app.now), 0.25).max(0.0));
     let style = if toast.bad { t.warn() } else { t.text() };
-    let y0 = p.compose.y - n;
-    pen.clear(Rect::new(p.compose.x, y0, p.compose.width, n));
+    let y0 = under.y - n;
+    pen.clear(Rect::new(under.x, y0, under.width, n));
     for (i, line) in rows.iter().take(n as usize).enumerate() {
         let y = y0 + i as u16;
-        pen.put(p.compose.x + 1, y, "▌", t.fade(if toast.bad { t.warn() } else { t.accent() }, k), 1);
-        pen.put(p.compose.x + 3, y, line, t.fade(style, k), width);
+        pen.put(under.x + 1, y, "▌", t.fade(if toast.bad { t.warn() } else { t.accent() }, k), 1);
+        pen.put(under.x + 3, y, line, t.fade(style, k), width);
     }
 }
 
 fn hints(app: &App, pen: &mut Pen, y: u16) {
     let list: &[(&str, &str)] = if !app.slashes().is_empty() {
         &[("↑ ↓", "choose"), ("Tab", "fill in"), ("Enter", "run")]
+    } else if let Some(e) = &app.everyone {
+        match (e.writing, e.tank.chosen.is_empty()) {
+            (true, _) => &[("Enter", "send to each of them"), ("Esc", "choose others"), ("F1", "help")],
+            (_, false) => &[("Enter", "write to them"), ("← → Space", "choose"), ("a", "all"), ("Esc", "let go"), ("F1", "help")],
+            _ => &[("← → Space", "choose"), ("a", "all"), ("Enter", "open"), ("Esc", "back"), ("F1", "help")],
+        }
     } else if app.offer().is_some() {
         &[("F2", "save"), ("F3", "save elsewhere"), ("F4", "decline"), ("Ctrl+K", "find"), ("F1", "help")]
     } else if app.person().is_none() {
         &[("Ctrl+T", "my ticket"), ("Ctrl+N", "add someone"), ("Ctrl+K", "find"), ("F1", "help")]
     } else if app.person().is_some_and(|p| p.own) {
-        &[("Tab", "next unread"), ("Ctrl+K", "find"), ("Alt+↑ ↓", "next to this one"), ("Ctrl+T", "my ticket"), ("F1", "help")]
+        &[("Tab", "next unread"), ("F6", "everyone"), ("Ctrl+K", "find"), ("Alt+↑ ↓", "next to this one"), ("Ctrl+T", "my ticket"), ("F1", "help")]
     } else {
-        &[("Tab", "next unread"), ("Ctrl+K", "find"), ("Ctrl+O", "send a file"), ("Ctrl+T", "my ticket"), ("F1", "help")]
+        &[("Tab", "next unread"), ("F6", "everyone"), ("Ctrl+K", "find"), ("Ctrl+O", "send a file"), ("Ctrl+T", "my ticket"), ("F1", "help")]
     };
     let (t, w) = (pen.theme, app.size.0);
     let mut x = if w >= 72 { 2 } else { 0 };
@@ -1211,6 +1230,7 @@ fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
 const KEYS: &[(&str, &str)] = &[
     ("Tab", "go to the next one with something new"),
     ("Ctrl+K", "find anyone, or anything you can do"),
+    ("F6", "everyone: who talks to whom, and telling several"),
     ("Alt+↑, Alt+↓", "the one above or below"),
     ("Enter", "send; Alt+Enter starts a new line"),
     ("↑ ↓ PgUp PgDn", "read back, or use the mouse wheel; Esc returns"),

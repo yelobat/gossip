@@ -4,11 +4,14 @@
 use std::collections::HashMap;
 
 use gossip_client::serde_json::{json, Value};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 
 use crate::edit::Edit;
 use crate::plain::{parse_command, pick_contact, Command};
 use crate::{paths, text, ui};
+
+mod everyone;
+pub use everyone::{join, Everyone, WORDS};
 
 /// How much of a conversation is loaded at first; scrolling up doubles it.
 const PAGE: u32 = 200;
@@ -22,6 +25,8 @@ pub const SPLASH: f64 = 1.1;
 pub enum Event {
     Key(KeyEvent),
     Paste(String),
+    /// Only while asked for; see `Effect::Mouse`.
+    Mouse(MouseEvent),
     Focus(bool),
     Resize(u16, u16),
     /// Something the daemon says by itself.
@@ -41,6 +46,8 @@ pub enum Effect {
     /// `slow` requests must not hold up the others.
     Ask { tag: Tag, method: &'static str, params: Value, slow: bool },
     Copy(String),
+    /// Take the mouse from the terminal, or give it back.
+    Mouse(bool),
     Quit,
 }
 
@@ -50,11 +57,14 @@ pub enum Tag {
     People,
     Transfers,
     Talk(String),
+    Recent,
     Saved(String),
     Ticket,
     Added,
     Removed(String),
     Sent { to: String, text: String },
+    /// The same, to several at once.
+    Told { to: String, text: String },
     /// Say this if it worked, with `{field}` filled in from the answer.
     Say(&'static str),
     Done(String),
@@ -264,6 +274,7 @@ pub enum Page {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Open(String),
+    Everyone,
     Add,
     SendFile,
     Page(Page),
@@ -297,6 +308,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/ticket", "", "show your ticket, to be added"),
     ("/agent", "", "let an agent write here"),
     ("/to", "<name>", "talk to someone"),
+    ("/everyone", "", "who talks to whom, and telling several at once"),
     ("/file", "<path>", "send a file or folder"),
     ("/accept", "[folder]", "save the offered file"),
     ("/decline", "", "decline the offered file"),
@@ -344,6 +356,8 @@ pub struct App {
     pub focused: bool,
     /// No animation.
     pub still: bool,
+    /// No colours to draw blobs with.
+    pub flat: bool,
     /// Whether the start-up screen was cut short.
     hurry: bool,
     /// Did the last copy work? `None`: the terminal was asked, and doesn't say.
@@ -358,6 +372,8 @@ pub struct App {
     pub toast: Option<Toast>,
     pub over: Option<Over>,
     pub over_since: f64,
+    /// Covers the conversation.
+    pub everyone: Option<Everyone>,
     pub ticket: Option<(String, Option<String>)>,
     /// What starts an agent of ours, for Claude Code.
     pub agent_command: String,
@@ -367,6 +383,7 @@ pub struct App {
     quit_until: f64,
     stale: bool,
     asked: bool,
+    mouse: bool,
     out: Vec<Effect>,
 }
 
@@ -384,6 +401,7 @@ impl App {
             linked: false,
             focused: true,
             still: false,
+            flat: false,
             hurry: false,
             copied: None,
             people: None,
@@ -395,6 +413,7 @@ impl App {
             toast: None,
             over: None,
             over_since: -9.0,
+            everyone: None,
             ticket: None,
             agent_command: String::new(),
             loose: Edit::default(),
@@ -402,6 +421,7 @@ impl App {
             quit_until: -1.0,
             stale: false,
             asked: false,
+            mouse: false,
             out: Vec::new(),
         }
     }
@@ -410,10 +430,11 @@ impl App {
         match event {
             Event::Key(k) => self.key(k),
             Event::Paste(p) => self.paste(p),
+            Event::Mouse(m) => self.mouse(m),
             Event::Focus(f) => {
                 self.focused = f;
-                if let (true, Some(id)) = (f, self.current.clone()) {
-                    self.note_fresh(&id);
+                if let (true, None) = (f, &self.everyone) {
+                    self.uncovered();
                 }
             }
             Event::Resize(w, h) => self.size = (w, h),
@@ -427,6 +448,9 @@ impl App {
                 self.people.iter_mut().flatten().for_each(|p| p.online = false);
             }
             Event::Linked => {
+                if self.everyone.is_some() {
+                    self.ask(Tag::Recent, "msg/recent", json!({"limit": 50}));
+                }
                 self.linked = true;
                 self.stale = true;
                 self.ask(Tag::Transfers, "transfer/list", json!({}));
@@ -461,7 +485,7 @@ impl App {
             self.toast = None;
         }
         if let Some(id) = self.current.clone() {
-            let watched = self.linked && self.focused && self.talks.get(&id).is_some_and(|t| t.loaded && t.up == 0);
+            let watched = self.linked && self.focused && self.everyone.is_none() && self.talks.get(&id).is_some_and(|t| t.loaded && t.up == 0);
             let unread = self.person_mut(&id).filter(|p| p.unread > 0);
             if let (true, Some(p)) = (watched, unread) {
                 p.unread = 0;
@@ -472,6 +496,12 @@ impl App {
             (self.stale, self.asked) = (false, true);
             self.ask(Tag::People, "contact/list", json!({}));
         }
+        self.settle_everyone();
+        // Elsewhere it is there to select text with.
+        let mouse = self.everyone.is_some() && self.over.is_none() && self.pictured();
+        if mouse != std::mem::replace(&mut self.mouse, mouse) {
+            self.out.push(Effect::Mouse(mouse));
+        }
     }
 
     /// When to draw again by ourselves, in seconds; `None` if nothing moves.
@@ -480,19 +510,20 @@ impl App {
         let now = self.now;
         let since = |t: f64, span: f64| now - t < span;
         let person = self.person();
-        let waiting = self.linked && person.is_some_and(|p| p.online)
+        let waiting = self.linked && self.everyone.is_none() && person.is_some_and(|p| p.online)
             && self.talk().is_some_and(|t| t.msgs.iter().rev().take(30).any(|m| m.mine && !m.delivered && m.failed.is_none()));
         let lingering = self.transfers.iter().filter_map(|t| t.ended).map(|e| e + LINGER - now);
         let ends = lingering.chain(self.toast.as_ref().map(|t| t.until - now)).filter(|d| *d > 0.0);
         let agents = self.people.iter().flatten().filter(|p| p.agent.is_some() && !self.still && self.focused);
         let faces = agents.filter_map(|p| Some(self.face(p).1 - now).filter(|d| d.is_finite()));
-        let next = ends.chain(faces).fold(f64::INFINITY, f64::min) + 0.01;
+        let next = ends.chain(faces).chain(self.everyone_changes()).fold(f64::INFINITY, f64::min) + 0.01;
         if self.still {
             return next.is_finite().then_some(next);
         }
         let moving = since(SPLASH, 0.4)
             || since(self.over_since, 0.3)
             || since(self.opened, 0.6)
+            || self.everyone.as_ref().is_some_and(|e| e.tank.moving() || since(e.opened, 0.3))
             || self.toast.as_ref().is_some_and(|t| since(t.born, 0.4))
             || self.transfers.iter().any(|t| t.shown != t.share())
             || self.offers.iter().any(|o| since(o.born, 0.8))
@@ -578,7 +609,7 @@ impl App {
 
     /// The offer the keys act on: the oldest in the conversation in view.
     pub fn offer(&self) -> Option<&Offer> {
-        self.offers.iter().find(|o| Some(&o.page) == self.current.as_ref())
+        self.offers.iter().find(|o| Some(&o.page) == self.current.as_ref() && self.everyone.is_none())
     }
 
     /// The conversations that show what goes from one address to another: of
@@ -632,7 +663,7 @@ impl App {
     /// Commands that fit what is typed so far.
     pub fn slashes(&self) -> Vec<&'static (&'static str, &'static str, &'static str)> {
         let t = &self.draft().text;
-        if self.over.is_some() || !t.starts_with('/') || t.contains(char::is_whitespace) {
+        if self.over.is_some() || self.everyone.is_some() || !t.starts_with('/') || t.contains(char::is_whitespace) {
             return Vec::new();
         }
         COMMANDS.iter().filter(|(name, ..)| name.starts_with(t.as_str())).collect()
@@ -704,7 +735,11 @@ impl App {
     }
 
     pub fn open(&mut self, id: &str) {
+        let covered = self.everyone.take().is_some();
         if self.current.as_deref() == Some(id) {
+            if covered {
+                self.uncovered();
+            }
             return;
         }
         if let Some(old) = self.current.take().and_then(|c| self.talks.get_mut(&c)) {
@@ -829,10 +864,17 @@ impl App {
             KeyCode::Char('t') if ctrl => return self.page(Page::Ticket),
             KeyCode::Char('o') if ctrl => return self.act(Action::SendFile),
             KeyCode::F(1) => return self.page(Page::Help),
+            KeyCode::F(6) => {
+                self.over = None;
+                return self.show_everyone();
+            }
             _ => {}
         }
         if self.over.is_some() {
             return self.key_over(k);
+        }
+        if self.everyone.is_some() && !matches!(k.code, KeyCode::F(2..=4)) {
+            return self.key_everyone(k);
         }
         let page = ui::extent(self).1.saturating_sub(2).max(1) as isize;
         match k.code {
@@ -884,6 +926,9 @@ impl App {
             return edit.insert(p.trim());
         }
         self.over = None;
+        if self.everyone.is_some() && !is_ticket(&p) {
+            return self.paste_everyone(&p);
+        }
         // A ticket is for adding someone, and a dropped file is for sending;
         // Esc puts either into the message instead.
         let what = match self.current.clone() {
@@ -950,6 +995,7 @@ impl App {
             Command::Add(ticket, name) => self.add(&ticket, name.as_deref().unwrap_or("")),
             Command::Contacts => self.show(Over::Find { edit: Edit::default(), pick: 0 }),
             Command::To(who) if who.is_empty() => self.show(Over::Find { edit: Edit::default(), pick: 0 }),
+            Command::Everyone => self.act(Action::Everyone),
             Command::To(who) => done = self.with(&who, |app, id| app.open(&id)),
             Command::Remove(who) => done = self.with(&who, |app, id| app.act(Action::Remove(id))),
             Command::Allow(who) => done = self.with(&who, |app, id| app.act(Action::Files(id, "accept"))),
@@ -1054,6 +1100,11 @@ impl App {
         }
         match action {
             Action::Open(id) => self.open(&id),
+            Action::Everyone => {
+                self.everyone = None;
+                self.show_everyone();
+            }
+            Action::SendFile if self.everyone.is_some() => self.say("Open someone first, then send them the file"),
             Action::Add => self.prompt(What::Ticket),
             Action::SendFile => match self.current.clone() {
                 Some(to) if account(&to) == self.me => self.say("Your agents are on this computer: just tell them where the file is"),
@@ -1104,6 +1155,7 @@ impl App {
         if let Some(p) = person.filter(|p| !p.own) {
             add(format!("Send {} a file", p.name), "Ctrl+O".into(), Action::SendFile);
         }
+        add("Everyone".into(), "F6".into(), Action::Everyone);
         add("Add someone".into(), "Ctrl+N".into(), Action::Add);
         add("My ticket".into(), "Ctrl+T".into(), Action::Page(Page::Ticket));
         add("Add an agent".into(), String::new(), Action::Page(Page::Agent));
@@ -1274,9 +1326,10 @@ impl App {
                     Tag::Sent { to, text } => {
                         self.talks.entry(to).or_default().give_back(&text);
                     }
+                    Tag::Told { to, text } => return self.not_told(to, text, &e),
                     Tag::People | Tag::Transfers | Tag::Talk(_) | Tag::Saved(_) if !self.linked => return,
                     // An older daemon doesn't keep read marks.
-                    Tag::Quiet if e.starts_with("unknown method") => return,
+                    Tag::Quiet | Tag::Recent if e.starts_with("unknown method") => return,
                     _ => {}
                 }
                 return self.warn(e);
@@ -1290,6 +1343,7 @@ impl App {
                 }
             }
             Tag::Talk(id) => self.set_talk(&id, &v),
+            Tag::Recent => self.set_recent(&v),
             Tag::Saved(id) => {
                 let files = v.as_array().into_iter().flatten().filter(|f| f["direction"] == "received");
                 let saved = files.filter_map(|f| Some((s(f, "key"), f["path"].as_str()?.to_string())));
@@ -1343,7 +1397,7 @@ impl App {
                 self.say(format!("{before}{value}{after}"));
             }
             Tag::Done(said) => self.say(said),
-            Tag::Sent { .. } | Tag::Quiet => {}
+            Tag::Sent { .. } | Tag::Told { .. } | Tag::Quiet => {}
         }
     }
 
@@ -1435,7 +1489,10 @@ impl App {
         let top = top.filter(|_| old.is_empty()).map(|p| p.id.clone());
         self.people = Some(people);
         if let (None, Some(id)) = (&self.current, top) {
+            // Behind what is in view.
+            let page = self.everyone.take();
             self.open(&id);
+            self.everyone = page;
         }
         // Someone new here needs their own ticket before anything else.
         if nobody && self.ticket.is_none() {
@@ -1504,6 +1561,9 @@ impl App {
         if !shown(&msg.kind) {
             return;
         }
+        if let Some(e) = &mut self.everyone {
+            e.arrived(&msg, self.now);
+        }
         for with in self.pages(&msg.from, &msg.to) {
             let Some(t) = self.talks.get_mut(&with) else { continue };
             if t.loading > 0 {
@@ -1542,6 +1602,9 @@ impl App {
                 self.stale = true;
                 let (from, to) = self.ends(p);
                 let key = p["key"].as_str().map_or_else(|| format!("{from}:{}", s(p, "msg-id")), str::to_string);
+                if let Some(e) = &mut self.everyone {
+                    e.delivered(&key, self.now);
+                }
                 for page in self.pages(&from, &to) {
                     if let Some(t) = self.talks.get_mut(&page) {
                         // A file has only arrived once its bytes have.

@@ -3,7 +3,7 @@
 
 use gossip_client::serde_json::{json, Value};
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::app::{App, Effect, Event, Over, Tag};
@@ -526,7 +526,7 @@ fn every_screen_fits_every_window() {
     d.note("transfer/update", json!({"id": "t", "to": id, "to-name": id, "name": "名前.tar", "size": 0, "sent": 9, "state": "sending"}));
     let draft = "日本語 text\nand more ".repeat(6);
     type Prepare = fn(&mut Desk);
-    let screens: [Prepare; 11] = [
+    let screens: [Prepare; 13] = [
         |_| {},
         |d| d.key(KeyCode::Char('k'), CTRL),
         |d| d.key(KeyCode::Char('o'), CTRL),
@@ -544,6 +544,16 @@ fn every_screen_fits_every_window() {
             d.app.open("me/claude");
             d.app.talks.get_mut("me/claude").unwrap().draft.take();
         },
+        |d| {
+            d.app.people.as_mut().unwrap()[0].name = "日本語のとても長い名前です、本当に長い".into();
+            d.key(KeyCode::F(6), NONE);
+            d.note("msg/received", said("e1", "sam/rev", "me/claude", "日本語のテキスト 👍🏽👍🏽👍🏽 é\n\n\tindented"));
+        },
+        |d| {
+            d.key(KeyCode::Char('a'), NONE);
+            d.key(KeyCode::Enter, NONE);
+            d.go(Event::Paste("日本語 text\nand more ".repeat(6)));
+        },
     ];
     for (i, prepare) in screens.iter().enumerate() {
         if i == 7 {
@@ -557,7 +567,7 @@ fn every_screen_fits_every_window() {
         for w in [0, 1, 2, 3, 6, 11, 20, 33, 47, 48, 71, 72, 73, 200] {
             for h in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 18, 23, 24, 80] {
                 d.go(Event::Resize(w, h));
-                for theme in [DARK, Theme::Mono] {
+                for theme in [DARK, Theme::Basic, Theme::Mono] {
                     let (_, cursor) = d.draw(theme);
                     if let Some((x, y)) = cursor {
                         assert!(x < w && y < h, "cursor {x},{y} outside {w}x{h} on screen {i}");
@@ -791,4 +801,357 @@ fn agents_are_managed_as_agents() {
     d.enter("/agent");
     d.sees("claude mcp add gossip -- /x/gossip-mcp");
     assert_eq!(d.other, [Effect::Copy("claude mcp add gossip -- /x/gossip-mcp".into())]);
+}
+
+// ---- everyone at once
+
+/// `with_agents`, and everyone in view. By arrow: bot, claude, mira, sam,
+/// sam/rev.
+fn everyone() -> Desk {
+    let mut d = Desk::new(with_agents());
+    d.answer("msg/history", json!([]));
+    d.key(KeyCode::F(6), NONE);
+    d
+}
+
+fn told(d: &mut Desk) -> Vec<(Tag, String, String)> {
+    let all = std::iter::from_fn(|| d.take("msg/send"));
+    all.map(|(tag, p)| (tag, p["to"].as_str().unwrap().into(), p["body"].as_str().unwrap().into())).collect()
+}
+
+/// Where the middle of somebody is on the screen.
+fn spot(d: &Desk, id: &str) -> (u16, u16) {
+    let area = ui::tank_area(&d.app).unwrap();
+    let tank = &d.app.everyone.as_ref().unwrap().tank;
+    let b = &tank.blobs[tank.find(id).unwrap()];
+    (area.x + b.x as u16, area.y + (b.y / 2.0) as u16)
+}
+
+fn mouse(d: &mut Desk, kind: MouseEventKind, (column, row): (u16, u16)) {
+    d.go(Event::Mouse(MouseEvent { kind, column, row, modifiers: NONE }));
+}
+
+const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+
+#[test]
+fn everyone_can_be_seen_at_once() {
+    let mut d = everyone();
+    assert_eq!(d.take("msg/recent").unwrap().0, Tag::Recent);
+    for name in ["You", "claude", "bot", "mira", "sam", "sam/rev", "This computer", "Elsewhere"] {
+        d.sees(name);
+    }
+    d.misses("Message claude");
+    d.go(Event::Reply(Tag::Recent, Ok(json!([said("a1", "me/claude", "sam/rev", "is it ready?")]))));
+    d.sees("claude → sam/rev  is it ready?");
+    // And back to where I was.
+    d.key(KeyCode::Esc, NONE);
+    d.sees("Message claude");
+    for way in ["/everyone", "/every"] {
+        d.enter(way);
+        d.sees("Elsewhere");
+        assert_eq!(d.app.draft().text, "");
+        d.key(KeyCode::F(6), NONE);
+        d.sees("Message claude");
+    }
+    d.key(KeyCode::Char('k'), CTRL);
+    d.enter("everyone");
+    d.sees("Elsewhere");
+    // Whoever the cursor is on can be opened from here.
+    d.key(KeyCode::Right, NONE);
+    d.key(KeyCode::Right, NONE);
+    d.key(KeyCode::Right, NONE);
+    d.key(KeyCode::Enter, NONE);
+    d.sees("Message mira");
+    assert!(d.app.everyone.is_none());
+}
+
+#[test]
+fn a_touch_means_that_a_message_got_there() {
+    let mut d = everyone();
+    let talk = |d: &Desk, id: &str| d.app.everyone.as_ref().unwrap().tank.with(id, d.app.now).join(" ");
+    // On its way to sam's agent: not there yet.
+    d.note("msg/sent", said("a1", "me/claude", "sam/rev", "is it ready?"));
+    d.sees("is it ready?");
+    assert_eq!(talk(&d, "me/claude"), "");
+    d.note("msg/delivered", json!({"msg-id": "a1", "key": "a1", "from": "me/claude", "to": "sam/rev"}));
+    assert_eq!((talk(&d, "me/claude"), talk(&d, "sam/rev")), ("sam/rev".into(), "me/claude".into()));
+    d.note("msg/received", said("b1", "mira", "me", "hi"));
+    assert_eq!(talk(&d, "me"), "mira");
+    // Between two of mine it is announced twice.
+    for method in ["msg/sent", "msg/received"] {
+        d.note(method, said("a2", "me/claude", "me/bot", "your turn"));
+    }
+    assert_eq!(talk(&d, "me/bot"), "me/claude");
+    assert_eq!(d.screen().lines().filter(|l| l.contains("claude → bot  your turn")).count(), 1);
+    d.app.now += 20.0;
+    d.go(Event::Tick);
+    assert_eq!(talk(&d, "me/bot"), "");
+}
+
+#[test]
+fn several_can_be_told_at_once() {
+    let mut d = everyone();
+    for (step, choose) in [(2, true), (1, true), (1, false), (1, true)] {
+        (0..step).for_each(|_| d.key(KeyCode::Right, NONE));
+        if choose {
+            d.key(KeyCode::Char(' '), NONE);
+        }
+    }
+    d.sees("To claude, mira and sam/rev");
+    d.key(KeyCode::Enter, NONE);
+    d.typed("stop at six, all of you");
+    d.sees("stop at six, all of you");
+    assert!(told(&mut d).is_empty());
+    d.key(KeyCode::Enter, NONE);
+    let sent = told(&mut d);
+    let to: Vec<&str> = sent.iter().map(|(_, to, _)| to.as_str()).collect();
+    assert_eq!(to, ["me/claude", "mira", "sam/rev"], "each once, and nobody else");
+    assert!(sent.iter().all(|(_, _, body)| body == "stop at six, all of you"));
+    d.misses("To claude");
+    // Said once, to three.
+    for (key, to) in [("1", "me/claude"), ("2", "mira"), ("3", "sam/rev")] {
+        d.note("msg/sent", said(key, "me", to, "stop at six, all of you"));
+    }
+    d.sees("You → claude, mira and sam/rev  stop at six");
+    // Nothing is sent twice, or without words.
+    d.key(KeyCode::Enter, NONE);
+    d.key(KeyCode::Char('a'), NONE);
+    d.sees("To bot, claude, mira, sam and sam/rev");
+    d.key(KeyCode::Enter, NONE);
+    d.key(KeyCode::Enter, NONE);
+    d.enter("   ");
+    assert!(told(&mut d).is_empty());
+    d.key(KeyCode::Esc, NONE);
+    d.key(KeyCode::Esc, NONE);
+    d.misses("To bot");
+    d.sees("Elsewhere");
+}
+
+#[test]
+fn whoever_was_not_told_stays_chosen_with_the_words() {
+    let mut d = everyone();
+    d.key(KeyCode::Char('a'), NONE);
+    d.key(KeyCode::Enter, NONE);
+    d.enter("lunch");
+    for (tag, to, _) in told(&mut d) {
+        let answer = if to.starts_with("sam") { Err("too long".to_string()) } else { Ok(json!({"id": "1"})) };
+        d.go(Event::Reply(tag, answer));
+    }
+    d.sees("To sam and sam/rev  lunch");
+    d.sees("too long");
+    d.key(KeyCode::Enter, NONE);
+    let again = told(&mut d);
+    assert_eq!(again.iter().map(|(_, to, _)| to.as_str()).collect::<Vec<_>>(), ["sam", "sam/rev"]);
+    // With something else begun meanwhile, it waits in their conversations.
+    d.key(KeyCode::Char('a'), NONE);
+    d.key(KeyCode::Enter, NONE);
+    d.typed("dinner");
+    for (tag, ..) in again {
+        d.go(Event::Reply(tag, Err("too long".into())));
+    }
+    d.sees("  dinner");
+    assert_eq!(d.app.talks["sam"].draft.text, "lunch");
+    assert_eq!(d.app.talks["sam/rev"].draft.text, "lunch");
+    // Nor is anything lost without gossipd.
+    d.go(Event::Lost);
+    d.key(KeyCode::Enter, NONE);
+    assert!(told(&mut d).is_empty());
+    d.sees("Not connected right now");
+    d.sees("  dinner");
+}
+
+#[test]
+fn what_is_covered_is_neither_read_nor_answered() {
+    let mut d = everyone();
+    d.app.people.as_mut().unwrap().iter_mut().find(|p| p.id == "me/claude").unwrap().unread = 2;
+    d.offer("o1", "me/claude");
+    d.go(Event::Focus(true));
+    assert!(d.take("msg/markRead").is_none());
+    // The first press shows what it is about.
+    d.key(KeyCode::F(2), NONE);
+    assert!(d.take("file/respond").is_none() && d.app.everyone.is_none());
+    assert!(d.take("msg/markRead").is_some());
+    d.key(KeyCode::F(2), NONE);
+    assert!(d.take("file/respond").is_some());
+}
+
+#[test]
+fn people_who_leave_are_no_longer_chosen() {
+    let mut d = everyone();
+    d.key(KeyCode::Char('a'), NONE);
+    d.note("contact/changed", json!({"id": "sam"}));
+    let left: Vec<Value> = with_agents().as_array().unwrap().iter().filter(|c| !c["id"].as_str().unwrap().starts_with("sam")).cloned().collect();
+    d.answer("contact/list", json!(left));
+    d.sees("To bot, claude and mira");
+    d.key(KeyCode::Enter, NONE);
+    d.enter("still there?");
+    assert_eq!(told(&mut d).len(), 3);
+    // An older gossipd can't tell what was said before; the rest works.
+    d.go(Event::Reply(Tag::Recent, Err("unknown method msg/recent".into())));
+    d.misses("unknown method");
+}
+
+#[test]
+fn a_loop_chooses_and_a_drag_gathers() {
+    let mut d = everyone();
+    assert_eq!(d.other, [Effect::Mouse(true)]);
+    // Round everything there is.
+    let area = ui::tank_area(&d.app).unwrap();
+    let (l, t, r, b) = (area.x, area.y, area.right() - 1, area.bottom() - 1);
+    mouse(&mut d, DOWN, (l, t));
+    for at in [(r, t), (r, b), (l, b)] {
+        mouse(&mut d, DRAG, at);
+    }
+    d.misses("To ");
+    mouse(&mut d, UP, (l, b));
+    d.sees("To bot, claude, mira, sam and sam/rev");
+    // One can write at once.
+    d.enter("hello");
+    assert_eq!(told(&mut d).len(), 5);
+    // One by one, and one of them back.
+    for id in ["mira", "sam", "me/bot", "sam", "me"] {
+        let at = spot(&d, id);
+        mouse(&mut d, DOWN, at);
+        mouse(&mut d, UP, at);
+        d.app.now += 1.0;
+    }
+    d.sees("To mira and bot");
+    // They follow one of them.
+    let at = spot(&d, "mira");
+    mouse(&mut d, DOWN, at);
+    mouse(&mut d, DRAG, (area.x + 30, area.y + 10));
+    mouse(&mut d, UP, (area.x + 30, area.y + 10));
+    d.sees("To mira and bot");
+    for id in ["mira", "me/bot"] {
+        let at = spot(&d, id);
+        assert!(at.0.abs_diff(area.x + 30) < 14 && at.1.abs_diff(area.y + 10) < 8, "{id} is at {at:?}");
+    }
+    // A click beside them lets go, two on one open them.
+    mouse(&mut d, DOWN, (r, b));
+    mouse(&mut d, UP, (r, b));
+    d.misses("To mira");
+    let at = spot(&d, "mira");
+    for _ in 0..2 {
+        mouse(&mut d, DOWN, at);
+        mouse(&mut d, UP, at);
+    }
+    d.sees("Message mira");
+    assert_eq!(d.other, [Effect::Mouse(true), Effect::Mouse(false)]);
+}
+
+/// The mouse selects text again wherever there is some to select.
+#[test]
+fn the_mouse_is_only_taken_while_it_is_needed() {
+    let mut d = everyone();
+    d.key(KeyCode::Char('t'), CTRL);
+    d.key(KeyCode::Esc, NONE);
+    d.go(Event::Resize(79, 32));
+    d.go(Event::Resize(112, 32));
+    d.key(KeyCode::Esc, NONE);
+    assert_eq!(d.other, [true, false, true, false, true, false].map(Effect::Mouse));
+}
+
+#[test]
+fn everyone_works_without_room_or_colour_too() {
+    let mut d = everyone();
+    d.go(Event::Resize(60, 16));
+    d.note("msg/received", said("b1", "sam/rev", "me/claude", "nearly"));
+    d.sees("◆ claude");
+    d.sees("talking to sam/rev");
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Char(' '), NONE);
+    d.sees("✓ ◇ bot");
+    d.key(KeyCode::Enter, NONE);
+    d.enter("wake up");
+    assert_eq!(told(&mut d).iter().map(|(_, to, _)| to.as_str()).collect::<Vec<_>>(), ["me/bot"]);
+    d.go(Event::Resize(112, 32));
+    let (buf, _) = d.draw(Theme::Mono);
+    let s: String = buf.content.iter().map(|c| c.symbol()).collect();
+    assert!(s.contains("◆ claude") && !s.contains("█████"));
+}
+
+#[test]
+fn everyone_moves_only_while_something_happens() {
+    let mut d = Desk::new(json!([contact("sam", true, 0, NOON - 500.0), contact("mira", true, 0, NOON - 5.0)]));
+    d.answer("msg/history", json!([]));
+    (d.app.still, d.app.now) = (false, 60.0);
+    d.key(KeyCode::F(6), NONE);
+    let run = |d: &mut Desk| {
+        let from = d.app.now;
+        while let Some(wait) = d.app.next_frame().filter(|w| *w < 0.05) {
+            d.app.now += wait;
+            d.go(Event::Tick);
+            assert!(d.app.now < from + 25.0, "never rests");
+        }
+        d.app.now - from
+    };
+    run(&mut d);
+    assert_eq!(d.app.next_frame(), None);
+    // However many come at once.
+    let start = std::time::Instant::now();
+    for i in 0..500 {
+        d.note("msg/received", said(&format!("m{i}"), "mira", "me", "hi"));
+    }
+    assert!(start.elapsed().as_secs_f64() < 2.0, "{:?} for 500 messages", start.elapsed());
+    assert!(run(&mut d) > 7.0);
+    assert_eq!(d.app.next_frame(), None);
+}
+
+/// Pictures for people: `GOSSIP_PICTURES=<folder> cargo test pictures`.
+#[test]
+fn pictures() {
+    let Ok(folder) = std::env::var("GOSSIP_PICTURES") else { return };
+    let save = |d: &Desk, name: &str, theme: Theme| {
+        let (buf, cursor) = d.draw(theme);
+        let colour = |c: ratatui::style::Color| format!("{c:?}");
+        let cells: Vec<Value> = buf.content.iter().map(|c| json!([c.symbol(), colour(c.fg), colour(c.bg), format!("{:?}", c.modifier)])).collect();
+        let page = json!({"width": buf.area.width, "cells": cells, "cursor": cursor});
+        std::fs::write(format!("{folder}/{name}.json"), page.to_string()).unwrap();
+    };
+    let dark = Theme::Full { bg: (0x17, 0x18, 0x1b), fg: (0xd9, 0xd8, 0xd3) };
+    let light = Theme::Full { bg: (0xff, 0xff, 0xff), fg: (0x20, 0x20, 0x20) };
+    let mut d = everyone();
+    (d.app.linked, d.app.still, d.app.now) = (true, false, 60.0);
+    d.go(Event::Resize(120, 34));
+    d.answer("msg/recent", json!([said("r1", "me/claude", "sam/rev", "Could you review the invoice change?"), said("r2", "sam", "me", "Rev has a lot to say today.")]));
+    let run = |d: &mut Desk, long: f64| {
+        let until = d.app.now + long;
+        while d.app.now < until {
+            d.app.now += 0.033;
+            d.go(Event::Tick);
+        }
+    };
+    run(&mut d, 2.0);
+    save(&d, "1-rest", dark);
+    d.note("msg/received", said("p1", "sam/rev", "me/claude", "Two things: rounding is done twice, and the total has no test."));
+    run(&mut d, 1.2);
+    d.note("msg/received", said("p2", "mira", "me", "Lunch?"));
+    run(&mut d, 1.3);
+    save(&d, "2-talk", dark);
+    save(&d, "2-talk-light", light);
+    save(&d, "2-talk-basic", Theme::Basic);
+    save(&d, "2-talk-mono", Theme::Mono);
+    run(&mut d, 20.0);
+    let area = ui::tank_area(&d.app).unwrap();
+    mouse(&mut d, DOWN, (area.x + 20, area.y + 1));
+    for at in [(100, 1), (108, 8), (100, 21), (72, 12), (40, 11), (26, 8)] {
+        mouse(&mut d, DRAG, (area.x + at.0, area.y + at.1));
+    }
+    save(&d, "3-loop", dark);
+    mouse(&mut d, UP, (area.x + 26, area.y + 8));
+    d.typed("Stop at six today, and write down where you are.");
+    run(&mut d, 3.0);
+    save(&d, "4-chosen", dark);
+    d.key(KeyCode::Enter, NONE);
+    for (i, (_, to, body)) in told(&mut d).into_iter().enumerate() {
+        d.note("msg/sent", said(&format!("t{i}"), "me", &to, &body));
+        d.note("msg/delivered", json!({"key": format!("t{i}"), "from": "me", "to": to}));
+    }
+    run(&mut d, 1.6);
+    save(&d, "5-told", dark);
+    d.go(Event::Resize(80, 24));
+    run(&mut d, 0.1);
+    save(&d, "6-small", dark);
 }
