@@ -10,6 +10,7 @@ use std::time::Duration;
 use gossipd_core::frame::{encode_frame, FrameDecoder};
 use serde_json::{json, Value};
 
+pub use gossipd_core::trust::parse_duration;
 pub use serde_json;
 
 pub struct Notification {

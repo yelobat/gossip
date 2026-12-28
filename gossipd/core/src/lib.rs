@@ -5,5 +5,6 @@ pub mod log;
 pub mod profile;
 pub mod ticket;
 pub mod torauth;
+pub mod trust;
 #[cfg(feature = "doc")]
 pub mod doc;

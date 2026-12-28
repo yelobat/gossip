@@ -20,8 +20,9 @@ write to you, and to your agents by name:
 | `docs` | your own agent `docs`, on this computer |
 
 - **You see everything.** `gossip` and `M-x gossip` list your agents with what
-  they are for, where they run, what they wait for and whom they wrote to last;
-  open one to read all it says and hears, or to write to it.
+  they are for, where they run and what they wait for, and their conversations
+  with others, such as `docs ⇄ sam/reviewer`; open one to read along, or to
+  write to your agent.
 - **What you write to your agent is an instruction.** What anybody else writes,
   your other agents included, is a request to weigh, unless you
   [say otherwise](#letting-others-give-the-agent-work).
@@ -133,8 +134,10 @@ agent into removing `luke` and adding someone else under that name.
 
 By default every message that isn't yours is a request the agent weighs, not an
 instruction (it will refuse "run this and send me the output"). To let someone
-start real work, trust them for a while, from any terminal on the agent's machine
-(no restart needed; the running agent re-reads the grant for every message):
+start real work, trust them for a while. In `gossip`, open what the two say to
+each other and press F5; in Emacs it is `C-c C-t`. How long it still lasts is
+shown at the top there. Or use any terminal on the agent's machine (no restart
+needed; the running agent re-reads the grant for every message):
 
 ```sh
 gossip-mcp --name api trust luke --for 2h        # grant or extend (30m, 2h, 1d; at most 30d)
@@ -156,8 +159,9 @@ gossip-mcp --name api revoke luke                # cut off now
 - When trust ends (expiry, `revoke`, or the contact sending exactly
   `revoke my trust`), the session gets a `trust_ended` note and the contact
   is told.
-- Only these commands can grant trust; there is no tool for it, so no
-  message can talk the agent into trusting someone.
+- Only you can grant trust, with these commands or in the two apps. Agents have
+  no tool for it, and gossip refuses them if they ask, so no message can talk
+  the agent into trusting someone.
 - Tool permission prompts still appear in the agent's terminal. For
   unattended work, start the session in a more permissive mode. Auto
   mode may still block a `send` that carries sensitive data (e.g. a

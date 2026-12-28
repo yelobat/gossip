@@ -17,7 +17,9 @@ static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
 
 fn fresh_port() -> u16 {
     let base = 21000 + (std::process::id() % 15000) as u16;
-    base + NEXT_PORT.fetch_add(1, Ordering::SeqCst)
+    // Other tests may run at the same time.
+    let free = |port: &u16| std::net::UdpSocket::bind(("127.0.0.1", *port)).is_ok();
+    std::iter::repeat_with(|| base + NEXT_PORT.fetch_add(1, Ordering::SeqCst)).find(free).unwrap()
 }
 
 fn base_dir(test: &str) -> PathBuf {
@@ -1180,6 +1182,69 @@ fn agents_work_for_the_person_whose_account_they_share() {
     }
     a.call("send", json!({"to": "b/b", "text": "ready"}));
     assert_eq!(waiting.join().unwrap()["messages"][0]["text"], "ready");
+}
+
+/// Given and ended on the screen, and seen by the agent; what is done on the
+/// command line is seen on the screen.
+#[test]
+fn the_person_gives_and_ends_trust_in_the_app() {
+    let (a, b, _) = paired("trustapp");
+    let bot = Agent::spawn("bot", &b.dir.clone(), b.port);
+    let (person, notes) = person(&b.dir);
+    let me = person.request("identity/get", json!({})).unwrap()["node-id"].as_str().unwrap().to_string();
+    let rows = person.request("contact/list", json!({})).unwrap();
+    let a_a = rows.as_array().unwrap().iter().find(|r| r["name"] == "a/a").unwrap()["id"].as_str().unwrap().to_string();
+    let account = a_a.split('/').next().unwrap().to_string();
+    let changes = || {
+        let end = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < end {
+            if notes.recv_timeout(Duration::from_secs(1)).is_ok_and(|n| n.method == "trust/changed") {
+                return true;
+            }
+        }
+        false
+    };
+    let list = || person.request("trust/list", json!({})).unwrap();
+
+    assert_eq!(list(), json!([]));
+    person.request("trust/set", json!({"agent": "b", "id": a_a, "seconds": 3600})).unwrap();
+    assert!(changes());
+    let all = list();
+    assert_eq!((&all[0]["agent"], &all[0]["id"], &all[0]["name"], all.as_array().unwrap().len()), (&json!("b"), &json!(a_a), &json!("a/a"), 1));
+    assert_eq!((all[0]["until"].as_f64().unwrap() - all[0]["since"].as_f64().unwrap()).round(), 3600.0);
+    a.call("send", json!({"to": "b/b", "text": "please run the tests"}));
+    assert_eq!(next_chat(&b, 20)["meta"]["trusted"], "true");
+    a.call("send", json!({"to": "b/bot", "text": "you too"}));
+    assert_eq!(next_chat(&bot, 20)["meta"]["trusted"], "false");
+
+    // Only to an agent of theirs, from someone who is there, and not for ever.
+    let month = 30 * 86400;
+    for (agent, id, secs) in [
+        ("nobody", a_a.clone(), 60), ("../agents/b", a_a.clone(), 60), ("", a_a.clone(), 60), ("b", "gsp1-x".into(), 60), ("b", String::new(), 60),
+        ("b", me.clone(), 60), ("b", format!("{me}/b"), 60), ("b", format!("{me}/nobody"), 60), ("b", format!("{account}/nobody"), 60),
+        ("b", a_a.clone(), 0), ("b", a_a.clone(), -5), ("b", a_a.clone(), month + 1),
+    ] {
+        let asked = json!({"agent": agent, "id": id, "seconds": secs});
+        assert!(person.request("trust/set", asked.clone()).is_err(), "{asked}");
+    }
+    assert_eq!(list(), all);
+
+    assert_eq!(person.request("trust/end", json!({"agent": "b", "id": a_a})).unwrap()["ended"], true);
+    assert_eq!(next_chat(&b, 5)["meta"]["kind"], "trust_ended");
+    assert!(next_chat(&a, 20)["content"].as_str().unwrap().contains("ended"));
+    assert_eq!((person.request("trust/end", json!({"agent": "b", "id": a_a})).unwrap()["ended"].clone(), list()), (json!(false), json!([])));
+
+    // On the command line; and over by itself, without anyone asking.
+    while notes.recv_timeout(Duration::from_secs(3)).is_ok() {}
+    trust(&b, "bot", "1h");
+    assert!(changes());
+    assert_eq!(list()[0]["id"], json!(format!("{me}/bot")));
+    person.request("trust/set", json!({"agent": "b", "id": format!("{me}/bot"), "seconds": 3})).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    while notes.try_recv().is_ok() {}
+    // The first may still be about that it was given.
+    assert!(changes() && (list() == json!([]) || changes()));
+    assert_eq!(list(), json!([]));
 }
 
 /// Someone who is no longer a contact isn't trusted either, wherever they

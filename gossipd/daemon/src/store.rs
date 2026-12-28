@@ -53,43 +53,38 @@ pub struct AgentRow {
     pub last: f64,
 }
 
-/// Messages that are shown together.
-pub enum View<'a> {
-    /// Between one of us (the person is "", or an agent) and one of `peer`:
-    /// a contact, or our own account.
-    Talk { ours: &'a str, peer: [u8; 32], theirs: &'a str },
-    /// All that an agent of ours says and hears.
-    Agent(&'a str),
+/// A conversation: between one of us (the person is "", or an agent) and one
+/// of `peer`, which is a contact or our own account.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub ours: &'a str,
+    pub peer: [u8; 32],
+    pub theirs: &'a str,
 }
 
 impl View<'_> {
     /// SQL for what our side said, and for what it heard.
     fn halves(&self) -> [&'static str; 2] {
-        match self {
-            // What is for an agent we don't have is the person's.
-            View::Talk { ours: "", .. } => [
-                "author=:me AND recipient=:peer AND by_agent=:ours AND for_agent=:theirs",
+        let said = "author=:me AND recipient=:peer AND by_agent=:ours AND for_agent=:theirs";
+        match self.ours {
+            // What a contact has for an agent we don't have is the person's.
+            // What one of our agents told another that is gone isn't.
+            "" => [
+                said,
                 "author=:peer AND recipient=:me AND by_agent=:theirs
-                   AND (for_agent='' OR for_agent NOT IN (SELECT name FROM agents)) AND :ours=''",
+                   AND (for_agent='' OR :peer<>:me AND for_agent NOT IN (SELECT name FROM agents)) AND :ours=''",
             ],
-            View::Talk { .. } => [
-                "author=:me AND recipient=:peer AND by_agent=:ours AND for_agent=:theirs",
-                "author=:peer AND recipient=:me AND by_agent=:theirs AND for_agent=:ours",
-            ],
-            View::Agent(_) => [
-                "by_agent=:ours AND by_agent!='' AND author=:me AND :peer=:me AND :theirs=''",
-                "for_agent=:ours AND for_agent!='' AND recipient=:me AND :peer=:me AND :theirs=''",
-            ],
+            _ => [said, "author=:peer AND recipient=:me AND by_agent=:theirs AND for_agent=:ours"],
         }
     }
+}
 
-    /// Who `:peer`, `:ours` and `:theirs` are.
-    fn parties(&self, me: &[u8; 32]) -> ([u8; 32], &str, &str) {
-        match *self {
-            View::Talk { ours, peer, theirs } => (peer, ours, theirs),
-            View::Agent(name) => (*me, name, ""),
-        }
-    }
+/// Two who talk, seen like a `View`, and the last that was said.
+pub struct Pair {
+    pub ours: String,
+    pub peer: [u8; 32],
+    pub theirs: String,
+    pub last: LogEntry,
 }
 
 pub struct Store {
@@ -456,7 +451,7 @@ impl Store {
     }
 
     fn shown(&self, me: &[u8; 32], view: &View, and: &str, limit: u32) -> Vec<LogEntry> {
-        let ([said, heard], (peer, ours, theirs)) = (view.halves(), view.parties(me));
+        let ([said, heard], View { peer, ours, theirs }) = (view.halves(), *view);
         let mut stmt = self
             .conn
             .prepare(&format!(
@@ -478,9 +473,49 @@ impl Store {
         entries
     }
 
+    /// Everyone who talks with each other here, whoever did last first. Two
+    /// agents of ours are one pair, by name.
+    pub fn pairs(&self, me: &[u8; 32]) -> Vec<Pair> {
+        let agents: std::collections::HashSet<String> = self.agents().into_iter().map(|a| a.name).collect();
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                // Which rows first: that needn't read what they say.
+                "SELECT author,recipient,seq,kind,body,{},sig,by_agent,for_agent FROM log
+                 WHERE rowid IN (SELECT MAX(rowid) FROM log
+                   WHERE kind IN ('chat','file','file-declined','doc-invite') AND :me IN (author,recipient)
+                   GROUP BY author,recipient,by_agent,for_agent)
+                 ORDER BY rowid DESC",
+                shown_ts()
+            ))
+            .expect("pairs query");
+        let mut pairs: Vec<Pair> = Vec::new();
+        for last in stmt.query_map(named_params! {":me": me}, row_to_entry).expect("pairs rows").flatten() {
+            let mine = last.author == *me;
+            let peer = if mine { last.recipient } else { last.author };
+            let (mut ours, mut theirs) = if mine { (last.by.clone(), last.to.clone()) } else { (last.to.clone(), last.by.clone()) };
+            if peer == *me {
+                // The person, or the first by name, is on our side.
+                if theirs < ours {
+                    std::mem::swap(&mut ours, &mut theirs);
+                }
+                if !agents.contains(&theirs) {
+                    continue;
+                }
+            } else if !mine && !agents.contains(&ours) {
+                ours.clear();
+            }
+            let known = ours.is_empty() || agents.contains(&ours);
+            if known && !pairs.iter().any(|p| p.peer == peer && p.ours == ours && p.theirs == theirs) {
+                pairs.push(Pair { ours, peer, theirs, last });
+            }
+        }
+        pairs
+    }
+
     /// The newest entry of `view` that belongs in a conversation.
     pub fn last_entry(&self, me: &[u8; 32], view: &View) -> Option<LogEntry> {
-        let (peer, ours, theirs) = view.parties(me);
+        let View { peer, ours, theirs } = *view;
         // Each half on its own, so that an index finds it without sorting.
         let newest = |half: &str| {
             self.conn
@@ -488,9 +523,8 @@ impl Store {
                     &format!(
                         "SELECT author,recipient,seq,kind,body,{},sig,by_agent,for_agent,rowid FROM log
                          WHERE {half} AND kind IN ('chat','file','file-declined','doc-invite')
-                         ORDER BY {} DESC LIMIT 1",
+                         ORDER BY seq DESC LIMIT 1",
                         shown_ts(),
-                        if matches!(view, View::Agent(_)) { "rowid" } else { "seq" },
                     ),
                     named_params! {":me": me, ":peer": peer, ":ours": ours, ":theirs": theirs},
                     |r| Ok((r.get::<_, i64>(9)?, row_to_entry(r)?)),
@@ -527,7 +561,7 @@ impl Store {
         // An agent turns up with its first message, which is new.
         let start = if theirs.is_empty() { i64::MAX } else { 0 };
         let read: i64 = self.meta_get(&read_key(address)).and_then(|v| v.parse().ok()).unwrap_or(start);
-        let view = View::Talk { ours: "", peer: *account, theirs };
+        let view = View { ours: "", peer: *account, theirs };
         let [_, heard] = view.halves();
         self.conn
             .query_row(
@@ -564,11 +598,10 @@ impl Store {
     pub fn agent_counts(&self, me: &[u8; 32], name: &str) -> (u64, u64) {
         let count = |half: &str| {
             let sql = format!("SELECT COUNT(*) FROM log WHERE {half} AND kind IN ('chat','file')");
-            let named = named_params! {":me": me, ":peer": me, ":ours": name, ":theirs": ""};
-            self.conn.query_row(&sql, named, |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+            self.conn.query_row(&sql, params![name, me], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
         };
-        let [said, heard] = View::Agent(name).halves();
-        (count(said), count(heard))
+        // `!=''`: an index is only for those that have a name.
+        (count("by_agent=?1 AND by_agent!='' AND author=?2"), count("for_agent=?1 AND for_agent!='' AND recipient=?2"))
     }
 
     pub fn entry(&self, author: &[u8; 32], recipient: &[u8; 32], seq: u64) -> Option<LogEntry> {
@@ -905,7 +938,7 @@ pub mod tests {
         local("claude", "", "done");
         local("claude", "bot", "claude to bot");
         let read = |v: View| s.history(&mine, &v, 50).into_iter().map(|e| e.body).collect::<Vec<_>>();
-        let talk = |ours, peer, theirs| read(View::Talk { ours, peer, theirs });
+        let talk = |ours, peer, theirs| read(View { ours, peer, theirs });
         assert_eq!(talk("", sam, ""), ["me to sam", "sam to me", "sam to an agent I don't have"]);
         assert_eq!(talk("", sam, "rev"), ["rev to me"]);
         assert_eq!(talk("claude", sam, "rev"), ["claude to rev", "rev to claude"]);
@@ -914,18 +947,29 @@ pub mod tests {
         assert_eq!(talk("", mine, "claude"), ["do this", "done"]);
         assert_eq!(talk("claude", mine, ""), ["do this", "done"]);
         assert_eq!(talk("bot", mine, "claude"), ["claude to bot"]);
+        // One for each two who talk, the newest first.
+        s.agent_set("gone", "{}", 1.0);
+        local("gone", "claude", "bye");
+        s.conn.execute("DELETE FROM agents WHERE name='gone'", []).unwrap();
+        local("bot", "claude", "bot to claude");
+        let me_and = |ours: &str, peer, theirs: &str, last: &str| (ours.to_string(), peer, theirs.to_string(), last.to_string());
         assert_eq!(
-            read(View::Agent("claude")),
-            ["claude to rev", "rev to claude", "sam to claude", "do this", "done", "claude to bot"]
+            s.pairs(&mine).into_iter().map(|p| (p.ours, p.peer, p.theirs, p.last.body)).collect::<Vec<_>>(),
+            [
+                me_and("bot", mine, "claude", "bot to claude"),
+                me_and("", mine, "claude", "done"),
+                me_and("", sam, "", "sam to an agent I don't have"),
+                me_and("claude", sam, "", "sam to claude"),
+                me_and("", sam, "rev", "rev to me"),
+                me_and("claude", sam, "rev", "rev to claude"),
+            ]
         );
-        assert_eq!(read(View::Agent("bot")), ["claude to bot"]);
-        assert_eq!(read(View::Agent("nobody")), [""; 0]);
         let last = |v: View| s.last_entry(&mine, &v).map(|e| e.body);
-        assert_eq!(last(View::Agent("claude")).as_deref(), Some("claude to bot"));
-        assert_eq!(last(View::Talk { ours: "", peer: sam, theirs: "" }).as_deref(), Some("sam to an agent I don't have"));
-        assert_eq!(last(View::Talk { ours: "bot", peer: sam, theirs: "" }), None);
+        assert_eq!(last(View { ours: "", peer: mine, theirs: "claude" }).as_deref(), Some("done"));
+        assert_eq!(last(View { ours: "", peer: sam, theirs: "" }).as_deref(), Some("sam to an agent I don't have"));
+        assert_eq!(last(View { ours: "bot", peer: sam, theirs: "" }), None);
         // Everything at once, for the owner, without people who were removed.
-        assert_eq!(s.recent(&mine, 50).len(), 3, "sam isn't a contact yet");
+        assert_eq!(s.recent(&mine, 50).len(), 5, "sam isn't a contact yet");
         s.upsert_contact(&Contact {
             id: "gsp1-sam".into(),
             master_pub: sam,
@@ -936,14 +980,14 @@ pub mod tests {
             onion: None,
         });
         let recent = |n| s.recent(&mine, n).into_iter().map(|e| e.body).collect::<Vec<_>>();
-        assert_eq!(recent(3), ["do this", "done", "claude to bot"]);
-        assert_eq!(recent(50).len(), 10);
+        assert_eq!(recent(3), ["claude to bot", "bye", "bot to claude"]);
+        assert_eq!(recent(50).len(), 12);
         // Only what is for the owner waits for the owner.
         assert_eq!(s.unread(&mine, "gsp1-sam/rev", &sam, "rev"), 1);
         assert_eq!(s.unread(&mine, "gsp1-me/claude", &mine, "claude"), 1);
         assert!(s.mark_read(&mine, "gsp1-sam/rev", &sam));
         assert_eq!(s.unread(&mine, "gsp1-sam/rev", &sam, "rev"), 0);
-        assert_eq!((s.agent_counts(&mine, "claude"), s.agent_counts(&mine, "bot")), ((3, 3), (0, 1)));
+        assert_eq!((s.agent_counts(&mine, "claude"), s.agent_counts(&mine, "bot")), ((3, 5), (1, 1)));
         assert_eq!(s.labels(&sam, &mine, 2), Some(("rev".into(), "claude".into())));
         assert_eq!(s.labels(&sam, &mine, 99), None);
         assert!(s.has_agent("claude") && !s.has_agent("gone") && !s.has_agent(""));
@@ -953,6 +997,11 @@ pub mod tests {
         s.agent_set("gone", "{}", 2.0);
         assert_eq!(talk("gone", sam, ""), ["sam to an agent I don't have"]);
         assert_eq!(talk("", sam, ""), ["me to sam", "sam to me"]);
+        // What my agent told another, which is gone, was never for me.
+        local("claude", "left", "claude to left");
+        assert_eq!(talk("", mine, "claude"), ["do this", "done"]);
+        assert_eq!(s.unread(&mine, "gsp1-me/claude", &mine, "claude"), 1);
+        assert_eq!(s.last_entry(&mine, &View { ours: "", peer: mine, theirs: "claude" }).unwrap().body, "done");
     }
 
     #[test]
@@ -974,7 +1023,7 @@ pub mod tests {
         let s = store();
         let (me, k) = (MasterKey::from_bytes(&[1; 32]), MasterKey::from_bytes(&[2; 32]));
         let (mine, theirs) = (me.public().to_bytes(), k.public().to_bytes());
-        let talk = View::Talk { ours: "", peer: theirs, theirs: "" };
+        let talk = View { ours: "", peer: theirs, theirs: "" };
         for (seq, ts) in [(1, 1e300), (2, -1e300), (3, 1.7e9)] {
             s.append(&LogEntry::sign(&k, mine, seq, "chat", &format!("m{seq}"), ts));
         }

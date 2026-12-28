@@ -1,7 +1,7 @@
-//! Which contacts the local user has authorised to give this agent work,
-//! and until when. Written only by the `trust`/`revoke` subcommands (never
-//! by an MCP tool, so no message can grant trust); read by the running
-//! harness for every message.
+//! Which contacts the local user has authorised to give an agent work, and
+//! until when. Written only by gossip-mcp's `trust`/`revoke` subcommands and
+//! by gossipd for the user's own apps (never by an MCP tool, so no message can
+//! grant trust); read by the running harness for every message.
 
 use std::collections::HashMap;
 use std::fs::File;

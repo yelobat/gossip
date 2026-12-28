@@ -318,16 +318,19 @@ pub fn view<'a>(shared: &Shared, store: &Store, me: &'a str, address: &'a str) -
         return None;
     }
     if account == shared.my_id {
-        // The person sees all that an agent of theirs says and hears.
-        let view = match me.is_empty() {
-            true if agent.is_empty() => return None,
-            true => View::Agent(agent),
-            false => View::Talk { ours: me, peer: shared.my_master, theirs: agent },
-        };
-        return Some((view, None));
+        let itself = me == agent;
+        return (!itself).then_some((View { ours: me, peer: shared.my_master, theirs: agent }, None));
     }
     let contact = store.contact(account)?;
-    Some((View::Talk { ours: me, peer: contact.master_pub, theirs: agent }, Some(contact)))
+    Some((View { ours: me, peer: contact.master_pub, theirs: agent }, Some(contact)))
+}
+
+/// What `ours`, an agent of the person who asks, and `address` said to each
+/// other. Also when that is no contact any more.
+pub fn overheard<'a>(shared: &Shared, ours: &'a str, address: &'a str) -> Option<View<'a>> {
+    let (account, theirs) = split(address);
+    let peer = if account == shared.my_id { shared.my_master } else { gossipd_core::identity::parse_node_id(account)?.to_bytes() };
+    Some(View { ours, peer, theirs })
 }
 
 #[cfg(test)]

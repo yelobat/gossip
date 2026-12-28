@@ -8,12 +8,12 @@ mod mcp;
 mod outbox;
 mod seen;
 mod tools;
-mod trust;
 
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use gossip_client::{Client, Notification};
+use gossipd_core::trust;
 use serde_json::json;
 
 use crate::config::{Command, Config};
@@ -97,7 +97,6 @@ pub fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Show a message to the session: inbox now, channel push now or later.
 fn chat_entry(from: String, from_id: String, msg_id: &str, body: &str, ts: f64, trusted: bool) -> Entry {
     Entry {
         trusted,
@@ -137,6 +136,13 @@ fn push_channel(out: &Out, e: &Entry) {
     }
 }
 
+/// Hand `e` to the session. Whoever reads the event may look in the inbox at
+/// once, so it is there first.
+fn show(ctx: &Ctx, out: &Out, e: Entry) {
+    ctx.inbox.push(e.clone());
+    push_channel(out, &e);
+}
+
 /// A note from gossip itself to the session (channel + inbox).
 fn note(ctx: &Ctx, out: &Out, kind: &str, text: String) {
     let e = Entry {
@@ -150,8 +156,7 @@ fn note(ctx: &Ctx, out: &Out, kind: &str, text: String) {
         trusted: false,
         kind: Some(kind.into()),
     };
-    push_channel(out, &e);
-    ctx.inbox.push(e);
+    show(ctx, out, e);
 }
 
 /// Who the local user trusts right now, and noticing when that ends.
@@ -211,25 +216,6 @@ impl TrustWatch {
             note(ctx, out, "trust_ended", format!("trust for {name} ended: {why}"));
             let body = format!("Your trust with {} ended ({why}).", self.agent);
             ctx.client.request("msg/send", json!({"to": id, "kind": "chat", "body": body})).ok();
-        }
-    }
-}
-
-/// End the trust in contacts who were removed, wherever that was done, and
-/// also if they have been added again since.
-fn drop_removed(file: &trust::TrustFile, client: &Client) {
-    let grants = file.load();
-    if grants.is_empty() {
-        return;
-    }
-    let Ok(list) = client.request("contact/list", json!({})) else { return };
-    let Some(rows) = list.as_array() else { return };
-    let account = |id: &str| id.split('/').next().unwrap_or_default().to_string();
-    for (id, grant) in grants {
-        // Our own agents have no row for their account, only their own.
-        let row = rows.iter().find(|c| c["id"].as_str().is_some_and(|c| account(c) == account(&id)));
-        if row.is_none_or(|c| c["added"].as_f64().is_some_and(|added| added > grant.since)) {
-            file.revoke(&id).ok();
         }
     }
 }
@@ -329,8 +315,7 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                     continue;
                 }
                 let e = chat_entry(from, from_id, &msg_id, &body, ts, trusted);
-                push_channel(&out, &e);
-                ctx.inbox.push(e);
+                show(&ctx, &out, e);
             }
             "file/incoming" if to_us => {
                 // The name is theirs to choose; quoted, it has no line breaks.
@@ -346,8 +331,7 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                     trusted: false,
                     kind: Some("file_offered".into()),
                 };
-                push_channel(&out, &e);
-                ctx.inbox.push(e);
+                show(&ctx, &out, e);
             }
             "file/received" if to_us => {
                 let files: Vec<String> = p["paths"]
@@ -376,8 +360,7 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                     trusted,
                     kind: None,
                 };
-                push_channel(&out, &e);
-                ctx.inbox.push(e);
+                show(&ctx, &out, e);
             }
             "msg/delivered" => {
                 let to = s("to");
@@ -482,26 +465,16 @@ fn trust_cmd(cfg: &Config, client: Option<&Client>, query: &str, secs: Option<f6
         return apply_trust(cfg, query, &label, secs);
     };
     let c = find_contact(client, query);
-    // Trusted anew after they were removed, it starts now.
-    drop_removed(&trust::TrustFile::new(&cfg.agent_dir()), client);
     apply_trust(cfg, &c.id, &c.name, secs);
 }
 
 /// Not a tool on purpose: a message could talk the agent into removing `luke`
 /// and adding someone else as `luke`, for the local user to trust.
-fn remove_cmd(cfg: &Config, client: Option<&Client>, query: &str) {
+fn remove_cmd(client: Option<&Client>, query: &str) {
     let Some(client) = client else {
         fatal(&format!("gossip isn't running; start it, then remove {query}"));
     };
     let c = find_contact(client, query);
-    // First, so whatever happens next no agent trusts them any more.
-    let theirs = format!("{}/", c.id);
-    let agents = std::fs::read_dir(cfg.agent_dir().with_file_name("")).into_iter().flatten().flatten();
-    for trust in agents.map(|agent| trust::TrustFile::new(&agent.path())) {
-        for id in trust.load().into_keys().filter(|id| *id == c.id || id.starts_with(&theirs)) {
-            trust.revoke(&id).unwrap_or_else(|e| fatal(&e));
-        }
-    }
     client.request("contact/remove", json!({"id": c.id})).unwrap_or_else(|e| fatal(&e));
     println!("removed {} ({})", trust::printable(&c.name), c.id);
 }
@@ -569,7 +542,7 @@ fn main() {
         return match &cfg.command {
             Command::Trust { contact, secs } => trust_cmd(&cfg, client.as_ref(), contact, Some(*secs)),
             Command::Revoke { contact } => trust_cmd(&cfg, client.as_ref(), contact, None),
-            Command::Remove { contact } => remove_cmd(&cfg, client.as_ref(), contact),
+            Command::Remove { contact } => remove_cmd(client.as_ref(), contact),
             _ => unreachable!(),
         };
     }
@@ -588,7 +561,6 @@ fn main() {
     let seen = Arc::new(Seen::load(cfg.agent_dir().join("seen.json")));
     // Before the pump starts, so its duplicate check covers the backlog.
     let watch = Arc::new(TrustWatch::new(&cfg, &owner));
-    drop_removed(&watch.file, &ctx.client);
     let backlog = catch_up(&ctx, &seen, &watch);
     for e in &backlog {
         // Not pushed yet: that waits for the client's `initialized`.
@@ -608,7 +580,6 @@ fn main() {
         let (ctx, watch, out) = (ctx.clone(), watch.clone(), out.clone());
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(every));
-            drop_removed(&watch.file, &ctx.client);
             watch.announce(&ctx, &out);
         });
     }

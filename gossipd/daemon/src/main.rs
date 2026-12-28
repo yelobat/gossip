@@ -12,6 +12,7 @@ mod state;
 mod store;
 mod sync;
 mod tor;
+mod trust;
 
 use std::sync::{Arc, Mutex};
 

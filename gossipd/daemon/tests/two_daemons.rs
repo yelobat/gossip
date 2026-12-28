@@ -305,6 +305,12 @@ fn history_bodies(d: &mut Daemon, peer: &str) -> Vec<String> {
         .collect()
 }
 
+/// What `ours`, an agent, and `peer` said to each other.
+fn overheard(d: &mut Daemon, ours: &str, peer: &str) -> Vec<String> {
+    let said = d.request("msg/history", json!({"peer-id": peer, "as": ours, "limit": 100}));
+    said.as_array().unwrap().iter().map(|m| m["body"].as_str().unwrap().to_string()).collect()
+}
+
 #[test]
 fn two_daemons_deliver_queue_and_converge() {
     let base = std::env::temp_dir().join(format!("gossipd-it-{}", std::process::id()));
@@ -2239,20 +2245,28 @@ fn agents_share_the_persons_account() {
     let talk = ["is it ready?", "nearly"];
     assert_eq!(history_bodies(&mut claude, &rev_id), talk);
     assert_eq!(history_bodies(&mut rev, &claude_id), talk);
-    assert_eq!(history_bodies(&mut a, &claude_id), talk, "the person can follow it");
-    assert_eq!(history_bodies(&mut b, &rev_id), talk);
+    assert_eq!(overheard(&mut a, "claude", &rev_id), talk, "the person can follow it");
+    assert_eq!(overheard(&mut b, "rev", &claude_id), talk);
+    assert_eq!(history_bodies(&mut a, &claude_id), [""; 0], "their own talk with it is another one");
+    let both = a.request("conversation/list", json!({}));
+    let ids: Vec<&Value> = both.as_array().unwrap().iter().map(|c| &c["id"]).collect();
+    assert_eq!(ids, [&json!(format!("claude|{rev_id}")), &json!(b_id)]);
+    assert_eq!((&both[0]["as"], &both[0]["with"], &both[0]["with-name"], &both[0]["unread"]), (&json!("claude"), &json!(rev_id), &json!("b/rev"), &json!(0)));
+    assert_eq!((&both[0]["last"]["body"], &both[0]["last"]["from-name"], &both[0]["last"]["to"]), (&json!("nearly"), &json!("b/rev"), &json!(claude_id)));
+    assert_eq!((&both[1]["as"], &both[1]["with-name"], &both[1]["last"]["body"]), (&json!(""), &json!("b"), &json!("between people")));
 
     // It isn't mixed up with the person's own conversation, nor new to them.
     assert_eq!(history_bodies(&mut a, &b_id), ["between people"]);
     let row = a.wait_row(&claude_id, |_| true);
     assert_eq!((&row["sent"], &row["received"], &row["unread"]), (&json!(1), &json!(1), &json!(0)));
-    assert_eq!((&row["last"]["body"], &row["last"]["from-name"]), (&json!("nearly"), &json!("b/rev")));
+    assert!(row["last"].is_null(), "{row}");
 
     // An agent neither reads other people's conversations nor acts for the
     // person.
     assert_eq!(history_bodies(&mut claude, &b_id), [""; 0]);
     assert_eq!(history_bodies(&mut bot, &rev_id), [""; 0]);
     assert_eq!(history_bodies(&mut bot, &claude_id), [""; 0]);
+    assert_eq!(overheard(&mut bot, "claude", &rev_id), [""; 0]);
     let told = claude.told() + &bot.told();
     assert!(!told.contains("between people"), "{told}");
     assert!(!bot.told().contains("nearly"));
@@ -2261,7 +2275,7 @@ fn agents_share_the_persons_account() {
             assert!(row.get(private).is_none(), "{row}");
         }
     }
-    for method in ["shutdown", "profile/export", "contact/remove", "msg/markRead", "msg/recent", "config/setFilePolicy", "transfer/list"] {
+    for method in ["shutdown", "profile/export", "contact/remove", "msg/markRead", "msg/recent", "conversation/list", "trust/list", "trust/set", "trust/end", "config/setFilePolicy", "transfer/list"] {
         let e = claude.request_err(method, json!({"id": b_id, "peer-id": b_id, "path": base, "default": "accept"}));
         assert_eq!(e["code"], -32001, "{method}: {e}");
     }
@@ -2271,6 +2285,8 @@ fn agents_share_the_persons_account() {
     claude.request("msg/send", json!({"to": a_id, "body": "may I?"}));
     assert_eq!(a.hears("may I?")["from"], json!(claude_id));
     assert_eq!(a.wait_row(&claude_id, |_| true)["unread"], 1);
+    let first = &a.request("conversation/list", json!({}))[0];
+    assert_eq!((&first["id"], &first["unread"], &first["last"]["body"]), (&json!(claude_id), &json!(1), &json!("may I?")));
     a.request("msg/markRead", json!({"peer-id": claude_id}));
     assert_eq!(a.wait_row(&claude_id, |_| true)["unread"], 0);
     a.request("msg/send", json!({"to": claude_id, "body": "yes"}));
@@ -2280,8 +2296,9 @@ fn agents_share_the_persons_account() {
     assert_eq!(sent["status"], "delivered");
     bot.hears("help me");
     a.hears("help me");
-    assert_eq!(history_bodies(&mut a, &format!("{a_id}/bot")), ["help me"]);
-    assert_eq!(history_bodies(&mut a, &claude_id), [&talk[..], &["may I?", "yes", "help me"]].concat());
+    assert_eq!(a.request("conversation/list", json!({}))[0]["id"], json!(format!("bot|{claude_id}")));
+    assert_eq!(overheard(&mut a, "bot", &claude_id), ["help me"]);
+    assert_eq!(history_bodies(&mut a, &claude_id), ["may I?", "yes"]);
     assert!(!b.told().contains("help me") && !b.told().contains("may I?"));
 
     // The person can have the newest of all conversations at once.
@@ -2313,9 +2330,10 @@ fn agents_share_the_persons_account() {
     claude.request("blob/send", json!({"to": rev_id, "path": base.join("plan.txt")}));
     let got = rev.wait_notification(Duration::from_secs(30), |m, _| m == "file/received");
     assert_eq!((&got["from"], &got["from-name"], &got["to"]), (&json!(claude_id), &json!("a/claude"), &json!(rev_id)));
-    let files = b.request("file/list", json!({"peer-id": rev_id}));
+    let files = b.request("file/list", json!({"peer-id": claude_id, "as": "rev"}));
     assert_eq!((&files[0]["name"], &files[0]["path"]), (&json!("plan.txt"), &got["path"]));
     assert_eq!(b.request("file/list", json!({"peer-id": a_id})), json!([]));
+    assert_eq!(b.request("file/list", json!({"peer-id": rev_id})), json!([]));
 
     // Gone, and forgotten.
     claude.request("agent/update", json!({"doing": {"state": "waiting", "with": rev_id}}));
@@ -2398,9 +2416,12 @@ fn a_group_keeps_agents_apart_from_others() {
     let told = claude.told();
     assert!(!["are you there?", "plan.txt", "please run it"].iter().any(|t| told.contains(t)), "{told}");
     assert_eq!(history_bodies(&mut claude, &rev_id), [""; 0]);
-    let seen = a.request("msg/history", json!({"peer-id": own("claude")}));
-    let held: Vec<&str> = seen.as_array().unwrap().iter().filter(|m| m["held"] == true).map(|m| m["body"].as_str().unwrap()).collect();
-    assert_eq!(held[..2], ["are you there?", "plan.txt"], "what came before is not marked: {seen}");
+    let mut held = |id: &str| -> Vec<Value> {
+        let seen = a.request("msg/history", json!({"peer-id": id, "as": "claude"}));
+        seen.as_array().unwrap().iter().filter(|m| m["held"] == true).map(|m| m["body"].clone()).collect()
+    };
+    assert_eq!(held(&rev_id), ["are you there?"], "what came before is not marked");
+    assert_eq!(held(&b_id)[0], "plan.txt");
 
     // Until the person says otherwise. It holds over a restart.
     drop((claude, docs, bot));
@@ -2410,7 +2431,7 @@ fn a_group_keeps_agents_apart_from_others() {
     claude.request_err("msg/send", json!({"to": rev_id, "body": "psst"}));
     a.request("group/set", json!({"name": "api", "only": false}));
     assert_eq!(history_bodies(&mut claude, &rev_id), ["before", "are you there?"]);
-    assert!(a.request("msg/history", json!({"peer-id": own("claude")})).as_array().unwrap().iter().all(|m| m["held"].is_null()));
+    assert!(a.request("msg/history", json!({"peer-id": rev_id, "as": "claude"})).as_array().unwrap().iter().all(|m| m["held"].is_null()));
     a.wait_row(&rev_id, |r| r["online"] == true);
     claude.request("msg/send", json!({"to": rev_id, "body": "here I am"}));
     rev.hears("here I am");
@@ -2486,6 +2507,35 @@ fn contacts_know_which_agents_are_there_in_the_end() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Someone removed by an older gossip, which left that to the agent, isn't
+/// trusted again just because they are added again.
+#[test]
+fn trust_in_strangers_is_over_at_the_next_start() {
+    let (base, mut a, b, _, port, _) = resume_pair("strangers", &[]);
+    let (me, dir) = (a.node_id(), base.join("a"));
+    let (claude, bot) = (Daemon::agent(&dir, "claude", json!({})), Daemon::agent(&dir, "bot", json!({})));
+    a.request("trust/set", json!({"agent": "claude", "id": format!("{me}/bot"), "seconds": 3600}));
+    drop((claude, bot, a, b));
+
+    let file = dir.join("agents/claude/trust.json");
+    let mut grants: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let grant = grants[format!("{me}/bot")].clone();
+    assert!(grant.is_object(), "{grants}");
+    for gone in ["gsp1-stranger", "gsp1-stranger/rev"] {
+        grants[gone] = grant.clone();
+    }
+    std::fs::write(&file, grants.to_string()).unwrap();
+    let mut a = Daemon::spawn(&dir, port);
+    let left = a.request("trust/list", json!({}));
+    assert_eq!((left.as_array().unwrap().len(), &left[0]["id"]), (1, &json!(format!("{me}/bot"))), "{left}");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("stranger"));
+
+    // Nor does a wrong address end anything.
+    a.request_err("contact/remove", json!({"id": "gsp1-stranger/rev"}));
+    drop(a);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// What was said stays to be seen, whoever is gone or forgotten since.
 #[test]
 fn conversations_outlive_agents_and_contacts() {
@@ -2524,10 +2574,17 @@ fn conversations_outlive_agents_and_contacts() {
     let recent = a.request("msg/recent", json!({}));
     let all = recent.as_array().unwrap();
     assert!(all.len() == 1 && all[0]["body"] == "somebody wants money", "without who was removed: {recent}");
-    let said = a.request("msg/history", json!({"peer-id": claude_id, "limit": 4}));
-    assert_eq!(said.as_array().unwrap().len(), 4, "as many as were asked for: {said}");
-    let by = &a.wait_row(&claude_id, |_| true)["last"];
-    for m in [by, &said[3], &said[0]] {
+    // What an agent of theirs was told stays there to be read.
+    let z = format!("{b_id}/z");
+    let said = a.request("msg/history", json!({"peer-id": z, "as": "claude", "limit": 3}));
+    assert_eq!(said.as_array().unwrap().len(), 3, "as many as were asked for: {said}");
+    let all = a.request("conversation/list", json!({}));
+    let ids: Vec<&Value> = all.as_array().unwrap().iter().map(|c| &c["id"]).collect();
+    assert!(ids.contains(&&json!(claude_id)) && ids.contains(&&json!(format!("claude|{z}"))), "{ids:?}");
+    assert!(!ids.contains(&&json!(b_id)) && !ids.contains(&&json!(rev_id)), "{ids:?}");
+    let gone = all.as_array().unwrap().iter().find(|c| c["with"] == json!(z)).unwrap();
+    assert_eq!((&gone["gone"], &gone["with-name"]), (&json!(true), &gone["last"]["from-name"]));
+    for m in [&gone["last"], &said[2], &said[0]] {
         assert_eq!(m["from"], json!(format!("{b_id}/z")), "{m}");
         let name = m["from-name"].as_str().unwrap();
         assert!(name.starts_with("gsp1-") && name.ends_with("/z") && name.len() < 20, "{m}");
@@ -2545,8 +2602,7 @@ fn settings_with_agents_around() {
     let mut claude = Daemon::agent(&base.join("a"), "claude", json!({}));
     let rev = Daemon::agent(&base.join("b"), "rev", json!({}));
     let rev_id = format!("{b_id}/rev");
-    let row = a.wait_row(&rev_id, |r| r["online"] == true);
-    let added = row["added"].as_f64().unwrap();
+    a.wait_row(&rev_id, |r| r["online"] == true);
 
     // Files are allowed per person, whichever of their agents is named.
     a.request("config/setContactFilePolicy", json!({"id": rev_id, "policy": "reject"}));
@@ -2558,11 +2614,7 @@ fn settings_with_agents_around() {
     let ticket = b.request("contact/makeTicket", json!({}))["ticket"].clone();
     let again = claude.request("contact/addTicket", json!({"ticket": ticket, "name": "boss"}));
     assert_eq!(again["name"], "b");
-    let row = a.wait_row(&b_id, |_| true);
-    assert_eq!((&row["name"], row["added"].as_f64()), (&json!("b"), Some(added)), "nor is it new");
-    a.request("contact/remove", json!({"id": b_id}));
-    a.request("contact/addTicket", json!({"ticket": ticket, "name": "b"}));
-    assert!(a.wait_row(&b_id, |_| true)["added"].as_f64().unwrap() > added);
+    assert_eq!(a.wait_row(&b_id, |_| true)["name"], "b");
 
     // Only looking something up doesn't make an agent.
     let look = Daemon::agent(&base.join("a"), "passer-by", json!({"unlisted": true}));

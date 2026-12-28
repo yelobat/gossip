@@ -209,6 +209,10 @@ impl Daemon {
             "msg/send" => self.msg_send(params, origin.agent()),
             "msg/history" => self.msg_history(params, origin.agent()),
             "msg/recent" => self.msg_recent(params),
+            "conversation/list" => self.conversations(),
+            "trust/list" => Ok(json!(crate::trust::all(&self.session()?.shared))),
+            "trust/set" => crate::trust::set(&self.session()?.shared, &params).map_err(|e| (-32602, e)),
+            "trust/end" => crate::trust::end(&self.session()?.shared, &params).map_err(|e| (-32602, e)),
             "msg/markRead" => self.mark_read(params),
             "group/list" => Ok(json!(groups::all(&self.session()?.shared.store.lock().unwrap()))),
             "group/set" => {
@@ -498,6 +502,10 @@ impl Daemon {
         crate::blob::spawn_push_pins(shared.clone(), push_rx);
         net::spawn_accept_loop(shared.clone());
         crate::blob::resume_transfers(&shared);
+        if let Err(e) = crate::trust::forget_strangers(&shared) {
+            tracing::warn!("cannot end trust in who is gone: {e}");
+        }
+        tokio::spawn(crate::trust::watch(shared.clone()));
         if let Some(mdns) = mdns {
             net::spawn_discovery_nudges(shared.clone(), mdns);
         }
@@ -616,7 +624,6 @@ impl Daemon {
         let id = node_id(&master);
         // What the person calls them is not for an agent to change.
         let known = s.shared.store.lock().unwrap().contact(&id);
-        let is_new = known.is_none();
         let name = known.filter(|_| !by.is_empty()).map_or(name, |c| c.name);
         let contact = Contact {
             id,
@@ -630,9 +637,6 @@ impl Daemon {
         {
             let store = s.shared.store.lock().unwrap();
             store.upsert_contact(&contact);
-            if is_new {
-                store.meta_set(&format!("added:{}", contact.id), &now_ts().to_string());
-            }
             store.start_read_mark(&s.shared.my_master, &contact);
         }
 
@@ -671,6 +675,11 @@ impl Daemon {
         if account == shared.my_id && !agent.is_empty() {
             return self.remove_agent(id, agent);
         }
+        if shared.store.lock().unwrap().contact(id).is_none() {
+            return Err((-32602, format!("unknown contact {id}")));
+        }
+        // First, so that whatever happens next no agent trusts them any more.
+        crate::trust::forget(shared, account).map_err(|e| (-32603, e))?;
         crate::blob::give_up_paused(shared, id);
         let (contact, offers) = {
             let store = shared.store.lock().unwrap();
@@ -705,6 +714,7 @@ impl Daemon {
         if shared.agents.lock().unwrap().values().any(|l| l.agent == name) {
             return Err((-32602, format!("{name} is running; end its session first")));
         }
+        crate::trust::forget(shared, id).map_err(|e| (-32603, e))?;
         if !shared.store.lock().unwrap().agent_remove(name) {
             return Err((-32602, format!("unknown agent {name}")));
         }
@@ -974,9 +984,11 @@ impl Daemon {
         // Read the rows under the store lock; touch the disk only after it drops.
         let rows: Vec<(Value, bool, Vec<String>)> = {
             let store = s.shared.store.lock().unwrap();
-            let Some((view, _)) = agents::view(&s.shared, &store, "", peer_id) else {
-                return Ok(json!([]));
+            let view = match params["as"].as_str().filter(|a| !a.is_empty()) {
+                Some(agent) => agents::overheard(&s.shared, agent, peer_id),
+                None => agents::view(&s.shared, &store, "", peer_id).map(|v| v.0),
             };
+            let Some(view) = view else { return Ok(json!([])) };
             store
                 .file_entries(&s.shared.my_master, &view)
                 .into_iter()
@@ -1027,9 +1039,11 @@ impl Daemon {
         let peer_id = params["peer-id"].as_str().unwrap_or("");
         let limit = params["limit"].as_u64().unwrap_or(100) as u32;
         let store = s.shared.store.lock().unwrap();
-        let Some((view, _)) = agents::view(&s.shared, &store, me, peer_id) else {
-            return Ok(json!([]));
+        let view = match params["as"].as_str().filter(|a| me.is_empty() && !a.is_empty()) {
+            Some(agent) => agents::overheard(&s.shared, agent, peer_id),
+            None => agents::view(&s.shared, &store, me, peer_id).map(|v| v.0),
         };
+        let Some(view) = view else { return Ok(json!([])) };
         Ok(messages(&s.shared, &store, &store.history(&s.shared.my_master, &view, limit)))
     }
 
@@ -1039,6 +1053,36 @@ impl Daemon {
         let limit = params["limit"].as_u64().unwrap_or(50).min(1000) as u32;
         let store = s.shared.store.lock().unwrap();
         Ok(messages(&s.shared, &store, &store.recent(&s.shared.my_master, limit)))
+    }
+
+    /// Everyone who talks with each other here, for the person: they and
+    /// others, and their agents and others. Whoever did last comes first.
+    fn conversations(&self) -> Result<Value, (i64, String)> {
+        let shared = &self.session()?.shared;
+        let store = shared.store.lock().unwrap();
+        let known: std::collections::HashSet<[u8; 32]> = store.contacts().iter().map(|c| c.master_pub).chain([shared.my_master]).collect();
+        let mut pairs = store.pairs(&shared.my_master);
+        // The person's own talk goes with a contact; what an agent of theirs
+        // was told stays, so that they can look it up.
+        pairs.retain(|p| !p.ours.is_empty() || known.contains(&p.peer));
+        let last: Vec<LogEntry> = pairs.iter().map(|p| p.last.clone()).collect();
+        let Value::Array(last) = messages(shared, &store, &last) else { return Ok(json!([])) };
+        let row = |(p, last): (crate::store::Pair, Value)| {
+            // The other one, as it is in the message.
+            let end = if last["from"] == json!(address(&shared.my_id, &p.ours)) { "to" } else { "from" };
+            let with = last[end].as_str().unwrap_or_default().to_string();
+            let mut row = json!({"id": with, "as": p.ours, "with": with, "with-name": last[format!("{end}-name")], "unread": 0, "last": last});
+            if p.ours.is_empty() {
+                row["unread"] = json!(store.unread(&shared.my_master, &with, &p.peer, &p.theirs));
+            } else {
+                row["id"] = json!(format!("{}|{with}", p.ours));
+            }
+            if !known.contains(&p.peer) {
+                row["gone"] = json!(true);
+            }
+            row
+        };
+        Ok(pairs.into_iter().zip(last).map(row).collect())
     }
 
     /// The user has seen everything this contact sent. Told to every client,
@@ -1272,8 +1316,6 @@ impl Daemon {
         for c in &store.contacts() {
             let (theirs, waiting) = (agents::theirs(&store, &c.id), undelivered(c, &queued, &transfers));
             let connected = shared.is_connected(&c.id);
-            // Null for those from before this was kept.
-            let added: Option<f64> = store.meta_get(&format!("added:{}", c.id)).and_then(|t| t.parse().ok());
             let person = agents::Theirs { online: true, ..Default::default() };
             for a in std::iter::once(&person).chain(&theirs) {
                 let id = address(&c.id, &a.name);
@@ -1283,7 +1325,7 @@ impl Daemon {
                 let mut row = json!({"id": id, "name": address(&c.name, &a.name), "online": connected && a.online,
                                      "kind": if a.name.is_empty() { "person" } else { "agent" },
                                      "undelivered": waits.count(), "turned-away": turned_away.contains(&c.id),
-                                     "outdated": connected && !shared.knows_agents(&c.id), "added": added});
+                                     "outdated": connected && !shared.knows_agents(&c.id)});
                 if !a.name.is_empty() {
                     row["about"] = json!(a.about);
                     row["program"] = json!(a.program);
@@ -1292,7 +1334,7 @@ impl Daemon {
                     row["unpacks"] = json!(store.meta_get(&crate::state::unpack_key(&c.id)).is_some());
                 }
                 if me.is_empty() {
-                    let view = View::Talk { ours: "", peer: c.master_pub, theirs: &a.name };
+                    let view = View { ours: "", peer: c.master_pub, theirs: &a.name };
                     row["path"] = json!(shared.live_connection(&c.id).map(|conn| net::path_kind(&conn)));
                     row["unread"] = json!(store.unread(&shared.my_master, &id, &c.master_pub, &a.name));
                     row["last"] = json!(last(&view));
@@ -1317,7 +1359,7 @@ impl Daemon {
                 row["sent"] = json!(sent);
                 row["received"] = json!(received);
                 row["unread"] = json!(store.unread(&shared.my_master, &id, &shared.my_master, &a.name));
-                row["last"] = json!(last(&View::Agent(&a.name)));
+                row["last"] = json!(last(&View { ours: "", peer: shared.my_master, theirs: &a.name }));
             }
             rows.push(row);
         }
