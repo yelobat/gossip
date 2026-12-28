@@ -290,7 +290,7 @@ Otherwise send the difference as our edits, keeping anything typed meanwhile."
 
 (defun gossip-doc--read-contacts ()
   "Prompt for one or more contacts."
-  (let* ((contacts (gossip-contacts))
+  (let* ((contacts (seq-filter #'gossip-ui--human-p (gossip-contacts)))
          (names (mapcar (lambda (c) (plist-get c :name)) contacts))
          (chosen (completing-read-multiple "Share with (comma-separated): " names nil t)))
     (seq-filter (lambda (c) (member (plist-get c :name) chosen)) contacts)))

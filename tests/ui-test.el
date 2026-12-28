@@ -408,5 +408,153 @@
         (ut-type "n n n RET"))
       (should (equal joined "d1")))))
 
+;;; Agents
+
+(cl-defun ut-agent (id &rest more &key (online t) (mine t) (ts ut-now) &allow-other-keys)
+  "An agent: ours unless MINE is nil.  MORE is added to what is known of it."
+  (append (cl-loop for (k v) on more by #'cddr unless (memq k '(:online :mine :ts)) append (list k v))
+          (list :id id :name (if mine (cadr (split-string id "/")) id) :kind "agent" :mine (if mine t :json-false)
+                :online (if online t :json-false) :unread 0 :undelivered 0 :turned-away :json-false :files "default"
+                :last (list :body "is it ready?" :kind "chat" :ts ts :mine :json-false
+                            :from (if mine id "me/claude") :from-name (if mine "claude" "claude")
+                            :to "sam/rev" :to-name "sam/rev"))))
+
+(defun ut-agents (&rest claude)
+  "Claude (known as CLAUDE says) and bot are ours, sam has an agent too."
+  (ut-people (ut-person "sam" :ts (- ut-now 500))
+             (append (list :about "reviews" :last nil) (ut-agent "sam/rev" :mine nil))
+             (ut-person "mira" :ts (- ut-now 90))
+             (append claude
+                     (ut-agent "me/claude" :about "the api" :program "Claude Code 2.1" :folder "/work/api"
+                               :since (- ut-now 60) :sessions 1 :sent 14 :received 12))
+             (ut-agent "me/bot" :online nil :ts (- ut-now 900))))
+
+(cl-defun ut-said (key from to body &rest more)
+  (append more (list :id key :key key :from from :from-name (string-remove-prefix "me/" from)
+                     :to to :to-name (string-remove-prefix "me/" to) :kind "chat" :body body :ts ut-now)))
+
+(defun ut-times (what)
+  "How often WHAT is in this buffer."
+  (1- (length (split-string (ut-text) (regexp-quote what)))))
+
+(ert-deftest ut-agents-and-people-are-told-apart ()
+  (ut-with
+    (ut-agents)
+    ;; Ours first, those that run on top; people with their agents below them.
+    (let ((at (mapcar (lambda (s) (or (string-match (regexp-quote s) (ut-text)) (ut-sees s)))
+                      '("Agents" "◆ claude" "◇ bot" "\n  People" "● mira" "● sam" "◆ sam/rev"))))
+      (should (equal at (sort (copy-sequence at) #'<))))
+    (ut-sees "1 agent running, 2 of 2 people online")
+    (should (= 2 (ut-times "█▜▛█")))
+    (ut-sees "▃▆▆▃")
+    (ut-sees "──→ sam/rev: is it ready?")
+    (ut-sees "the api · /work/api")
+    (ut-agents :doing '(:state "waiting" :with "sam/rev"))
+    (ut-sees "waiting for sam/rev")
+    (ut-open "me/claude")
+    (dolist (s '("claude" "Claude Code 2.1" "waiting for sam/rev" "the api" "/work/api" "14 sent, 12 received"))
+      (should (string-match-p (regexp-quote s) (gossip-ui--header))))
+    (ut-open "me/bot")
+    (should (string-match-p "not running" (gossip-ui--header)))
+    (ut-open "sam/rev")
+    (should (string-match-p "sam's agent, running" (gossip-ui--header)))))
+
+(ert-deftest ut-an-agents-conversations-can-be-followed ()
+  (ut-with
+    (ut-agents)
+    (ut-open "me/claude" (ut-said "a1" "me/claude" "sam/rev" "is it ready?" :delivered t))
+    (ut-sees "◆ claude → ◆ sam/rev")
+    (ut-note 'msg/received :key "a2" :id "a1" :from "sam/rev" :from-name "sam/rev" :to "me/claude" :to-name "claude"
+             :kind "chat" :body "nearly" :ts ut-now)
+    (ut-sees "◆ sam/rev → ◆ claude")
+    (ut-sees "nearly")
+    (apply #'ut-note 'msg/sent (ut-said "a3" "me/claude" "sam/rev" "thanks"))
+    (ut-sees "thanks  ”“ sending")
+    (ut-note 'msg/delivered :key "a3" :msg-id "a3" :from "me/claude" :to "sam/rev")
+    (ut-sees "thanks  ”“ delivered")
+    (ut-misses "You")
+    (dolist (method '(msg/sent msg/received))
+      (apply #'ut-note method (ut-said "a4" "me/claude" "me/bot" "your turn")))
+    (should (= 1 (ut-times "your turn")))
+    (insert "stop that")
+    (ut-type "RET")
+    (should (equal (nth 1 (ut-take 'msg/send)) '(:to "me/claude" :kind "chat" :body "stop that")))
+    (dolist (method '(msg/sent msg/received))
+      (apply #'ut-note method (ut-said "a5" "me" "me/claude" "stop that")))
+    (ut-sees "● You → ◆ claude")
+    (ut-sees "stop that  ”“ delivered")
+    ;; None of it is in the conversation with sam.
+    (ut-open "sam")
+    (ut-misses "nearly")))
+
+(ert-deftest ut-only-messages-to-you-are-announced ()
+  (ut-with
+    (ut-agents)
+    (let* ((heard nil)
+           (gossip-message-functions (list (lambda (m) (push (plist-get m :body) heard)))))
+      (apply #'ut-note 'msg/received (ut-said "b1" "sam/rev" "me/claude" "for claude"))
+      (apply #'ut-note 'msg/received (ut-said "b2" "me/claude" "me" "for you"))
+      (should (equal heard '("for you"))))))
+
+(ert-deftest ut-a-file-for-an-agent-waits-on-its-page ()
+  (ut-with
+    (ut-agents)
+    (ut-open "mira")
+    (ut-note 'file/incoming :id "o1" :from "sam/rev" :from-name "sam/rev" :to "me/claude" :name "plan.txt" :size 5)
+    (should (string-match-p "sam/rev sent claude a file" (gossip-ui--header)))
+    (ut-type "TAB")
+    (should (equal gossip--chat-peer-id "me/claude"))
+    (ut-type "C-c C-a")
+    (should (equal (nth 1 (ut-take 'file/respond)) '(:id "o1" :accept t)))))
+
+(ert-deftest ut-agents-are-managed-as-agents ()
+  (ut-with
+    (ut-agents)
+    ;; On this computer there is nothing to send.
+    (should-error (gossip-send-file "/tmp/x" (gossip-ui--person "me/claude")) :type 'user-error)
+    (should-error (gossip-remove-contact (gossip-ui--person "sam/rev")) :type 'user-error)
+    ;; Files are allowed per person, and documents are for people.
+    (cl-letf (((symbol-function 'gossip-contacts) (lambda () gossip-ui--people)))
+      (should (equal (mapcar #'car (gossip--choices #'gossip-ui--human-p)) '("mira" "sam")))
+      (should (equal (mapcar #'car (gossip--choices))
+                     '("claude (your agent)" "bot (your agent, not running)" "mira" "sam" "sam/rev (agent)"))))
+    (let (said)
+      (cl-letf (((symbol-function 'message) (lambda (f &rest args) (push (apply #'format f args) said))))
+        (ut-note 'contact/changed :id "zoe" :name "zoe" :added-by "claude")
+        (let ((gossip-data-directory "/x y/gossip")) (gossip-add-agent)))
+      (should (member "gossip: claude added zoe to your contacts" said))
+      (should (string-match-p "\\`claude mcp add gossip -- .*gossip-mcp.* --data-dir .*/x\\\\ y/gossip\\'" (current-kill 0))))))
+
+(ert-deftest ut-faces-move-only-while-there-is-something-to-say ()
+  (ut-with
+    (ut-agents)
+    (let* ((claude (gossip-ui--person "me/claude"))
+           (eyes (lambda (person times) (delete-dups (mapcar (lambda (dt) (car (gossip-ui--face person (+ ut-now dt)))) times))))
+           (minute (number-sequence 100 160 0.1)))
+      (should (equal (funcall eyes claude minute) '(open)))
+      (let ((gossip-animate t))
+        (should (seq-set-equal-p (funcall eyes claude minute) '(open closed)))
+        (should (equal (funcall eyes (gossip-ui--person "me/bot") minute) '(closed)))
+        (should-not (cdr (gossip-ui--face (gossip-ui--person "me/bot") ut-now)))
+        (should-not (cdr (gossip-ui--face (gossip-ui--person "mira") ut-now)))
+        (ut-agents :doing '(:state "waiting"))
+        (should (seq-set-equal-p (funcall eyes (gossip-ui--person "me/claude") minute) '(open left right)))))
+    ;; What moves is only shown differently: the text, and so point and what
+    ;; is selected, stay as they are.
+    (let ((before (ut-text)) (gossip-animate t))
+      (gossip-ui--show-faces)
+      (should (equal before (ut-text))))))
+
+(ert-deftest ut-an-existing-profile-is-kept-and-others-share-the-common-one ()
+  (let* ((user-emacs-directory (file-name-as-directory (make-temp-file "ut" t)))
+         (process-environment (cons "XDG_DATA_HOME=/data" process-environment)))
+    (unwind-protect
+        (progn
+          (unless (eq system-type 'windows-nt)
+            (should (equal (gossip--default-directory) "/data/gossip")))
+          (make-directory (expand-file-name "gossip" user-emacs-directory))
+          (should (equal (gossip--default-directory) (expand-file-name "gossip/" user-emacs-directory))))
+      (delete-directory user-emacs-directory t))))
+
 (provide 'ui-test)
 ;;; ui-test.el ends here

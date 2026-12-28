@@ -37,9 +37,19 @@
   "Command to launch the gossip daemon."
   :type '(repeat string))
 
-(defcustom gossip-data-directory
-  (expand-file-name "gossip/" user-emacs-directory)
-  "Directory the daemon uses for keys and messages."
+(defun gossip--common-directory ()
+  "Where the terminal app and agents keep your account."
+  (let ((windows (and (eq system-type 'windows-nt) (getenv "APPDATA"))))
+    (expand-file-name "gossip" (or windows (getenv "XDG_DATA_HOME") "~/.local/share"))))
+
+(defun gossip--default-directory ()
+  "The account that Emacs had for itself, if there is one, or the common one."
+  (let ((own (expand-file-name "gossip/" user-emacs-directory)))
+    (if (file-directory-p own) own (gossip--common-directory))))
+
+(defcustom gossip-data-directory (gossip--default-directory)
+  "Directory of your account: its keys and messages.
+The terminal app and your agents use the same one, unless told otherwise."
   :type 'directory)
 
 (defcustom gossip-display-name (user-login-name)
@@ -101,6 +111,12 @@ when, but not what is said."
   "Face for peer names in chat buffers.")
 
 (declare-function gossip-ui--answered "gossip-ui")
+(declare-function gossip-ui--dot "gossip-ui")
+(declare-function gossip-ui--pages "gossip-ui")
+(declare-function gossip-ui--ours-p "gossip-ui")
+(declare-function gossip-ui--human-p "gossip-ui")
+(declare-function gossip-ui--agent-p "gossip-ui")
+(declare-function gossip-ui--own-p "gossip-ui")
 (declare-function gossip-ui--arrived "gossip-ui")
 (declare-function gossip-ui--delivered "gossip-ui")
 (declare-function gossip-ui--draw-home-if-any "gossip-ui")
@@ -113,6 +129,7 @@ when, but not what is said."
 (declare-function gossip-ui--started "gossip-ui")
 (declare-function gossip-ui--stopped "gossip-ui")
 (declare-function gossip-ui--transfer-updated "gossip-ui")
+(defvar gossip-ui--people)
 
 (defvar gossip--connection nil
   "Connection to gossipd, or nil.")
@@ -150,8 +167,7 @@ when, but not what is said."
 
 (defun gossip--on-shutdown (_conn)
   "Handle daemon shutdown."
-  (setq gossip--connection nil
-        gossip--node-id nil)
+  (setq gossip--connection nil)
   (gossip-ui--stopped)
   (message "gossip: daemon stopped"))
 
@@ -176,39 +192,40 @@ TOKEN is daemon-generated lowercase hex, so no JSON escaping is needed."
      process
      (format "Content-Length: %d\r\n\r\n%s" (string-bytes body) body))))
 
+(defun gossip--attach ()
+  "Return a process talking to the gossipd that runs already, or nil."
+  (when-let* ((info (gossip--read-control (gossip--control-file))))
+    (ignore-errors
+      (let ((proc (make-network-process
+                   :name "gossipd" :host "127.0.0.1" :service (car info)
+                   :coding 'utf-8-emacs-unix :noquery t)))
+        (gossip--send-auth proc (cdr info))
+        proc))))
+
+(defun gossip--daemon-log ()
+  "The file gossipd reports problems to."
+  (expand-file-name "gossipd.log" gossip-data-directory))
+
 (defun gossip--daemon-process ()
-  "Return a process talking to gossipd.
-Attach to a daemon already listening on the profile control port if
-there is one, otherwise spawn a daemon that also listens on it so a
-terminal or Bevy client can attach to the same identity."
-  (let* ((control (gossip--control-file))
-         (info (and (file-exists-p control) (gossip--read-control control)))
-         (process
-          (and info
-               (ignore-errors
-                 (let ((proc (make-network-process
-                              :name "gossipd" :host "127.0.0.1"
-                              :service (car info)
-                              :coding 'utf-8-emacs-unix :noquery t)))
-                   (gossip--send-auth proc (cdr info))
-                   proc)))))
-    (or process
-        (let* ((stderr-buffer (get-buffer-create " *gossipd stderr*"))
-               (process-environment
-                (append (list (concat "GOSSIPD_CONTROL=" control))
-                        (and gossip-bind-address
-                             (list (concat "GOSSIPD_BIND=" gossip-bind-address)))
-                        process-environment))
-               (proc (make-process
-                      :name "gossipd"
-                      :command gossip-daemon-command
-                      :connection-type 'pipe
-                      :coding 'utf-8-emacs-unix
-                      :noquery t
-                      :stderr stderr-buffer)))
-          (when-let* ((stderr-process (get-buffer-process stderr-buffer)))
-            (set-process-query-on-exit-flag stderr-process nil))
-          proc))))
+  "Return a process talking to gossipd, starting it if need be.
+It is not a child of this Emacs, which would take it along when it ends:
+your agents and other apps use the same one."
+  (or (gossip--attach)
+      (let ((process-environment
+             (append (list (concat "GOSSIPD_CONTROL=" (gossip--control-file)))
+                     (and gossip-bind-address (list (concat "GOSSIPD_BIND=" gossip-bind-address)))
+                     (unless (getenv "RUST_LOG") '("RUST_LOG=gossipd=warn"))
+                     process-environment))
+            (default-directory (file-name-as-directory (expand-file-name "~")))
+            (deadline (+ (float-time) 15))
+            process)
+        (make-directory gossip-data-directory t)
+        (apply #'call-process (car gossip-daemon-command) nil
+               (list 0 (gossip--daemon-log)) nil (cdr gossip-daemon-command))
+        (while (not (or (setq process (gossip--attach)) (> (float-time) deadline)))
+          (sleep-for 0.05))
+        (or process
+            (error "%s did not start; see %s" (car gossip-daemon-command) (gossip--daemon-log))))))
 
 (defun gossip--make-connection ()
   "Return a jsonrpc connection to gossipd, sharing a running daemon if any."
@@ -248,12 +265,24 @@ terminal or Bevy client can attach to the same identity."
       (message "gossip: up as %s" gossip--node-id))))
 
 (defun gossip-daemon-stop ()
-  "Stop the gossip daemon."
+  "Stop the gossip daemon, for your agents and other apps as well."
   (interactive)
+  (let ((agents (seq-filter (lambda (p) (and (gossip-ui--own-p p) (eq (plist-get p :online) t))) gossip-ui--people)))
+    (when (and agents (called-interactively-p 'any)
+               (not (yes-or-no-p (format "This cuts off %s.  Stop gossip? "
+                                         (mapconcat (lambda (p) (plist-get p :name)) agents ", ")))))
+      (user-error "Still running"))
+    (when (gossip--live-p)
+      (ignore-errors (jsonrpc-request gossip--connection 'shutdown nil))
+      (jsonrpc-shutdown gossip--connection))
+    (setq gossip--connection nil)))
+
+(defun gossip--leave ()
+  "Let gossipd stop when Emacs does, unless others use it."
   (when (gossip--live-p)
-    (ignore-errors (jsonrpc-request gossip--connection 'shutdown nil))
-    (jsonrpc-shutdown gossip--connection))
-  (setq gossip--connection nil gossip--node-id nil))
+    (ignore-errors (jsonrpc-request gossip--connection 'shutdown '(:if-last t) :timeout 3))))
+
+(add-hook 'kill-emacs-hook #'gossip--leave)
 
 (defun gossip-ensure ()
   "Return a live daemon connection, starting one if necessary."
@@ -286,6 +315,23 @@ terminal or Bevy client can attach to the same identity."
     (message "gossip: ticket copied to kill ring: %s%s" ticket
              (gossip--warning reply))
     ticket))
+
+;;;###autoload
+(defun gossip-add-agent ()
+  "Copy the command that lets Claude Code sessions write from your account.
+Run it in the folder where the agent works; it goes by the name of that
+folder, and you see here everything it says and hears."
+  (interactive)
+  (let* ((gossipd (executable-find (car gossip-daemon-command)))
+         (beside (and gossipd (expand-file-name "gossip-mcp" (file-name-directory (file-truename gossipd)))))
+         (program (or (and beside (locate-file beside '("") exec-suffixes #'file-executable-p))
+                      (executable-find "gossip-mcp") "gossip-mcp"))
+         (dir (directory-file-name (expand-file-name gossip-data-directory)))
+         (command (concat "claude mcp add gossip -- " (shell-quote-argument program)
+                          (unless (equal dir (gossip--common-directory))
+                            (concat " --data-dir " (shell-quote-argument dir))))))
+    (kill-new command)
+    (message "gossip: copied.  Run this in the folder where the agent works:\n%s" command)))
 
 (defun gossip--warning (reply)
   "The warning in REPLY on a line of its own, or an empty string."
@@ -341,15 +387,20 @@ terminal or Bevy client can attach to the same identity."
   (pcase method
     ('msg/received (gossip--handle-incoming params))
     ('msg/sent
-     (gossip-ui--arrived (plist-get params :to) params)
+     (gossip-ui--arrived params)
      (gossip-ui--refresh)
      (when (equal (plist-get params :kind) "file")
        (gossip--files-refresh-for (plist-get params :to))))
     ('msg/delivered
      (run-hook-with-args 'gossip-delivery-functions params)
-     (gossip-ui--delivered (plist-get params :to) (plist-get params :msg-id))
+     (gossip-ui--delivered params)
      (gossip-ui--refresh))
-    ((or 'msg/read 'contact/changed) (gossip-ui--refresh))
+    ('contact/changed
+     (gossip-ui--refresh)
+     (when-let* ((agent (plist-get params :added-by)))
+       (message "gossip: %s added %s to your contacts"
+                (gossip-ui--line agent) (gossip-ui--line (plist-get params :name)))))
+    ('msg/read (gossip-ui--refresh))
     ('file/incoming (gossip-ui--offered params))
     ('file/answered (gossip-ui--answered (plist-get params :id)))
     ('file/declined
@@ -371,7 +422,7 @@ terminal or Bevy client can attach to the same identity."
     ((or 'transfer/progress 'transfer/waiting))
     ('transfer/update (gossip--transfer-updated params))
     ('transfer/failed
-     (gossip-ui--reload (plist-get params :to))
+     (mapc #'gossip-ui--reload (gossip-ui--pages params))
      (gossip-ui--refresh)
      (message "gossip: could not send %s: %s"
               (gossip-ui--line (plist-get params :name))
@@ -382,17 +433,22 @@ terminal or Bevy client can attach to the same identity."
     (_ (message "gossip: unhandled notification %S" method))))
 
 (defun gossip--handle-incoming (msg)
-  "Handle an incoming message plist MSG: hooks, then kind dispatch."
-  (run-hook-with-args 'gossip-message-functions msg)
+  "Handle an incoming message plist MSG: hooks, then kind dispatch.
+What your agents hear is shown with them, and otherwise left to them."
   (let* ((kind (or (plist-get msg :kind) "chat"))
+         (to (plist-get msg :to))
+         (yours (or (null to) (equal to gossip--node-id)))
          (handler (gethash kind gossip--kind-handlers)))
+    (when yours
+      (run-hook-with-args 'gossip-message-functions msg))
     (cond
      ((member kind '("chat" "file" "file-declined" "doc-invite"))
-      (gossip-ui--arrived (plist-get msg :from) msg)
+      (gossip-ui--arrived msg)
       (gossip-ui--refresh)
-      (unless (gossip-ui--shown-chat-p (plist-get msg :from))
+      (unless (or (not yours) (seq-some #'gossip-ui--shown-chat-p (gossip-ui--pages msg)))
         (message "gossip: %s: %s" (gossip-ui--line (plist-get msg :from-name))
                  (gossip-ui--said kind (plist-get msg :body)))))
+     ((not yours))
      (handler (funcall handler msg))
      (t (message "gossip: message of unregistered kind %S from %s"
                  kind (plist-get msg :from-name))))))
@@ -400,17 +456,27 @@ terminal or Bevy client can attach to the same identity."
 (defvar-local gossip--chat-peer-id nil)
 (defvar-local gossip--chat-peer-name nil)
 
-(defun gossip--read-contact ()
-  "Prompt for a contact and return its plist."
-  (let* ((contacts (gossip-contacts))
-         (names (mapcar (lambda (c)
-                          (format "%s%s"
-                                  (plist-get c :name)
-                                  (if (eq (plist-get c :online) t)
-                                      "" " (offline)")))
-                        contacts))
-         (choice (completing-read "Contact: " names nil t)))
-    (nth (cl-position choice names :test #'equal) contacts)))
+(defun gossip--choices (&optional which)
+  "Whom one can choose, as an alist of what to call them to their plists.
+WHICH says of each whether it is one, if not everybody."
+  (mapcar (lambda (c)
+            (let ((notes (delq nil (list (cond ((gossip-ui--own-p c) "your agent")
+                                               ((gossip-ui--agent-p c) "agent"))
+                                         (cond ((eq (plist-get c :online) t) nil)
+                                               ((gossip-ui--agent-p c) "not running")
+                                               (t "offline"))))))
+              (cons (concat (plist-get c :name) (and notes (format " (%s)" (string-join notes ", "))))
+                    c)))
+          (seq-filter (or which #'identity) (gossip-contacts))))
+
+(defun gossip--read-contact (&optional which)
+  "Prompt for a contact or agent, of WHICH one can choose; return its plist."
+  (let ((choices (gossip--choices which)))
+    (cdr (assoc (completing-read "Contact: " choices nil t) choices))))
+
+(defun gossip--not-ours (contact)
+  "Whether CONTACT is on another computer than this."
+  (not (gossip-ui--own-p contact)))
 
 ;;;###autoload
 (defun gossip-send-region (start end)
@@ -429,8 +495,10 @@ sent as one transfer, and directories keep their structure.  If the
 contact is offline the transfer waits and starts when they reconnect."
   (interactive (list (read-file-name "Send file or directory: " nil nil t)))
   (let* ((files (mapcar #'expand-file-name (ensure-list files)))
-         (contact (or contact (gossip--read-contact)))
+         (contact (or contact (gossip--read-contact #'gossip--not-ours)))
          (who (plist-get contact :name)))
+    (when (gossip-ui--ours-p (plist-get contact :id))
+      (user-error "Your agents are on this computer: just tell them where the file is"))
     ;; Async with no timeout: the daemon walks folders before replying, and a
     ;; big tree must neither freeze Emacs nor trip the request timeout.
     (jsonrpc-async-request
@@ -453,7 +521,7 @@ contact is offline the transfer waits and starts when they reconnect."
 (defun gossip-dired-send (contact)
   "Send the marked Dired files and directories (or the one at point) to CONTACT.
 They go as a single transfer; see `gossip-send-file'."
-  (interactive (list (gossip--read-contact)) dired-mode)
+  (interactive (list (gossip--read-contact #'gossip--not-ours)) dired-mode)
   (gossip-send-file (dired-get-marked-files) contact))
 
 ;;;###autoload
@@ -538,7 +606,7 @@ inside the notification handler that called this."
 
 (defun gossip--handle-file-received (params)
   "Announce a file saved to disk (PARAMS) and refresh its files buffer."
-  (gossip-ui--reload (plist-get params :from))
+  (mapc #'gossip-ui--reload (gossip-ui--pages params))
   (message "gossip: saved %s to %s from %s"
            (gossip-ui--line (plist-get params :name))
            (abbreviate-file-name (or (plist-get params :path) "?"))
@@ -658,7 +726,7 @@ The buffer updates live as transfers move; \\<gossip-transfers-mode-map>\\[gossi
 (defun gossip-set-contact-file-policy (contact policy)
   "Set file POLICY (accept, reject, ask, or default) for CONTACT."
   (interactive
-   (list (gossip--read-contact)
+   (list (gossip--read-contact #'gossip-ui--human-p)
          (completing-read "Files from this contact: "
                           '("accept" "reject" "ask" "default") nil t)))
   (gossip--request 'config/setContactFilePolicy
@@ -713,20 +781,25 @@ DIR must differ from the running profile."
   (message "%s"
            (mapconcat (lambda (c)
                         (format "%s %s%s"
-                                (if (eq (plist-get c :online) t) "●" "○")
+                                (gossip-ui--dot c)
                                 (plist-get c :name)
                                 (gossip--contact-note c)))
                       (gossip-contacts) "  ")))
 
 (defun gossip-remove-contact (contact)
   "Forget CONTACT (prompted interactively), so they can't reach you any more.
-Your history with them is kept, and shows again if you add them back."
-  (interactive (list (gossip--read-contact)))
-  (when (yes-or-no-p (format "Remove %s (%s)? "
-                             (plist-get contact :name) (plist-get contact :id)))
-    (gossip--request 'contact/remove (list :id (plist-get contact :id)))
-    (gossip-ui--refresh)
-    (message "gossip: removed %s" (plist-get contact :name))))
+Your history with them is kept, and shows again if you add them back.  An
+agent of yours that isn't running can be forgotten too, until it runs again."
+  (interactive (list (gossip--read-contact
+                      (lambda (c) (or (gossip-ui--own-p c) (not (gossip-ui--agent-p c)))))))
+  (let ((name (plist-get contact :name)) (own (gossip-ui--own-p contact)))
+    (when (and (gossip-ui--agent-p contact) (not own))
+      (user-error "Agents of other people come and go with them"))
+    (when (yes-or-no-p (if own (format "Forget your agent %s until it runs again? " name)
+                         (format "Remove %s (%s)? " name (plist-get contact :id))))
+      (gossip--request 'contact/remove (list :id (plist-get contact :id)))
+      (gossip-ui--refresh)
+      (message "gossip: removed %s" name))))
 
 (defun gossip-net-check ()
   "Probe inbound direct reachability via a connected friend (dial-back)."
@@ -764,7 +837,7 @@ Your history with them is kept, and shows again if you add them back."
         (insert "\ncontacts\n")
         (seq-do (lambda (c)
                   (insert (format "  %s %-10s %s%s\n"
-                                  (if (eq (plist-get c :online) t) "●" "○")
+                                  (gossip-ui--dot c)
                                   (plist-get c :name)
                                   (plist-get c :id)
                                   (gossip--contact-note c))))
@@ -796,6 +869,7 @@ Your history with them is kept, and shows again if you add them back."
     ("t" "my invite ticket" gossip-my-ticket)]]
   [["Contacts"
     ("a" "add from ticket" gossip-add-contact)
+    ("A" "add an agent" gossip-add-agent)
     ("x" "remove" gossip-remove-contact)
     ("l" "list with presence" gossip-list-contacts)
     ("F" "browse files exchanged" gossip-files)
