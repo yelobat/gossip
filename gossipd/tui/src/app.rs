@@ -81,6 +81,7 @@ pub struct Person {
     pub wrote: f64,
 }
 
+#[derive(Clone)]
 pub struct Msg {
     pub id: String,
     pub mine: bool,
@@ -108,6 +109,28 @@ pub struct Talk {
     unread_then: u64,
     /// Where received files were saved, by message id.
     pub saved: HashMap<String, String>,
+    /// Histories asked for and not here yet, and what arrived meanwhile.
+    loading: u32,
+    late: Vec<Msg>,
+    /// Unsent messages that are back at the start of the draft.
+    back: String,
+}
+
+impl Talk {
+    /// The daemon did not take `text`: put it before what is being written,
+    /// after any that came back earlier.
+    fn give_back(&mut self, text: &str) {
+        let Some(rest) = self.draft.text.strip_prefix(&self.back) else {
+            self.back.clear();
+            return self.give_back(text);
+        };
+        let rest = rest.trim_start_matches('\n').to_string();
+        if !self.back.is_empty() {
+            self.back.push('\n');
+        }
+        self.back.push_str(text);
+        self.draft = Edit::new(&if rest.is_empty() { self.back.clone() } else { format!("{}\n{rest}", self.back) });
+    }
 }
 
 pub struct Offer {
@@ -346,7 +369,13 @@ impl App {
                 self.linked = true;
                 self.stale = true;
                 self.ask(Tag::Transfers, "transfer/list", json!({}));
-                self.talks.values_mut().for_each(|t| t.loaded = false);
+                for t in self.talks.values_mut() {
+                    (t.loaded, t.loading) = (false, 0);
+                    t.late.clear();
+                }
+                if matches!(self.over, Some(Over::Page { page: Page::Ticket, .. })) {
+                    self.ask_slow(Tag::Ticket, "contact/makeTicket", json!({}));
+                }
                 if let Some(id) = self.current.clone() {
                     self.load(&id);
                 }
@@ -363,7 +392,7 @@ impl App {
         let now = self.now;
         for t in &mut self.transfers {
             t.shown += (t.share() - t.shown) * 0.22;
-            if (t.share() - t.shown).abs() < 0.004 {
+            if self.still || (t.share() - t.shown).abs() < 0.004 {
                 t.shown = t.share();
             }
         }
@@ -486,6 +515,14 @@ impl App {
         self.out.push(Effect::Ask { tag, method, params, slow: false });
     }
 
+    /// Whether there is nobody to ask, saying so.
+    fn cut_off(&mut self) -> bool {
+        if !self.linked {
+            self.warn("Not connected right now. Try again in a moment.");
+        }
+        !self.linked
+    }
+
     fn ask_slow(&mut self, tag: Tag, method: &'static str, params: Value) {
         self.out.push(Effect::Ask { tag, method, params, slow: true });
     }
@@ -530,6 +567,7 @@ impl App {
     fn load(&mut self, id: &str) {
         let t = self.talks.entry(id.to_string()).or_default();
         t.limit = t.limit.max(PAGE);
+        t.loading += 1;
         let limit = t.limit;
         self.ask(Tag::Talk(id.to_string()), "msg/history", json!({"peer-id": id, "limit": limit}));
         self.ask(Tag::Saved(id.to_string()), "file/list", json!({"peer-id": id}));
@@ -645,8 +683,10 @@ impl App {
         match k.code {
             KeyCode::Char('q') if ctrl => return self.out.push(Effect::Quit),
             KeyCode::Char('c') if ctrl => {
-                if self.over.take().is_some() {
-                } else if self.now < self.quit_until {
+                if self.over.is_some() {
+                    return self.key_over(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                }
+                if self.now < self.quit_until {
                     self.out.push(Effect::Quit);
                 } else {
                     self.quit_until = self.now + 3.0;
@@ -752,13 +792,23 @@ impl App {
         self.draft_mut().take();
         if let Some(t) = self.talks.get_mut(&to) {
             t.up = 0;
+            t.back.clear();
         }
         self.ask(Tag::Sent { to: to.clone(), text: message.clone() }, "msg/send", json!({"to": to, "body": message}));
     }
 
     fn command(&mut self, line: &str) {
         let mut done = true;
-        match parse_command(line) {
+        let command = parse_command(line);
+        let asks = match &command {
+            Command::Add(what, _) | Command::File(what) | Command::SaveDir(what) | Command::Export(what) => !what.is_empty(),
+            Command::Allow(_) | Command::Block(_) | Command::Ask(_) | Command::Files(_) | Command::Downloads => true,
+            _ => false,
+        };
+        if asks && self.cut_off() {
+            return;
+        }
+        match command {
             Command::Empty | Command::Say(_) => {}
             Command::Help => self.page(Page::Help),
             Command::Id => self.act(Action::MyId),
@@ -867,6 +917,9 @@ impl App {
     }
 
     pub fn act(&mut self, action: Action) {
+        if matches!(action, Action::Files(..) | Action::FilesFromAll(_)) && self.cut_off() {
+            return;
+        }
         match action {
             Action::Open(id) => self.open(&id),
             Action::Add => self.prompt(What::Ticket),
@@ -1017,6 +1070,10 @@ impl App {
             app.over = Some(Over::Ask { what, edit: edit.clone(), pick: None, pasted });
             app.warn(why);
         };
+        if self.cut_off() {
+            self.over = Some(Over::Ask { what, edit, pick: None, pasted });
+            return;
+        }
         match what {
             What::Ticket => {
                 let (ticket, name) = typed.split_once(char::is_whitespace).unwrap_or((&typed, ""));
@@ -1059,16 +1116,17 @@ impl App {
         if tag == Tag::People {
             self.asked = false;
         }
+        if let Tag::Talk(t) = &tag {
+            let t = self.talks.entry(t.clone()).or_default();
+            t.loading = t.loading.saturating_sub(1);
+        }
         let v = match result {
             Ok(v) => v,
             Err(e) => {
                 match tag {
                     // Give the text back rather than losing it.
                     Tag::Sent { to, text } => {
-                        let draft = &mut self.talks.entry(to).or_default().draft;
-                        if draft.text.is_empty() {
-                            *draft = Edit::new(&text);
-                        }
+                        self.talks.entry(to).or_default().give_back(&text);
                     }
                     Tag::People | Tag::Transfers | Tag::Talk(_) | Tag::Saved(_) if !self.linked => return,
                     // An older daemon doesn't keep read marks.
@@ -1110,8 +1168,11 @@ impl App {
             Tag::Removed(id) => {
                 self.talks.remove(&id);
                 self.stale = true;
-                if self.current.as_deref() == Some(&id) {
-                    self.current = None;
+                self.people.iter_mut().for_each(|p| p.retain(|p| p.id != id));
+                if self.current.take_if(|c| *c == id).is_some() {
+                    if let Some(next) = self.people.iter().flatten().next().map(|p| p.id.clone()) {
+                        self.open(&next);
+                    }
                 }
                 self.say(format!("Removed {}. Your history with them is kept.", text::line(&s(&v, "name"))));
             }
@@ -1171,11 +1232,15 @@ impl App {
             let ts = |p: &Person| p.last.as_ref().map_or(0.0, |l| l.ts);
             ts(b).total_cmp(&ts(a)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-        if self.current.as_ref().is_some_and(|c| !people.iter().any(|p| p.id == *c)) {
-            self.current = None;
+        // Removed by another client: whatever is being typed was for them, so
+        // nobody else is opened in their place.
+        if let Some(gone) = self.current.take_if(|c| !people.iter().any(|p| p.id == *c)) {
+            if let Some(p) = old.get(&gone) {
+                self.warn(format!("{} is no longer among your contacts", p.name));
+            }
         }
         let nobody = people.is_empty();
-        let top = people.first().map(|p| p.id.clone());
+        let top = people.first().filter(|_| old.is_empty()).map(|p| p.id.clone());
         self.people = Some(people);
         if let (None, Some(id)) = (&self.current, top) {
             self.open(&id);
@@ -1206,6 +1271,13 @@ impl App {
             }
         }).collect();
         t.loaded = true;
+        // What came since we asked may be missing from the answer.
+        let late = if t.loading == 0 { std::mem::take(&mut t.late) } else { t.late.clone() };
+        for m in late {
+            if !t.msgs.iter().any(|o| o.id == m.id && o.mine == m.mine) {
+                t.msgs.push(m);
+            }
+        }
         if self.current.as_deref() == Some(id) {
             self.note_fresh(id);
         }
@@ -1246,14 +1318,17 @@ impl App {
     fn arrived(&mut self, with: &str, mine: bool, p: &Value) {
         self.stale = true;
         let (id, kind) = (s(p, "id"), s(p, "kind"));
-        let Some(t) = self.talks.get(with).filter(|t| t.loaded && shown(&kind)) else { return };
-        if t.msgs.iter().any(|m| m.id == id && m.mine == mine) {
+        let msg = Msg { id: id.clone(), mine, kind: kind.clone(), body: s(p, "body"), ts: p["ts"].as_f64().unwrap_or(0.0), delivered: !mine, failed: None, born: self.now };
+        let Some(t) = self.talks.get_mut(with).filter(|_| shown(&kind)) else { return };
+        if t.loading > 0 {
+            t.late.push(msg.clone());
+        }
+        if !t.loaded || t.msgs.iter().any(|m| m.id == id && m.mine == mine) {
             return;
         }
         let up = t.up;
         let reading = up > 0 && self.current.as_deref() == Some(with);
         let before = if reading { ui::extent(self).0 } else { 0 };
-        let msg = Msg { id, mine, kind, body: s(p, "body"), ts: p["ts"].as_f64().unwrap_or(0.0), delivered: !mine, failed: None, born: self.now };
         self.talks.get_mut(with).expect("just seen").msgs.push(msg);
         // Someone reading further up keeps their place.
         if reading {
@@ -1277,12 +1352,13 @@ impl App {
             "msg/delivered" => {
                 self.stale = true;
                 let id = s(p, "msg-id");
-                if let Some(m) = self.talks.get_mut(&s(p, "to")).and_then(|t| t.msgs.iter_mut().rev().find(|m| m.mine && m.id == id)) {
+                if let Some(t) = self.talks.get_mut(&s(p, "to")) {
                     // A file has only arrived once its bytes have.
-                    m.delivered = m.kind != "file";
+                    let sent = t.msgs.iter_mut().chain(&mut t.late).filter(|m| m.mine && m.id == id && m.kind != "file");
+                    sent.for_each(|m| m.delivered = true);
                 }
             }
-            "msg/read" | "peer/presence" | "queue/update" => self.stale = true,
+            "msg/read" | "peer/presence" | "queue/update" | "contact/changed" => self.stale = true,
             "transfer/update" => {
                 self.set_transfer(p, false);
                 if p["state"] == "done" {

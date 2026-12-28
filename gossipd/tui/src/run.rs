@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gossip_client::serde_json::json;
 use gossip_client::{Client, Notification};
-use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, KeyEventKind};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::{execute, terminal::SetTitle};
 use ratatui::DefaultTerminal;
 
@@ -23,20 +23,51 @@ enum Msg {
     Up(Arc<Client>, String),
     /// It cannot be reached or started.
     Down(String),
+    /// We were told to end.
+    End,
 }
 
 pub fn run(args: Args) -> Result<(), String> {
+    let (tx, rx) = channel();
+    // Before anything is drawn.
+    #[cfg(unix)]
+    heed_signals(tx.clone());
     let terminal = ratatui::try_init().map_err(|e| format!("cannot draw on this terminal: {e}"))?;
+    // Of any thread: the rest would go on drawing over the message.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore();
+        report(info);
+        std::process::exit(101);
+    }));
     execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange).ok();
-    let result = drive(terminal, args);
-    execute!(std::io::stdout(), DisableFocusChange, DisableBracketedPaste, SetTitle("")).ok();
-    ratatui::restore();
+    let result = drive(terminal, args, tx, rx);
+    restore();
     result
 }
 
-fn drive(mut terminal: DefaultTerminal, args: Args) -> Result<(), String> {
+/// Give the shell its terminal back.
+fn restore() {
+    execute!(std::io::stdout(), DisableFocusChange, DisableBracketedPaste, SetTitle("")).ok();
+    ratatui::restore();
+}
+
+/// End properly when asked to, or when the terminal is closed.
+#[cfg(unix)]
+fn heed_signals(tx: Sender<Msg>) {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT]) else { return };
+    std::thread::spawn(move || {
+        let signal = signals.forever().next().unwrap_or(SIGTERM);
+        tx.send(Msg::End).ok();
+        // Should the terminal be stuck, so that nothing can be drawn.
+        std::thread::sleep(Duration::from_secs(3));
+        std::process::exit(128 + signal);
+    });
+}
+
+fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<(), String> {
     let theme = Theme::detect();
-    let (tx, rx) = channel();
     let mut app = App::new(String::new());
     app.still = args.still;
     if let Ok(size) = terminal.size() {
@@ -104,6 +135,7 @@ fn drive(mut terminal: DefaultTerminal, args: Args) -> Result<(), String> {
                     Event::Tick
                 }
                 Msg::Down(why) => return Err(why),
+                Msg::End => return Ok(()),
             };
             draw = true;
             for effect in app.update(event) {
@@ -136,19 +168,63 @@ fn drive(mut terminal: DefaultTerminal, args: Args) -> Result<(), String> {
 }
 
 fn read_keys(tx: Sender<Msg>) {
-    while let Ok(e) = event::read() {
-        let e = match e {
-            event::Event::Key(k) if k.kind != KeyEventKind::Release => Event::Key(k),
+    while let Ok(first) = event::read() {
+        let mut batch = vec![first];
+        // Windows has no word for a paste: its keys just come all at once.
+        while cfg!(windows) && event::poll(Duration::from_millis(5)).unwrap_or(false) {
+            match event::read() {
+                Ok(e) => batch.push(e),
+                Err(_) => return,
+            }
+        }
+        for e in events(batch) {
+            if tx.send(Msg::App(e)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// What happened. Three or more characters at once are a paste: nobody types
+/// that fast, and an Enter among them must not send half of it.
+fn events(batch: Vec<event::Event>) -> Vec<Event> {
+    let (mut out, mut run) = (Vec::new(), Vec::new());
+    let end = |out: &mut Vec<Event>, run: &mut Vec<(char, KeyEvent)>| {
+        if run.len() > 2 {
+            out.push(Event::Paste(run.drain(..).map(|(c, _)| c).collect()));
+        } else {
+            out.extend(run.drain(..).map(|(_, k)| Event::Key(k)));
+        }
+    };
+    for e in batch {
+        if let event::Event::Key(k) = e {
+            // Both together are AltGr, which writes characters too.
+            let held = k.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT);
+            let plain = held.is_empty() || held == KeyModifiers::CONTROL | KeyModifiers::ALT;
+            let c = match k.code {
+                _ if k.kind == KeyEventKind::Release => continue,
+                KeyCode::Char(c) if plain => Some(c),
+                KeyCode::Enter if plain => Some('\n'),
+                KeyCode::Tab if plain => Some('\t'),
+                _ => None,
+            };
+            if let Some(c) = c {
+                run.push((c, k));
+                continue;
+            }
+        }
+        end(&mut out, &mut run);
+        out.push(match e {
+            event::Event::Key(k) => Event::Key(k),
             event::Event::Paste(p) => Event::Paste(p),
             event::Event::FocusGained => Event::Focus(true),
             event::Event::FocusLost => Event::Focus(false),
             event::Event::Resize(w, h) => Event::Resize(w, h),
             _ => continue,
-        };
-        if tx.send(Msg::App(e)).is_err() {
-            return;
-        }
+        });
     }
+    end(&mut out, &mut run);
+    out
 }
 
 fn ask(client: &Client, effect: Effect, tx: &Sender<Msg>) {
@@ -196,7 +272,7 @@ fn stay_linked(args: Args, tx: Sender<Msg>) {
 fn reach(args: &Args) -> Result<(Client, Receiver<Notification>, String), String> {
     let log = format!("{}/gossipd.log", args.data_dir);
     std::fs::create_dir_all(&args.data_dir).ok();
-    let sink = std::fs::File::create(&log).map_or_else(|_| Stdio::null(), Stdio::from);
+    let sink = || std::fs::File::create(&log).map_or_else(|_| Stdio::null(), Stdio::from);
     let (client, notes) = Client::connect_or_spawn_logging(&args.control_file(), &args.daemon_cmd, sink).map_err(|e| {
         let last = std::fs::read_to_string(&log).ok().and_then(|l| l.lines().rfind(|l| !l.trim().is_empty()).map(text::clean));
         let why = last.map_or(String::new(), |l| format!("\n{l}"));
@@ -232,4 +308,38 @@ fn copy(what: &str) -> Option<bool> {
     let mut out = std::io::stdout();
     let code = data_encoding::BASE64.encode(what.as_bytes());
     write!(out, "\x1b]52;c;{code}\x07").and_then(|()| out.flush()).ok().map_or(Some(false), |()| None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_that_come_all_at_once_are_a_paste() {
+        let key = |code, m| event::Event::Key(KeyEvent::new(code, m));
+        let plain = |s: &str| -> Vec<event::Event> {
+            s.chars().map(|c| key(if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) }, KeyModifiers::NONE)).collect()
+        };
+        let kinds = |batch| -> Vec<String> {
+            events(batch).into_iter().map(|e| match e {
+                Event::Paste(p) => format!("paste {p:?}"),
+                Event::Key(k) => format!("{}", k.code),
+                _ => "other".into(),
+            }).collect()
+        };
+        assert_eq!(kinds(plain("one\ntwo")), [r#"paste "one\ntwo""#]);
+        // Two fingers can be that quick.
+        assert_eq!(kinds(plain("k\n")), ["k", "Enter"]);
+        let mut path = plain("C:");
+        path.push(key(KeyCode::Char('\\'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+        let mut up = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        up.kind = KeyEventKind::Release;
+        path.push(event::Event::Key(up));
+        path.extend(plain("a"));
+        assert_eq!(kinds(path), [r#"paste "C:\\a""#]);
+        let mut mixed = plain("ab");
+        mixed.push(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        mixed.push(event::Event::FocusLost);
+        assert_eq!(kinds(mixed), ["a", "b", "c", "other"]);
+    }
 }

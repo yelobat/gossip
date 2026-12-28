@@ -15,7 +15,7 @@ pub fn clean(s: &str) -> String {
             '\n' => out.push('\n'),
             '\t' => out.push_str("    "),
             c if c.is_control() => {}
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' => {}
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' => {}
             c => out.push(c),
         }
     }
@@ -132,10 +132,10 @@ mod tests {
 
     #[test]
     fn nothing_from_a_contact_reaches_the_terminal_as_a_command() {
-        let nasty = "\x1b]52;c;ZXZpbA==\x07hi\x1b[2J\r\u{9b}31m\u{202e}txt.exe\u{7f}\nnext\tone";
+        let nasty = "\x1b]52;c;ZXZpbA==\x07hi\x1b[2J\r\u{9b}31m\u{202e}\u{061c}txt.exe\u{7f}\nnext\tone";
         let safe = clean(nasty);
         assert!(safe.chars().all(|c| c == '\n' || !c.is_control()), "{safe:?}");
-        assert!(!safe.contains('\u{202e}'));
+        assert!(!safe.contains(['\u{202e}', '\u{061c}']));
         assert_eq!(line("a\n b\x1b[1m"), "a b[1m");
         let v = gossip_client::serde_json::json!({"a": [{"b": "\x1b[2Jx"}], "n": 1});
         assert_eq!(clean_value(v), gossip_client::serde_json::json!({"a": [{"b": "[2Jx"}], "n": 1}));

@@ -1002,5 +1002,5 @@ const KEYS: &[(&str, &str)] = &[
     ("F2, F3, F4", "a file for you: save, save elsewhere, decline"),
     ("Ctrl+N", "add someone"),
     ("Ctrl+T", "show and copy your ticket"),
-    ("Ctrl+Q", "close gossip"),
+    ("Ctrl+Q", "stop gossip and close"),
 ];

@@ -152,6 +152,89 @@ fn a_message_that_was_refused_comes_back_to_the_box() {
     d.sees("message too long");
 }
 
+/// The daemon can go away with several on their way and the next one begun.
+#[test]
+fn messages_that_were_not_taken_come_back_in_front_of_the_next() {
+    let mut d = Desk::usual();
+    d.enter("first");
+    d.enter("second");
+    d.typed("third");
+    for _ in 0..2 {
+        let (tag, _) = d.take("msg/send").unwrap();
+        d.go(Event::Reply(tag, Err("daemon exited".into())));
+    }
+    assert_eq!(d.app.draft().text, "first\nsecond\nthird");
+    d.typed("!");
+    assert_eq!(d.app.draft().text, "first\nsecond\nthird!");
+    // Once sent, that is over.
+    d.key(KeyCode::Enter, NONE);
+    let (tag, _) = d.take("msg/send").unwrap();
+    d.typed("first of all");
+    d.go(Event::Reply(tag, Err("daemon exited".into())));
+    assert_eq!(d.app.draft().text, "first\nsecond\nthird!\nfirst of all");
+}
+
+/// News and replies come by different ways, so either can be first.
+#[test]
+fn a_message_that_arrives_while_the_history_loads_is_kept() {
+    let mut d = Desk::new(json!([contact("mira", true, 0, NOON - 5.0)]));
+    let hi = json!({"id": "3", "from": "mira", "kind": "chat", "body": "just now", "ts": NOON});
+    d.note("msg/received", hi.clone());
+    d.answer("msg/history", json!([line("1", "mira", "before", true)]));
+    d.sees("just now");
+    d.note("msg/received", hi);
+    assert_eq!(d.screen().matches("just now").count(), 1);
+    // Loaded again, as after each file: with this one, or without the next.
+    d.note("transfer/failed", json!({"to": "mira", "name": "f", "error": "x"}));
+    d.note("msg/received", json!({"id": "4", "from": "mira", "kind": "chat", "body": "and this", "ts": NOON}));
+    d.note("msg/sent", json!({"id": "1", "to": "mira", "kind": "chat", "body": "yes", "ts": NOON}));
+    d.note("msg/delivered", json!({"to": "mira", "msg-id": "1"}));
+    d.answer("msg/history", json!([line("1", "mira", "before", true), line("3", "mira", "just now", true)]));
+    assert_eq!((d.screen().matches("just now").count(), d.screen().matches("and this").count()), (1, 1));
+    d.sees("yes  ”“ delivered");
+}
+
+/// Nothing may seem to be under way that nobody was asked for.
+#[test]
+fn nothing_is_promised_while_disconnected() {
+    let mut d = Desk::usual();
+    d.go(Event::Lost);
+    d.asked.clear();
+    for command in ["/add gossip:abc Bob", "/file /tmp", "/allow mira", "/savedir /tmp", "/export /tmp/x", "/files ask", "/downloads"] {
+        d.enter(command);
+        d.sees("Not connected right now");
+        assert_eq!(d.app.draft().text, command);
+        d.key(KeyCode::Char('u'), CTRL);
+    }
+    d.enter("/remove mira");
+    d.enter("mira");
+    d.sees("Not connected right now");
+    d.sees("Remove mira?");
+    d.key(KeyCode::Esc, NONE);
+    d.key(KeyCode::Char('t'), CTRL);
+    assert!(d.asked.iter().all(|(_, m, _)| *m == "contact/makeTicket"), "{:?}", d.asked);
+    // Your ticket comes once there is someone to make it.
+    d.asked.clear();
+    d.go(Event::Linked);
+    assert!(d.take("contact/makeTicket").is_some());
+}
+
+/// What was meant for one person must not go to the next in the list.
+#[test]
+fn someone_removed_elsewhere_leaves_nobody_chosen() {
+    let mut d = Desk::usual();
+    d.typed("only for mi");
+    d.note("contact/changed", json!({"id": "mira"}));
+    d.answer("contact/list", json!([contact("sam", true, 0, NOON)]));
+    d.sees("mira is no longer among your contacts");
+    d.enter("ra");
+    assert!(d.take("msg/send").is_none());
+    assert_eq!(d.app.current, None);
+    d.note("contact/changed", json!({"id": "ann"}));
+    d.answer("contact/list", json!([contact("sam", true, 0, NOON), contact("ann", true, 0, NOON)]));
+    assert_eq!(d.app.current, None);
+}
+
 #[test]
 fn typing_while_a_file_waits_never_answers_it() {
     let mut d = Desk::usual();
@@ -354,6 +437,10 @@ fn a_dropped_file_is_offered_for_sending_and_esc_keeps_it_as_text() {
     assert_eq!(d.app.draft().text, path);
     d.key(KeyCode::Char('u'), CTRL);
     d.go(Event::Paste(path.clone()));
+    d.key(KeyCode::Char('c'), CTRL);
+    assert_eq!(d.app.draft().text, path);
+    d.key(KeyCode::Char('u'), CTRL);
+    d.go(Event::Paste(path.clone()));
     d.key(KeyCode::Enter, NONE);
     assert_eq!(d.take("blob/send").unwrap().1, json!({"to": "mira", "path": path}));
 }
@@ -365,7 +452,7 @@ fn a_transfer_is_followed_to_its_end() {
     d.note("transfer/update", at("sending", 0));
     d.app.now = 1.0;
     d.note("transfer/update", at("sending", 500));
-    (0..60).for_each(|_| d.go(Event::Tick));
+    // Without motion there is nothing to wait for.
     d.sees("build.tar to mira");
     // It stays in view while it is about to go on, not for days.
     for to in ["mira", "sam"] {
@@ -394,10 +481,15 @@ fn a_file_that_did_not_get_there_never_looks_delivered() {
     sent["failed"] = json!("mira declined it");
     d.answer("msg/history", json!([sent]));
     d.sees("↑ build.tar  mira declined it");
+    d.note("msg/delivered", json!({"to": "mira", "msg-id": "7"}));
+    d.sees("↑ build.tar  mira declined it");
     d.note("transfer/update", json!({"id": "t2", "to": "mira", "to-name": "mira", "name": "build.tar", "size": 5, "sent": 5, "state": "done"}));
     sent["failed"] = json!(null);
     sent["delivered"] = json!(true);
     d.answer("msg/history", json!([sent]));
+    d.sees("↑ build.tar  ”“ delivered");
+    // The word that it was announced can come after the file.
+    d.note("msg/delivered", json!({"to": "mira", "msg-id": "7"}));
     d.sees("↑ build.tar  ”“ delivered");
 }
 
