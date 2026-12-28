@@ -224,10 +224,11 @@ fn drop_removed(file: &trust::TrustFile, client: &Client) {
     }
     let Ok(list) = client.request("contact/list", json!({})) else { return };
     let Some(rows) = list.as_array() else { return };
+    let account = |id: &str| id.split('/').next().unwrap_or_default().to_string();
     for (id, grant) in grants {
-        let account = id.split('/').next().unwrap_or_default();
-        let contact = rows.iter().find(|c| c["id"] == account);
-        if contact.is_none_or(|c| c["added"].as_f64().is_some_and(|added| added > grant.since)) {
+        // Our own agents have no row for their account, only their own.
+        let row = rows.iter().find(|c| c["id"].as_str().is_some_and(|c| account(c) == account(&id)));
+        if row.is_none_or(|c| c["added"].as_f64().is_some_and(|added| added > grant.since)) {
             file.revoke(&id).ok();
         }
     }
@@ -332,8 +333,8 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                 ctx.inbox.push(e);
             }
             "file/incoming" if to_us => {
-                // The name is theirs to choose, up to line breaks.
-                let name: String = trust::printable(&s("name")).chars().take(200).collect();
+                // The name is theirs to choose; quoted, it has no line breaks.
+                let name: String = s("name").chars().take(200).collect();
                 let e = Entry {
                     msg_id: None,
                     from,

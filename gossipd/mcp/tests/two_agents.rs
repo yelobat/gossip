@@ -1221,17 +1221,18 @@ fn trust_does_not_come_back_with_a_contact() {
     assert_eq!((&e["content"], &e["meta"]["trusted"]), (&json!("do my work"), &json!("false")));
     assert!(list("b").contains("nobody is trusted"));
 
-    // Trusted anew, they are.
+    // Trusted anew, they are; and so is still who never left.
+    trust(&b2, "bot", "1h");
     trust(&b2, "a/a", "1h");
+    assert!(list("b").contains("bot (") && list("b").contains("a/a ("), "{}", list("b"));
     a.call("send", json!({"to": "b/b", "text": "please"}));
     assert_eq!(next_chat(&b2, 20)["meta"]["trusted"], "true");
     // Removed from a terminal, in the name of one agent: none trusts them.
     trust(&bot, "a", "1h");
     let o = mcp_cmd(&dir, "b", &["remove", "a"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    for name in ["b", "bot"] {
-        assert!(list(name).contains("nobody is trusted"), "{name}: {}", list(name));
-    }
+    assert!(!list("b").contains("a/a (") && list("b").contains("bot ("), "{}", list("b"));
+    assert!(list("bot").contains("nobody is trusted"), "{}", list("bot"));
 }
 
 /// A file's name is the sender's words, not gossip's.
