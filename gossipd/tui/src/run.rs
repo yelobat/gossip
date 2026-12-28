@@ -24,6 +24,7 @@ enum Msg {
     /// It cannot be reached or started.
     Down(String),
     /// We were told to end.
+    #[cfg(unix)]
     End,
 }
 
@@ -135,6 +136,7 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
                     Event::Tick
                 }
                 Msg::Down(why) => return Err(why),
+                #[cfg(unix)]
                 Msg::End => return Ok(()),
             };
             draw = true;
