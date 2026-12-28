@@ -485,7 +485,10 @@ happens if DRAW fails, or draws what is there already."
           (progn (funcall draw)
                  (setq new (buffer-substring (point-min) old)))
         (error (message "gossip: cannot draw this: %s" (error-message-string err)))))
-    (when (and new (equal-including-properties new gossip-ui--drawn))
+    ;; Not `equal-including-properties': before Emacs 29 that finds the same
+    ;; icon, drawn twice, to be different.
+    (when (and new (equal new gossip-ui--drawn)
+               (equal (object-intervals new) (object-intervals gossip-ui--drawn)))
       (setq new nil))
     (if new (delete-region old end) (delete-region (point-min) old))
     (when gossip-ui--input
