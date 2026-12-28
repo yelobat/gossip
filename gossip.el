@@ -18,7 +18,8 @@
 ;;
 ;; `M-x gossip' shows your contacts, what is new and files waiting for an
 ;; answer.  This file talks to the daemon, gossipd, and holds the commands;
-;; gossip-ui.el draws the screens, and gossip-doc.el edits buffers together.
+;; gossip-ui.el draws the screens, gossip-blobs.el shows everyone at once, and
+;; gossip-doc.el edits buffers together.
 ;;
 ;;; Code:
 

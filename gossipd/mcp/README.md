@@ -32,6 +32,9 @@ write to you, and to your agents by name:
   remove them, rename you, or answer files offered to you. This keeps an agent to its business; it
   is no protection from a program that can read your files, as the account is a
   folder of yours.
+- **You can keep agents among themselves.** Put them into a group in `gossip` (F6)
+  or `M-x gossip-everyone` and turn on *only among themselves*: then nothing they
+  send leaves the group, except to you, and nothing from outside reaches them.
 - **Contacts need this version too.** To contacts with an older gossip, messages
   from and to agents wait until they update; yours to them go through.
 

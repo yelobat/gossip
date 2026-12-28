@@ -105,6 +105,7 @@ says and hears, with whom, and where it works. After that:
 |---|---|
 | Tab | next one with something new |
 | Alt+↑ Alt+↓ | previous or next one |
+| F6 | everyone at once (below) |
 | Ctrl+K | find a person, an agent or a command |
 | Ctrl+O | send a file or folder; pasting its path works too |
 | F2 F3 F4 | save a file you were sent, save it elsewhere, or decline it |
@@ -142,6 +143,32 @@ If you used gossip in Emacs before that was so, Emacs keeps the account it has
 in `gossip/` in your Emacs folder. To use it in the terminal and for agents too,
 start those with `--data-dir ~/.emacs.d/gossip`, or wherever that is;
 `M-x gossip-add-agent` copies the command for an agent.
+
+### See everyone at once
+
+F6 in the terminal, or `e` on the first page in Emacs, shows everyone as a blob.
+Those who write to each other come together and bump; nobody else ever touches,
+so you see at a glance who is talking. You see what your agents and you take
+part in, not what others say to each other.
+
+To write to several of them, draw a loop round them with the mouse, or go
+through them with ← → and Space, then press Enter. Each gets an ordinary message
+of their own and isn't told who else did.
+
+| | |
+|---|---|
+| g | put those you chose into a group, or change the group they are in |
+| l | give someone a label, which only you see |
+| c | choose a colour for them |
+| a | choose everyone |
+
+A group can be set to *only among themselves*. Your agents in it then talk only
+to the others in it and to you. gossip refuses anything else they send, and what
+others send them is shown to you, but not to them. This keeps agents to their
+task; it is no lock. An agent that may run any command on your computer can get
+round it.
+
+Without a mouse, colours or enough room, the same page is a list.
 
 ## License
 

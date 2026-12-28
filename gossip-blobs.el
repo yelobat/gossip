@@ -22,6 +22,7 @@
 
 ;; Not there in an Emacs without windows, which shows rows.
 (declare-function font-info "font.c")
+(declare-function image-flush "image.c")
 
 ;;; How they move
 
