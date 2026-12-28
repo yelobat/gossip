@@ -8,14 +8,18 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 
 use crate::edit::Edit;
 use crate::plain::{parse_command, pick_contact, Command};
-use crate::{paths, text, ui};
+use crate::{paths, rich, text, ui};
 
 mod everyone;
 mod files;
 mod groups;
+mod talks;
+mod trust;
 pub use everyone::{join, Everyone, WORDS};
 pub use files::{File, Files, Form, Line, MOMENTS};
 pub use groups::Group;
+pub use talks::{Entry, Pair, Section};
+pub use trust::Grant;
 
 /// How much of a conversation is loaded at first; scrolling up doubles it.
 const PAGE: u32 = 200;
@@ -61,10 +65,13 @@ pub enum Effect {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tag {
     People,
+    /// Who talks with whom.
+    Pairs,
     Transfers,
     Talk(String),
     Recent,
     Groups,
+    Trust,
     Files,
     /// What is inside the file with this key.
     Inside(String),
@@ -91,9 +98,6 @@ pub struct Last {
     pub ts: f64,
     pub mine: bool,
     pub from: String,
-    pub from_name: String,
-    pub to: String,
-    pub to_name: String,
 }
 
 /// What is known about an agent, of ours or of a contact.
@@ -175,6 +179,10 @@ pub struct Talk {
     /// Nothing older is left.
     pub all: bool,
     pub draft: Edit,
+    /// How many pieces of code were copied, from the newest back.
+    pub copied: usize,
+    /// Between two agents of ours: write to the second, not to the first.
+    pub to_other: bool,
     /// Rows scrolled up from the newest.
     pub up: usize,
     /// The first message that was new when the conversation was opened.
@@ -190,6 +198,14 @@ pub struct Talk {
 }
 
 impl Talk {
+    /// Between two agents of ours, what is written goes to whoever spoke last;
+    /// but not to somebody else once it is begun.
+    fn aim(&mut self, id: &str) {
+        if self.draft.text.is_empty() {
+            self.to_other = self.msgs.iter().rfind(|m| m.kind != "note").is_some_and(|m| m.from == talks::sides(id).1);
+        }
+    }
+
     /// The daemon did not take `text`: put it before what is being written,
     /// after any that came back earlier.
     fn give_back(&mut self, text: &str) {
@@ -264,6 +280,9 @@ pub enum Over {
     Find { edit: Edit, pick: usize },
     Ask { what: What, edit: Edit, pick: Option<usize>, pasted: bool },
     Pick { title: String, list: Vec<Choice>, pick: usize },
+    /// Whether `id` may give our `agent` work; and until when they could as
+    /// this was opened.
+    Trust { agent: String, id: String, until: Option<f64>, pick: usize },
     Page { page: Page, up: usize },
 }
 
@@ -279,6 +298,9 @@ pub enum What {
     Group { ids: Vec<String> },
     Rename { group: String },
     Label { id: String },
+    /// How long `id` may give our `agent` work; and until when they could as
+    /// this was asked.
+    Trust { agent: String, id: String, until: Option<f64> },
 }
 
 impl What {
@@ -314,6 +336,10 @@ pub enum Action {
     Colours(Vec<String>),
     /// Write to these.
     Choose(Vec<String>),
+    /// Whether somebody may give our agent work: its name, and who.
+    Trust(String, String),
+    /// `F5`.
+    AskTrust,
     /// Ask gossipd for this, and say so once it is done.
     Call(&'static str, Value, String),
 }
@@ -376,6 +402,7 @@ pub fn words(kind: &str, body: &str) -> String {
             format!("shared a document: {} (it opens in Emacs)", text::line(name))
         }
         "file" => text::line(body),
+        "chat" => crate::rich::plain(body),
         _ => body.to_string(),
     }
 }
@@ -400,6 +427,10 @@ pub struct App {
     pub copied: Option<bool>,
     /// `None` until the first answer.
     pub people: Option<Vec<Person>>,
+    /// Whoever said something last first.
+    pub pairs: Option<Vec<Pair>>,
+    /// Who may give our agents work. `None` until it is known.
+    pub trust: Option<Vec<Grant>>,
     pub groups: Vec<Group>,
     pub current: Option<String>,
     pub opened: f64,
@@ -443,6 +474,8 @@ impl App {
             hurry: false,
             copied: None,
             people: None,
+            pairs: None,
+            trust: None,
             groups: Vec::new(),
             current: None,
             opened: -9.0,
@@ -497,6 +530,9 @@ impl App {
                 self.linked = true;
                 self.stale = true;
                 self.ask(Tag::Groups, "group/list", json!({}));
+                // What changed meanwhile did not change now.
+                self.trust = None;
+                self.ask(Tag::Trust, "trust/list", json!({}));
                 self.ask(Tag::Transfers, "transfer/list", json!({}));
                 for t in self.talks.values_mut() {
                     (t.loaded, t.loading) = (false, 0);
@@ -539,6 +575,7 @@ impl App {
         if self.stale && !self.asked && self.linked {
             (self.stale, self.asked) = (false, true);
             self.ask(Tag::People, "contact/list", json!({}));
+            self.ask(Tag::Pairs, "conversation/list", json!({}));
         }
         self.settle_everyone();
         // Elsewhere it is there to select text with.
@@ -560,7 +597,7 @@ impl App {
         let ends = lingering.chain(self.toast.as_ref().map(|t| t.until - now)).filter(|d| *d > 0.0);
         let agents = self.people.iter().flatten().filter(|p| p.agent.is_some() && !self.still && self.focused && self.files().is_none());
         let faces = agents.filter_map(|p| Some(self.face(p).1 - now).filter(|d| d.is_finite()));
-        let next = ends.chain(faces).chain(self.everyone_changes()).fold(f64::INFINITY, f64::min) + 0.01;
+        let next = ends.chain(faces).chain(self.everyone_changes()).chain(self.quiet_in()).chain(self.time_runs()).fold(f64::INFINITY, f64::min) + 0.01;
         if self.still {
             return next.is_finite().then_some(next);
         }
@@ -571,10 +608,13 @@ impl App {
             || self.toast.as_ref().is_some_and(|t| since(t.born, 0.4))
             || self.transfers.iter().any(|t| t.shown != t.share())
             || self.offers.iter().any(|o| since(o.born, 0.8))
-            || self.people.iter().flatten().any(|p| since(p.moved, 1.0) || since(p.wrote, if p.own { 0.5 } else { 1.2 }))
+            || self.people.iter().flatten().any(|p| since(p.moved, 1.0) || since(p.wrote, 1.2))
             || self.talk().is_some_and(|t| t.msgs.last().is_some_and(|m| since(m.born, 0.6)));
         if moving {
             Some(FAST)
+        } else if self.pairs.iter().flatten().any(|c| !c.ours.is_empty() && since(c.wrote, TRAFFIC)) {
+            // A light runs along the arrow; see `ui::way`.
+            Some(next.min(0.16))
         } else if self.files().is_some_and(|f| f.list.iter().any(File::moving)) {
             // Pieces travel.
             Some(next.min(0.08))
@@ -597,10 +637,6 @@ impl App {
         }
         if now - p.moved < 0.35 {
             return (Eyes::Closed, p.moved + 0.35);
-        }
-        if p.own && now - p.wrote < TRAFFIC {
-            // Its arrow is moving; see `ui::way`.
-            return (Eyes::Open, now + 0.16);
         }
         if agent.is_some_and(|a| a.waiting.is_some()) {
             let step = (now / 0.9).floor();
@@ -657,17 +693,6 @@ impl App {
     /// The offer the keys act on: the oldest in the conversation in view.
     pub fn offer(&self) -> Option<&Offer> {
         self.offers.iter().find(|o| Some(&o.page) == self.current.as_ref() && self.everyone.is_none())
-    }
-
-    /// The conversations that show what goes from one address to another: of
-    /// each agent of ours that takes part, or else with the contact.
-    fn pages(&self, from: &str, to: &str) -> Vec<String> {
-        let ours = |a: &&str| account(a) == self.me;
-        let own: Vec<String> = [from, to].iter().filter(|a| ours(a) && a.contains('/')).map(|a| a.to_string()).collect();
-        if own.is_empty() {
-            return [from, to].iter().find(|a| !ours(a)).map(|a| a.to_string()).into_iter().collect();
-        }
-        own
     }
 
     /// Who sent this and to whom; what the daemon leaves out is us.
@@ -781,8 +806,10 @@ impl App {
         t.limit = t.limit.max(PAGE);
         t.loading += 1;
         let limit = t.limit;
-        self.ask(Tag::Talk(id.to_string()), "msg/history", json!({"peer-id": id, "limit": limit}));
-        self.ask(Tag::Saved(id.to_string()), "file/list", json!({"peer-id": id}));
+        let mut which = Self::which(id);
+        self.ask(Tag::Saved(id.to_string()), "file/list", which.clone());
+        which["limit"] = json!(limit);
+        self.ask(Tag::Talk(id.to_string()), "msg/history", which);
     }
 
     pub fn open(&mut self, id: &str) {
@@ -803,7 +830,8 @@ impl App {
         let unread = self.named(id).map_or(0, |p| p.unread);
         let loose = if started { std::mem::take(&mut self.loose) } else { Edit::default() };
         let t = self.talks.entry(id.to_string()).or_default();
-        t.unread_then = unread;
+        (t.unread_then, t.copied) = (unread, 0);
+        t.aim(id);
         if t.draft.text.is_empty() {
             t.draft = loose;
         }
@@ -826,20 +854,19 @@ impl App {
     }
 
     fn step(&mut self, by: isize) {
-        let Some(people) = self.people.as_ref().filter(|p| !p.is_empty()) else { return };
-        let at = people.iter().position(|p| Some(&p.id) == self.current.as_ref());
-        let next = at.map_or(0, |i| (i as isize + by).clamp(0, people.len() as isize - 1) as usize);
-        let id = people[next].id.clone();
+        let list = self.entries();
+        let at = list.iter().position(|e| Some(e.id) == self.current.as_deref());
+        let next = at.map_or(0, |i| (i as isize + by).clamp(0, (list.len() as isize - 1).max(0)) as usize);
+        let Some(id) = list.get(next).map(|e| e.id.to_string()) else { return };
         self.open(&id);
     }
 
-    /// The next person, after the one in view, with something new.
+    /// The next conversation, after the one in view, with something new.
     fn next_new(&mut self) {
-        let people = self.people.as_deref().unwrap_or_default();
-        let at = people.iter().position(|p| Some(&p.id) == self.current.as_ref()).map_or(0, |i| i + 1);
-        let has = |p: &&Person| Some(&p.id) != self.current.as_ref()
-            && (p.unread > 0 || self.offers.iter().any(|o| o.page == p.id));
-        match people[at..].iter().chain(&people[..at]).find(has).map(|p| p.id.clone()) {
+        let list = self.entries();
+        let at = list.iter().position(|e| Some(e.id) == self.current.as_deref()).map_or(0, |i| i + 1);
+        let has = |e: &&Entry| Some(e.id) != self.current.as_deref() && e.section == Section::NeedsYou;
+        match list[at..].iter().chain(&list[..at]).find(has).map(|e| e.id.to_string()) {
             Some(id) => self.open(&id),
             None => self.say("Nothing new"),
         }
@@ -914,6 +941,7 @@ impl App {
             KeyCode::Char('n') if ctrl => return self.prompt(What::Ticket),
             KeyCode::Char('t') if ctrl => return self.page(Page::Ticket),
             KeyCode::Char('o') if ctrl => return self.act(Action::SendFile),
+            KeyCode::Char('y') if ctrl && self.over.is_none() && self.everyone.is_none() => return self.copy(),
             KeyCode::F(1) => return self.page(Page::Help),
             KeyCode::F(6) => {
                 self.over = None;
@@ -930,6 +958,7 @@ impl App {
         let page = ui::extent(self).1.saturating_sub(2).max(1) as isize;
         match k.code {
             KeyCode::F(n @ 2..=4) => self.answer_key(n),
+            KeyCode::F(5) => self.ask_trust(),
             KeyCode::Up | KeyCode::Down if alt || ctrl => self.step(if k.code == KeyCode::Up { -1 } else { 1 }),
             KeyCode::PageUp => self.scroll(page),
             KeyCode::PageDown => self.scroll(-page),
@@ -944,6 +973,7 @@ impl App {
                     *self.draft_mut() = Edit::new(&format!("{name}{}", if args.is_empty() { "" } else { " " }));
                     self.slash = 0;
                 }
+                None if self.turn_round() => {}
                 None => self.next_new(),
             },
             KeyCode::Up | KeyCode::Down => {
@@ -967,6 +997,19 @@ impl App {
         }
     }
 
+    /// The newest code or address in the conversation; again, the one before.
+    fn copy(&mut self) {
+        let Some(t) = self.current.as_ref().and_then(|id| self.talks.get_mut(id)) else { return };
+        let all = || t.msgs.iter().rev().filter(|m| m.kind == "chat").flat_map(|m| rich::copies(&m.body).into_iter().rev());
+        let Some(what) = all().nth(t.copied).or_else(|| all().next()) else {
+            return self.say("There is no code or link to copy here");
+        };
+        // Past the oldest it starts over.
+        t.copied = if all().nth(t.copied).is_some() { t.copied + 1 } else { 1 };
+        self.say(format!("Copied: {}", text::clip(&text::line(&what), 60)));
+        self.out.push(Effect::Copy(what));
+    }
+
     fn paste(&mut self, p: String) {
         let p = text::clean(&p.replace("\r\n", "\n").replace('\r', "\n"));
         // The frame of our own ticket page, if it was selected there.
@@ -982,7 +1025,7 @@ impl App {
         }
         // A ticket is for adding someone, and a dropped file is for sending;
         // Esc puts either into the message instead.
-        let what = match self.current.clone() {
+        let what = match self.person().map(|p| p.id.clone()) {
             _ if !self.draft().text.is_empty() => None,
             _ if is_ticket(&p) => Some(What::Ticket),
             // An agent on this computer only needs to know where it is.
@@ -1008,7 +1051,7 @@ impl App {
         if message.trim().is_empty() {
             return;
         }
-        let Some(to) = self.current.clone() else {
+        let Some(to) = self.writes_to().map(|p| p.id.clone()) else {
             return self.say("Choose someone first: Ctrl+K finds them, Ctrl+N adds them");
         };
         if !self.linked {
@@ -1017,10 +1060,12 @@ impl App {
         // A leading space only says "not a command".
         let message = if message.starts_with(" /") { &message[1..] } else { message }.to_string();
         self.draft_mut().take();
-        if let Some(t) = self.talks.get_mut(&to) {
+        if let Some(t) = self.current.as_ref().and_then(|id| self.talks.get_mut(id)) {
             t.up = 0;
             t.back.clear();
         }
+        // The answer will be in the conversation with them.
+        self.open(&to);
         self.ask(Tag::Sent { to: to.clone(), text: message.clone() }, "msg/send", json!({"to": to, "body": message}));
     }
 
@@ -1053,7 +1098,7 @@ impl App {
             Command::Block(who) => done = self.with(&who, |app, id| app.act(Action::Files(id, "reject"))),
             Command::Ask(who) => done = self.with(&who, |app, id| app.act(Action::Files(id, "ask"))),
             Command::File(path) if path.is_empty() => self.act(Action::SendFile),
-            Command::File(path) => match self.current.clone() {
+            Command::File(path) => match self.person().map(|p| p.id.clone()) {
                 Some(to) => self.send_file(to, &path),
                 None => self.say("Choose someone first with Ctrl+K"),
             },
@@ -1113,7 +1158,7 @@ impl App {
 
     /// Do something with the contact called `who` (the one in view if empty).
     fn with(&mut self, who: &str, f: impl FnOnce(&mut Self, String)) -> bool {
-        if let (true, Some(id)) = (who.is_empty(), self.current.clone()) {
+        if let (true, Some(id)) = (who.is_empty(), self.person().map(|p| p.id.clone())) {
             f(self, id);
             return true;
         }
@@ -1163,7 +1208,7 @@ impl App {
             Action::SendFile if self.files().is_some() => self.start_form(None),
             Action::SendFile if self.everyone.is_some() => self.say("Open someone first, then send them the file"),
             Action::Add => self.prompt(What::Ticket),
-            Action::SendFile => match self.current.clone() {
+            Action::SendFile => match self.person().map(|p| p.id.clone()) {
                 Some(to) if account(&to) == self.me => self.say("Your agents are on this computer: just tell them where the file is"),
                 Some(to) => self.prompt(What::SendFile { to }),
                 None => self.say("Choose someone first with Ctrl+K"),
@@ -1202,6 +1247,8 @@ impl App {
             Action::Prompt(what) => self.prompt(what),
             Action::Colours(ids) => self.show(self.colours(ids)),
             Action::Choose(ids) => self.choose(ids),
+            Action::Trust(agent, id) => self.show_trust(agent, id),
+            Action::AskTrust => self.ask_trust(),
             Action::Call(method, params, said) => {
                 if !self.cut_off() {
                     self.ask(if said.is_empty() { Tag::Say("") } else { Tag::Done(said) }, method, params);
@@ -1235,6 +1282,9 @@ impl App {
             let what = if p.unpacks { "leave as they are" } else { "unpack without asking" };
             add(format!("Packages from {}: {what}", p.name), String::new(), Action::Call(method, params, said));
         }
+        if person.is_some() || self.overheard().is_some() {
+            add("Who may give work".into(), "F5".into(), Action::AskTrust);
+        }
         if let Some(p) = person {
             add(format!("Label for {}", p.name), String::new(), Action::Prompt(What::Label { id: p.id.clone() }));
             add(format!("Colour of {}", p.name), String::new(), Action::Colours(vec![p.id.clone()]));
@@ -1259,8 +1309,16 @@ impl App {
             who: Some((p.agent.is_some(), p.online)),
             action: Action::Open(p.id.clone()),
         });
+        let talks = self.pairs.iter().flatten().filter(|c| !c.ours.is_empty()).map(|c| Choice {
+            name: format!("{} ⇄ {}", self.ours(&c.ours).map_or(&c.ours, |p| &p.name), self.called(&c.with, &c.with_name)),
+            also: String::new(),
+            colour: None,
+            note: format!("last message {}", ui::when(c.last.ts, self.clock)),
+            who: None,
+            action: Action::Open(c.id.clone()),
+        });
         let q = query.trim().to_lowercase();
-        let mut hits: Vec<(u8, Choice)> = people.chain(all).filter_map(|c| Some((fit(&c.name.to_lowercase(), &q).or_else(|| fit(&c.also.to_lowercase(), &q))?, c))).collect();
+        let mut hits: Vec<(u8, Choice)> = people.chain(talks).chain(all).filter_map(|c| Some((fit(&c.name.to_lowercase(), &q).or_else(|| fit(&c.also.to_lowercase(), &q))?, c))).collect();
         hits.sort_by_key(|(rank, _)| *rank);
         hits.into_iter().map(|(_, c)| c).collect()
     }
@@ -1305,6 +1363,18 @@ impl App {
                     _ => {}
                 }
                 self.over = Some(Over::Pick { title, list, pick });
+            }
+            Over::Trust { agent, id, until, mut pick } => {
+                let mut list = self.trust_panel(&agent, &id, until).2;
+                pick = pick.min(list.len() - 1);
+                match k.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => return self.act(list.swap_remove(pick).action),
+                    KeyCode::Up | KeyCode::BackTab => pick = (pick + list.len() - 1) % list.len(),
+                    KeyCode::Down | KeyCode::Tab => pick = (pick + 1) % list.len(),
+                    _ => {}
+                }
+                self.over = Some(Over::Trust { agent, id, until, pick });
             }
             Over::Ask { what, mut edit, mut pick, pasted } => {
                 let list = if what.takes_path() { paths::complete(&edit.text) } else { Vec::new() };
@@ -1393,6 +1463,11 @@ impl App {
             What::Group { ids } => self.group(&typed, ids),
             What::Rename { group } => self.ask(Tag::Say(""), "group/set", json!({"name": group, "rename": typed})),
             What::Label { id } => self.ask(Tag::Say(""), "look/set", json!({"ids": [id], "label": typed})),
+            What::Trust { agent, id, until } => {
+                if let Err(e) = self.trust_for(&agent, &id, until, &typed) {
+                    again(self, What::Trust { agent, id, until }, &e);
+                }
+            }
         }
     }
 
@@ -1421,9 +1496,10 @@ impl App {
                         self.talks.entry(to).or_default().give_back(&text);
                     }
                     Tag::Told { to, text } => return self.not_told(to, text, &e),
-                    Tag::People | Tag::Transfers | Tag::Groups | Tag::Talk(_) | Tag::Saved(_) if !self.linked => return,
+                    Tag::People | Tag::Pairs | Tag::Transfers | Tag::Groups | Tag::Trust | Tag::Talk(_) | Tag::Saved(_) if !self.linked => return,
                     // An older daemon doesn't keep read marks.
-                    Tag::Quiet | Tag::Recent | Tag::Groups | Tag::About(_) if e.starts_with("unknown method") => return,
+                    Tag::Pairs if e.starts_with("unknown method") => return self.set_pairs(&json!([])),
+                    Tag::Quiet | Tag::Recent | Tag::Groups | Tag::Trust | Tag::About(_) if e.starts_with("unknown method") => return,
                     _ => {}
                 }
                 return self.warn(e);
@@ -1431,6 +1507,7 @@ impl App {
         };
         match tag {
             Tag::People => self.set_people(&v),
+            Tag::Pairs => self.set_pairs(&v),
             Tag::Transfers => {
                 for t in v.as_array().into_iter().flatten() {
                     self.set_transfer(t, true);
@@ -1439,6 +1516,7 @@ impl App {
             Tag::Talk(id) => self.set_talk(&id, &v),
             Tag::Recent => self.set_recent(&v),
             Tag::Groups => self.set_groups(&v),
+            Tag::Trust => self.set_trust(&v),
             Tag::Files => self.set_files(&v),
             Tag::Inside(key) => self.set_inside(key, v),
             Tag::About(path) => self.set_about(path, v),
@@ -1468,7 +1546,7 @@ impl App {
                 self.stale = true;
                 self.people.iter_mut().for_each(|p| p.retain(|p| p.id != id));
                 if self.current.take_if(|c| *c == id).is_some() {
-                    if let Some(next) = self.people.iter().flatten().next().map(|p| p.id.clone()) {
+                    if let Some(next) = self.entries().first().map(|e| e.id.to_string()) {
                         self.open(&next);
                     }
                 }
@@ -1536,9 +1614,6 @@ impl App {
                     ts: l["ts"].as_f64().unwrap_or(0.0),
                     mine: l["mine"] == true,
                     from: s(l, "from"),
-                    from_name: text::line(&s(l, "from-name")),
-                    to: s(l, "to"),
-                    to_name: text::line(&s(l, "to-name")),
                 }),
                 moved: match was {
                     Some(p) if p.online == online => p.moved,
@@ -1546,9 +1621,7 @@ impl App {
                     _ => self.now,
                 },
                 wrote: match was {
-                    // Of our own agents everything counts, said or heard.
-                    Some(p) if c["mine"] == true && p.last.as_ref().map(|l| l.ts) == l["ts"].as_f64() => p.wrote,
-                    Some(p) if c["mine"] != true && unread <= p.unread => p.wrote,
+                    Some(p) if unread <= p.unread => p.wrote,
                     None if first => -9.0,
                     _ => self.now,
                 },
@@ -1580,22 +1653,13 @@ impl App {
         });
         // Removed by another client: whatever is being typed was for them, so
         // nobody else is opened in their place.
-        if let Some(gone) = self.current.take_if(|c| !people.iter().any(|p| p.id == *c)) {
+        if let Some(gone) = self.current.take_if(|c| !c.contains('|') && !people.iter().any(|p| p.id == *c)) {
             if let Some(p) = old.get(&gone) {
                 self.warn(format!("{} is no longer among your contacts", p.name));
             }
         }
         let nobody = people.is_empty();
-        // Where something happened last.
-        let top = people.iter().rev().max_by(|a, b| ts(a).total_cmp(&ts(b)));
-        let top = top.filter(|_| old.is_empty()).map(|p| p.id.clone());
         self.people = Some(people);
-        if let (None, Some(id)) = (&self.current, top) {
-            // Behind what is in view.
-            let page = self.everyone.take();
-            self.open(&id);
-            self.everyone = page;
-        }
         // Someone new here needs their own ticket before anything else.
         if nobody && self.ticket.is_none() {
             self.ask_slow(Tag::Ticket, "contact/makeTicket", json!({}));
@@ -1609,7 +1673,15 @@ impl App {
         let born: HashMap<&str, f64> = t.msgs.iter().map(|m| (m.key.as_str(), m.born)).collect();
         msgs.iter_mut().for_each(|m| m.born = born.get(m.key.as_str()).copied().unwrap_or(-9.0));
         t.all = (list.len() as u32) < t.limit;
-        t.msgs = msgs;
+        let first = t.msgs.is_empty();
+        // Only we know of the lines about trust, and when they were.
+        for note in std::mem::replace(&mut t.msgs, msgs).into_iter().filter(|m| m.kind == "note") {
+            let after = t.msgs.iter().position(|m| m.ts > note.ts).unwrap_or(t.msgs.len());
+            t.msgs.insert(after, note);
+        }
+        if first {
+            t.aim(id);
+        }
         t.loaded = true;
         // What came since we asked may be missing from the answer.
         let late = if t.loading == 0 { std::mem::take(&mut t.late) } else { t.late.clone() };
@@ -1665,23 +1737,24 @@ impl App {
         if let Some(e) = &mut self.everyone {
             e.arrived(&msg, self.now);
         }
-        for with in self.pages(&msg.from, &msg.to) {
-            let Some(t) = self.talks.get_mut(&with) else { continue };
-            if t.loading > 0 {
-                t.late.push(msg.clone());
-            }
-            if !t.loaded || t.msgs.iter().any(|m| m.key == msg.key) {
-                continue;
-            }
-            let up = t.up;
-            let reading = up > 0 && self.current.as_ref() == Some(&with);
-            let before = if reading { ui::extent(self).0 } else { 0 };
-            self.talks.get_mut(&with).expect("just seen").msgs.push(msg.clone());
-            // Someone reading further up keeps their place.
-            if reading {
-                let grown = ui::extent(self).0.saturating_sub(before);
-                self.talks.get_mut(&with).expect("just seen").up = up + grown;
-            }
+        let with = self.page_of(&msg.from, &msg.to);
+        let Some(t) = self.talks.get_mut(&with) else { return };
+        if t.loading > 0 {
+            t.late.push(msg.clone());
+        }
+        if !t.loaded || t.msgs.iter().any(|m| m.key == msg.key) {
+            return;
+        }
+        let up = t.up;
+        let reading = up > 0 && self.current.as_ref() == Some(&with);
+        let before = if reading { ui::extent(self).0 } else { 0 };
+        let t = self.talks.get_mut(&with).expect("just seen");
+        t.msgs.push(msg);
+        t.copied = 0;
+        // Someone reading further up keeps their place.
+        if reading {
+            let grown = ui::extent(self).0.saturating_sub(before);
+            self.talks.get_mut(&with).expect("just seen").up = up + grown;
         }
     }
 
@@ -1689,10 +1762,9 @@ impl App {
     fn settled(&mut self, p: &Value) {
         self.stale = true;
         let (from, to) = self.ends(p);
-        for page in self.pages(&from, &to) {
-            if self.talks.get(&page).is_some_and(|t| t.loaded) {
-                self.load(&page);
-            }
+        let page = self.page_of(&from, &to);
+        if self.talks.get(&page).is_some_and(|t| t.loaded) {
+            self.load(&page);
         }
     }
 
@@ -1707,12 +1779,11 @@ impl App {
                 if let Some(e) = &mut self.everyone {
                     e.delivered(&key, self.now);
                 }
-                for page in self.pages(&from, &to) {
-                    if let Some(t) = self.talks.get_mut(&page) {
-                        // A file has only arrived once its bytes have.
-                        let sent = t.msgs.iter_mut().chain(&mut t.late).filter(|m| m.key == key && m.kind != "file");
-                        sent.for_each(|m| m.delivered = true);
-                    }
+                let page = self.page_of(&from, &to);
+                if let Some(t) = self.talks.get_mut(&page) {
+                    // A file has only arrived once its bytes have.
+                    let sent = t.msgs.iter_mut().chain(&mut t.late).filter(|m| m.key == key && m.kind != "file");
+                    sent.for_each(|m| m.delivered = true);
                 }
             }
             "contact/changed" => {
@@ -1723,6 +1794,7 @@ impl App {
                 }
             }
             "group/changed" => self.ask(Tag::Groups, "group/list", json!({})),
+            "trust/changed" => self.ask(Tag::Trust, "trust/list", json!({})),
             "msg/read" | "peer/presence" | "queue/update" => self.stale = true,
             "transfer/update" => {
                 self.set_transfer(p, false);
@@ -1735,12 +1807,13 @@ impl App {
                 self.warn(format!("Could not send {}: {}", text::line(&s(p, "name")), text::line(&s(p, "error"))));
             }
             "file/incoming" => {
+                self.stale = true;
                 let id = s(p, "id");
                 if !self.offers.iter().any(|o| o.id == id) {
                     let (from, to) = self.ends(p);
                     self.offers.push(Offer {
                         id,
-                        page: self.pages(&from, &to).into_iter().next().unwrap_or_default(),
+                        page: self.page_of(&from, &to),
                         for_name: to.split_once('/').map_or(String::new(), |(_, agent)| self.called(&to, &text::line(agent)).to_string()),
                         from_name: self.called(&from, &text::line(&s(p, "from-name"))).to_string(),
                         name: text::line(&s(p, "name")),
@@ -1758,9 +1831,9 @@ impl App {
                     n => &format!("; {n} things in it were left out"),
                 };
                 self.say(format!("Saved {} to {}{without}", text::line(&s(p, "name")), text::tilde(&s(p, "path"))));
-                for page in self.pages(&from, &to) {
-                    self.ask(Tag::Saved(page.clone()), "file/list", json!({"peer-id": page}));
-                }
+                let page = self.page_of(&from, &to);
+                let which = Self::which(&page);
+                self.ask(Tag::Saved(page), "file/list", which);
             }
             "log" => {
                 if let Some(m) = p["message"].as_str() {

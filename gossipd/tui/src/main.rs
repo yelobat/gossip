@@ -4,6 +4,7 @@ mod edit;
 mod logo;
 mod paths;
 mod plain;
+mod rich;
 mod run;
 #[cfg(test)]
 mod tests;

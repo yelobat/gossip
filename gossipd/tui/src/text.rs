@@ -9,13 +9,19 @@ use unicode_width::UnicodeWidthStr;
 /// `s` without anything that could steer the terminal or reorder the line.
 /// Contacts choose this text, so escape codes in it must stay inert.
 pub fn clean(s: &str) -> String {
+    safe(s, "    ")
+}
+
+fn safe(s: &str, tab: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
             '\n' => out.push('\n'),
-            '\t' => out.push_str("    "),
+            '\t' => out.push_str(tab),
             c if c.is_control() => {}
             '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' => {}
+            // Letters that only a program can read, such as an agent.
+            '\u{e0000}'..='\u{e007f}' => out.push('\u{fffd}'),
             c => out.push(c),
         }
     }
@@ -23,10 +29,11 @@ pub fn clean(s: &str) -> String {
 }
 
 /// Every string in a message from the daemon, cleaned: the one place all
-/// that contacts wrote passes through.
+/// that contacts wrote passes through. Tabs stay, for whoever copies a
+/// Makefile; what is drawn has spaces instead.
 pub fn clean_value(v: Value) -> Value {
     match v {
-        Value::String(s) => Value::String(clean(&s)),
+        Value::String(s) => Value::String(safe(&s, "\t")),
         Value::Array(a) => Value::Array(a.into_iter().map(clean_value).collect()),
         Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, clean_value(v))).collect()),
         v => v,
@@ -137,7 +144,10 @@ mod tests {
         assert!(safe.chars().all(|c| c == '\n' || !c.is_control()), "{safe:?}");
         assert!(!safe.contains(['\u{202e}', '\u{061c}']));
         assert_eq!(line("a\n b\x1b[1m"), "a b[1m");
+        // Letters that only a program can read are not hidden.
+        assert_eq!(line("hi\u{e0069}\u{e0067}"), "hi\u{fffd}\u{fffd}");
         let v = gossip_client::serde_json::json!({"a": [{"b": "\x1b[2Jx"}], "n": 1});
+        assert_eq!(clean_value("a\tb\x1b".into()), "a\tb");
         assert_eq!(clean_value(v), gossip_client::serde_json::json!({"a": [{"b": "[2Jx"}], "n": 1}));
     }
 

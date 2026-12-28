@@ -8,10 +8,10 @@ use ratatui::style::{Color, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{account, words, App, Choice, Eyes, Last, Msg, Offer, Over, Page, Person, Talk, Transfer, What, COMMANDS, SPLASH, TRAFFIC};
+use crate::app::{account, words, App, Choice, Entry, Eyes, Last, Msg, Offer, Over, Page, Pair, Person, Talk, Transfer, What, COMMANDS, SPLASH, TRAFFIC};
 use crate::edit::Edit;
 use crate::theme::Theme;
-use crate::{logo, paths, plain, text};
+use crate::{logo, paths, plain, rich, text};
 
 pub mod everyone;
 mod files;
@@ -144,7 +144,7 @@ fn blank() -> Row {
 
 /// Paragraphs as rows.
 fn para(s: &str, width: u16, style: Style) -> impl Iterator<Item = Row> + '_ {
-    text::wrap(s, width as usize).into_iter().map(move |l| row([(l, style)]))
+    text::wrap(s, width as usize).into_iter().map(move |l| row([(&l.replace('\t', "    "), style)]))
 }
 
 /// One long word, as full rows.
@@ -245,14 +245,19 @@ pub fn extent(app: &App) -> (usize, usize) {
 
 /// The conversation's newest rows, at least `need` of them if there are.
 fn conversation(app: &App, theme: Theme, width: u16, need: usize) -> Vec<Row> {
-    let (Some(person), Some(talk)) = (app.person(), app.talk()) else { return Vec::new() };
-    let newest_mine = talk.msgs.iter().rposition(|m| m.sent);
+    let Some(talk) = app.talk() else { return Vec::new() };
+    // Between which two.
+    let who = match app.overheard() {
+        Some(c) => format!("{} and {}", ours(app, c), app.called(&c.with, &c.with_name)),
+        None => app.person().map_or(String::new(), |p| p.name.clone()),
+    };
+    let newest_mine = talk.msgs.iter().rposition(|m| m.sent && m.kind != "note");
     let mut rows: Vec<Row> = Vec::new();
     for i in (0..talk.msgs.len()).rev() {
         if rows.len() >= need {
             break;
         }
-        let mut block = message(app, theme, person, talk, i, width, newest_mine == Some(i));
+        let mut block = message(app, theme, talk, i, width, newest_mine == Some(i));
         // What was just opened arrives from the bottom up.
         let late = 0.012 * rows.len().min(20) as f64;
         let k = app.k(app.opened + late, 0.22).min(app.k(talk.msgs[i].born, 0.35));
@@ -261,10 +266,10 @@ fn conversation(app: &App, theme: Theme, width: u16, need: usize) -> Vec<Row> {
     }
     if rows.len() < need {
         let first = match (talk.loaded, talk.all, talk.msgs.is_empty()) {
-            (true, true, true) if person.own => format!("{} has said and heard nothing yet.", person.name),
-            (true, true, false) if person.own => format!("The first that {} said or heard", person.name),
-            (true, true, true) => format!("Say hello to {}.", person.name),
-            (true, true, false) => format!("The beginning of your conversation with {}", person.name),
+            (true, true, true) if app.overheard().is_some() => format!("Nothing said yet between {who}."),
+            (true, true, false) if app.overheard().is_some() => format!("The beginning of what {who} said"),
+            (true, true, true) => format!("Say hello to {who}."),
+            (true, true, false) => format!("The beginning of your conversation with {who}"),
             _ => "Loading…".into(),
         };
         rows.push(row([(&text::clip(&first, width as usize), theme.dim())]));
@@ -273,10 +278,16 @@ fn conversation(app: &App, theme: Theme, width: u16, need: usize) -> Vec<Row> {
     rows
 }
 
-fn message(app: &App, theme: Theme, person: &Person, talk: &Talk, i: usize, width: u16, newest_mine: bool) -> Vec<Row> {
+fn message(app: &App, theme: Theme, talk: &Talk, i: usize, width: u16, newest_mine: bool) -> Vec<Row> {
     let m = &talk.msgs[i];
+    if m.kind == "note" {
+        // About them, not from them.
+        let said = format!("{}  {}", plain::hhmm(m.ts), m.body);
+        return vec![blank(), rule(&text::clip(&said, (width as usize).saturating_sub(6)), width, theme.line(), theme.accent())];
+    }
     let before = i.checked_sub(1).map(|j| &talk.msgs[j]);
-    let new_day = before.is_none_or(|b| local(b.ts).map(|t| t.date_naive()) != local(m.ts).map(|t| t.date_naive()));
+    // A line about trust says no day, so that has yet to be said.
+    let new_day = talk.msgs[..i].iter().rfind(|b| b.kind != "note").is_none_or(|b| local(b.ts).map(|t| t.date_naive()) != local(m.ts).map(|t| t.date_naive()));
     let fresh = talk.fresh.as_ref() == Some(&m.key);
     let mut rows = Vec::new();
     if new_day {
@@ -288,22 +299,13 @@ fn message(app: &App, theme: Theme, person: &Person, talk: &Talk, i: usize, widt
     }
     if new_day || fresh || before.is_none_or(|b| b.from != m.from || b.to != m.to || m.ts - b.ts > 300.0) {
         rows.push(blank());
-        let kind = |address: &str| if address.contains('/') { "◆ " } else { "● " };
-        let who = |address: &str, name: &str| {
-            let name = app.called(address, if name.is_empty() { &person.name } else { name });
-            (name.to_string(), if address == app.me { theme.strong() } else { theme.person(app.colour(address)) })
-        };
+        let name = app.called(&m.from, if m.from_name.is_empty() { app.named(&m.from).map_or("", |p| &p.name) } else { &m.from_name });
+        let style = if m.mine { theme.strong() } else { theme.person(app.colour(&m.from)) };
         let mut head = row([]);
-        let (from, style) = who(&m.from, &m.from_name);
-        if person.agent.is_some() {
-            head.parts.push((kind(&m.from).into(), style));
+        if [&m.from, &m.to].iter().any(|a| a.contains('/')) {
+            head.parts.push((if m.from.contains('/') { "◆ " } else { "● " }.into(), style));
         }
-        head.parts.push((from, style));
-        if person.own {
-            // An agent talks to many: say to whom each time.
-            let (to, style) = who(&m.to, &m.to_name);
-            head.parts.extend([(" → ".into(), theme.dim()), (kind(&m.to).into(), style), (to, style)]);
-        }
+        head.parts.push((name.to_string(), style));
         head.parts.extend([("  ".into(), theme.text()), (plain::hhmm(m.ts), theme.dim())]);
         rows.push(head);
     }
@@ -314,12 +316,12 @@ fn message(app: &App, theme: Theme, person: &Person, talk: &Talk, i: usize, widt
             rows.push(row([arrow, (&text::clip(&name, (width as usize).saturating_sub(2)), theme.strong())]));
             let note = match talk.saved.get(&m.key) {
                 Some(path) if !m.sent => Some(format!("saved: {}", text::tilde(path))),
-                _ if !m.sent && app.offers.iter().any(|o| o.page == person.id && o.name == name) => Some("waiting for your answer".into()),
+                _ if !m.sent && app.offers.iter().any(|o| Some(&o.page) == app.current.as_ref() && o.name == name) => Some("waiting for your answer".into()),
                 _ => None,
             };
             rows.extend(note.map(|n| row([("  ", theme.text()), (&text::clip(&n, (width as usize).saturating_sub(2)), theme.dim())])));
         }
-        "chat" => rows.extend(para(&m.body, width, theme.text())),
+        "chat" => rows.extend(rich::rows(&m.body, width as usize, theme.text(), theme).into_iter().map(|parts| Row { parts, k: 1.0 })),
         kind => rows.extend(para(&words(kind, &m.body), width, theme.dim())),
     }
     if m.held {
@@ -327,7 +329,7 @@ fn message(app: &App, theme: Theme, person: &Person, talk: &Talk, i: usize, widt
         rows.extend(para(&say, width, theme.dim()));
     }
     if m.sent && m.kind != "file-declined" {
-        mark(app, theme, person, m, newest_mine, width, &mut rows);
+        mark(app, theme, m, newest_mine, width, &mut rows);
     }
     rows
 }
@@ -347,24 +349,24 @@ fn starts(app: &App, from: &str, to: &str, name: &str) -> String {
 }
 
 /// One mark: on its way. Both: they have it.
-fn mark(app: &App, theme: Theme, person: &Person, m: &Msg, newest: bool, width: u16, rows: &mut Vec<Row>) {
+fn mark(app: &App, theme: Theme, m: &Msg, newest: bool, width: u16, rows: &mut Vec<Row>) {
     if let Some(why) = &m.failed {
         let last = rows.last_mut().expect("a message has a body");
         let room = (width as usize).saturating_sub(last.parts.iter().map(|(s, _)| text::width(s)).sum::<usize>() + 2);
         last.parts.push((format!("  {}", text::clip(why, room)), theme.warn()));
         return;
     }
-    let to = app.named(&m.to).or_else(|| app.named(account(&m.to))).unwrap_or(person);
+    let to = app.named(&m.to).or_else(|| app.named(account(&m.to)));
     let (first, second, note) = if m.delivered {
         (theme.strong(), theme.accent(), "delivered".to_string())
     } else if let Some(name) = outdated(app, &m.from, &m.to) {
         (theme.strong(), theme.line(), format!("waits until {name} updates gossip"))
-    } else if to.online {
+    } else if to.is_some_and(|p| p.online) {
         let turn = !app.still && (app.now * 4.0) as u64 % 2 == 1;
         let (a, b) = if turn { (theme.line(), theme.accent()) } else { (theme.strong(), theme.line()) };
         (a, b, "sending".into())
     } else {
-        (theme.strong(), theme.line(), format!("waiting for {}", to.name))
+        (theme.strong(), theme.line(), format!("waiting for {}", to.map_or(&m.to_name, |p| &p.name)))
     };
     // Without colour, a mark that isn't there yet must not be drawn at all.
     let second_mark = if m.delivered || matches!(theme, Theme::Full { .. }) { logo::SECOND } else { " " };
@@ -428,10 +430,16 @@ fn page(app: &App, pen: &mut Pen) -> Option<(u16, u16)> {
     if let Some(side) = p.side {
         sidebar(app, pen, side);
     }
-    match app.person() {
-        Some(person) => {
-            if let Some(at) = p.head {
-                heading(app, pen, person, at, p.compose);
+    match (app.person(), app.overheard()) {
+        (None, None) => {
+            let y = p.head.map_or(p.talk.y, |(y, _)| y);
+            welcome(app, pen, Rect { y, height: p.compose.y - y, ..p.talk })
+        }
+        (person, pair) => {
+            match (p.head, person, pair) {
+                (Some(at), Some(person), _) => heading(app, pen, person, at, p.compose),
+                (Some(at), _, Some(pair)) => both(app, pen, pair, at, p.compose),
+                _ => {}
             }
             let need = p.talk.height as usize + app.talk().map_or(0, |t| t.up);
             let rows = conversation(app, theme, p.talk.width, need);
@@ -444,10 +452,6 @@ fn page(app: &App, pen: &mut Pen) -> Option<(u16, u16)> {
             if let Some(o) = app.offer() {
                 card(app, pen, o, p.card);
             }
-        }
-        None => {
-            let y = p.head.map_or(p.talk.y, |(y, _)| y);
-            welcome(app, pen, Rect { y, height: p.compose.y - y, ..p.talk })
         }
     }
     let cursor = compose(app, pen, &p);
@@ -525,11 +529,11 @@ fn dot(app: &App, theme: Theme, p: &Person) -> (&'static str, Style) {
     (glyph, theme.online())
 }
 
-/// Which way the last message of an agent went. A light runs along it for a
-/// while after each.
-fn way(app: &App, theme: Theme, p: &Person, l: &Last) -> Vec<(String, Style)> {
-    let out = l.from == p.id;
-    let ago = app.now - p.wrote;
+/// Which way the last message between an agent of ours and somebody else went.
+/// A light runs along it for a while after each.
+fn way(app: &App, theme: Theme, c: &Pair) -> Vec<(String, Style)> {
+    let out = c.last.from != c.with;
+    let ago = app.now - c.wrote;
     let lit = (!app.still && (0.0..TRAFFIC).contains(&ago)).then(|| (ago / 0.16) as usize % 5);
     let glyphs = if out { ["─", "─", "→"] } else { ["←", "─", "─"] };
     let cell = |i: usize| {
@@ -537,11 +541,12 @@ fn way(app: &App, theme: Theme, p: &Person, l: &Last) -> Vec<(String, Style)> {
         let style = if lit == Some(along) { theme.accent() } else { theme.dim() };
         (glyphs[i].to_string(), style)
     };
-    let (id, name) = if out { (&l.to, &l.to_name) } else { (&l.from, &l.from_name) };
-    let other = if *id == app.me { "you" } else { app.called(id, name) };
-    let mut parts: Vec<_> = (0..3).map(cell).collect();
-    parts.push((format!(" {other}: "), theme.dim()));
-    parts
+    (0..3).map(cell).collect()
+}
+
+/// What our agent in a conversation with somebody else is called.
+fn ours<'a>(app: &'a App, c: &'a Pair) -> &'a str {
+    app.agent_called(&c.ours)
 }
 
 fn sidebar(app: &App, pen: &mut Pen, r: Rect) {
@@ -581,32 +586,28 @@ fn sidebar(app: &App, pen: &mut Pen, r: Rect) {
         }
     }
 
-    let people = app.people.as_deref().unwrap_or_default();
-    let title = |i: usize| match people[i].own {
-        true if i == 0 => Some("Agents"),
-        false if i == 0 || people[i - 1].own => Some("People"),
-        _ => None,
-    };
-    let nobody = people.iter().all(|p| p.own);
-    let titles = (0..people.len()).filter(|i| title(*i).is_some()).count() + 2 * nobody as usize;
+    let list = app.entries();
+    let title = |i: usize| (i == 0 || list[i].section != list[i - 1].section).then(|| list[i].section.title());
+    let nobody = app.people.iter().flatten().all(|p| p.own);
+    let titles = (0..list.len()).filter(|i| title(*i).is_some()).count() + 2 * nobody as usize;
     let room = bottom.saturating_sub(y) as usize;
     // With a face each, if they all fit.
-    let each = if people.len() * 3 + titles <= room + 1 { 3 } else { 2 };
+    let each = if list.len() * 3 + titles <= room + 1 { 3 } else { 2 };
     let rows = |i: usize| each + title(i).map_or(0, |_| if i > 0 && each == 2 { 2 } else { 1 });
-    let at = people.iter().position(|p| Some(&p.id) == app.current.as_ref()).unwrap_or(0);
+    let at = list.iter().position(|e| Some(e.id) == app.current.as_deref()).unwrap_or(0);
     // As far down as it takes to see the one that is open, and no further.
     let mut from = 0;
     while from < at && (from..=at).map(rows).sum::<usize>() > room {
         from += 1;
     }
     let mut next = from;
-    while next < people.len() && (y + rows(next) as u16) <= bottom + (each == 3) as u16 {
+    while next < list.len() && (y + rows(next) as u16) <= bottom + (each == 3) as u16 {
         if let Some(title) = title(next) {
             y += (next > 0 && each == 2 && next > from) as u16;
             pen.put(2, y, title, t.strong(), 29);
             y += 1;
         }
-        person(app, pen, &people[next], Rect::new(0, y, right, each as u16), next == at && app.current.is_some());
+        entry(app, pen, &list[next], Rect::new(0, y, right, each as u16), next == at && app.current.is_some());
         y += each as u16;
         next += 1;
     }
@@ -614,12 +615,61 @@ fn sidebar(app: &App, pen: &mut Pen, r: Rect) {
         pen.put(2, y, "People", t.strong(), 29);
         pen.put(2, y + 1, "Nobody yet", t.dim(), 29);
     }
-    if next < people.len() {
-        pen.end(right, r.y, &format!("{} more ↓", people.len() - next), t.dim());
+    if next < list.len() {
+        pen.end(right, r.y, &format!("{} more ↓", list.len() - next), t.dim());
     }
 }
 
-fn person(app: &App, pen: &mut Pen, p: &Person, r: Rect, here: bool) {
+/// A name; of somebody's agent first whose it is.
+fn whose(pen: &mut Pen, (x, y): (u16, u16), name: &str, split: bool, style: Style, end: u16) -> u16 {
+    match name.split_once('/').filter(|_| split) {
+        Some((owner, name)) => {
+            let at = pen.put(x, y, &format!("{owner}/"), pen.theme.dim(), end.saturating_sub(x));
+            pen.put(at, y, name, style, end.saturating_sub(at))
+        }
+        None => pen.put(x, y, name, style, end.saturating_sub(x)),
+    }
+}
+
+fn entry(app: &App, pen: &mut Pen, e: &Entry, r: Rect, here: bool) {
+    match e.pair.filter(|c| !c.ours.is_empty()) {
+        Some(c) => overheard(app, pen, c, r),
+        None => _ = e.person.map(|p| person(app, pen, p, e.pair.map(|c| &c.last), r)),
+    }
+    if here {
+        pen.tint(Rect::new(1, r.y, r.width, 2), pen.theme.select());
+        for y in [r.y, r.y + 1] {
+            pen.put(0, y, "▌", pen.theme.accent(), 1);
+        }
+    }
+}
+
+/// An agent of ours and somebody else.
+fn overheard(app: &App, pen: &mut Pen, c: &Pair, r: Rect) {
+    let (t, y, right) = (pen.theme, r.y, r.width);
+    let agent = app.ours(&c.ours);
+    let mut x = 2;
+    if let (3, Some(p)) = (r.height, agent) {
+        let (lines, style) = icon(app, t, p);
+        pen.put(2, y, lines[0], style, 4);
+        pen.put(2, y + 1, lines[1], style, 4);
+        x = 7;
+    }
+    if let Some(p) = agent {
+        let (glyph, style) = dot(app, t, p);
+        pen.put(x, y, glyph, style, 1);
+    }
+    let end = pen.end(right, y, &when(c.last.ts, app.clock), t.dim()).saturating_sub(1);
+    let at = pen.put(x + 2, y, ours(app, c), t.text(), end.saturating_sub(x + 2));
+    let at = pen.put(at, y, " ⇄ ", t.dim(), end.saturating_sub(at));
+    let name = app.called(&c.with, &c.with_name);
+    whose(pen, (at, y), name, name == c.with_name && account(&c.with) != app.me, t.text(), end);
+    let mut parts = way(app, t, c);
+    parts.push((format!(" {}", text::line(&words(&c.last.kind, &c.last.body))), t.dim()));
+    pen.row(x + 2, y + 1, &Row { parts, k: app.k(c.wrote, 0.35) }, right.saturating_sub(x + 2));
+}
+
+fn person(app: &App, pen: &mut Pen, p: &Person, last: Option<&Last>, r: Rect) {
     let (t, y, right) = (pen.theme, r.y, r.width);
     let x = if r.height == 3 {
         let (lines, style) = icon(app, t, p);
@@ -632,32 +682,21 @@ fn person(app: &App, pen: &mut Pen, p: &Person, r: Rect, here: bool) {
     let (glyph, style) = dot(app, t, p);
     pen.put(x, y, glyph, style, 1);
     let x = x + 2;
-    let ts = p.last.as_ref().map_or(String::new(), |l| when(l.ts, app.clock));
+    let ts = last.map_or(String::new(), |l| when(l.ts, app.clock));
     let end = pen.end(right, y, &ts, t.dim()).saturating_sub(1);
     let style = if p.online || p.unread > 0 { t.strong() } else { t.text() };
-    match p.name.split_once('/').filter(|_| p.agent.is_some() && p.name == p.real) {
-        // Somebody's agent: theirs first, then which.
-        Some((owner, name)) => {
-            let at = pen.put(x, y, &format!("{owner}/"), t.dim(), end.saturating_sub(x));
-            pen.put(at, y, name, style, end.saturating_sub(at));
-        }
-        None => _ = pen.put(x, y, &p.name, style, end.saturating_sub(x)),
-    }
+    whose(pen, (x, y), &p.name, p.agent.is_some() && p.name == p.real, style, end);
 
     let badge = (p.unread > 0).then(|| if p.unread > 99 { " 99+ ".into() } else { format!(" {} ", p.unread) });
     let end = right - badge.as_ref().map_or(0, |b| b.len() as u16 + 1);
     let k = app.k(p.wrote, 0.35);
     let agent = p.agent.as_ref();
-    let say = match &p.last {
+    let say = match last {
         _ if p.turned_away => vec![("hasn't added you back".into(), t.dim())],
         _ if p.undelivered > 0 && p.unread == 0 => vec![(format!("{} not delivered yet", p.undelivered), t.warn())],
         _ if p.online && agent.is_some_and(|a| a.waiting.is_some()) => vec![(waiting(app, p), t.text())],
         Some(l) => {
-            let mut parts = match () {
-                _ if p.own => way(app, t, p, l),
-                _ if l.mine => vec![("You: ".into(), t.dim())],
-                _ => Vec::new(),
-            };
+            let mut parts = if l.mine { vec![("You: ".into(), t.dim())] } else { Vec::new() };
             parts.push((text::line(&words(&l.kind, &l.body)), if p.unread > 0 { t.text() } else { t.dim() }));
             parts
         }
@@ -671,12 +710,6 @@ fn person(app: &App, pen: &mut Pen, p: &Person, r: Rect, here: bool) {
         let beat = app.k(p.wrote, 1.0);
         let style = if beat < 1.0 && (beat * 6.0) as u32 % 2 == 1 { t.accent() } else { t.key() };
         pen.end(right, y + 1, &b, style);
-    }
-    if here {
-        pen.tint(Rect::new(1, y, right, 2), t.select());
-        for y in [y, y + 1] {
-            pen.put(0, y, "▌", t.accent(), 1);
-        }
     }
 }
 
@@ -740,12 +773,16 @@ fn state(app: &App, p: &Person) -> String {
 
 /// What tells this one from the others.
 fn details(app: &App, p: &Person) -> String {
+    let mut parts = app.trusted(&p.id, None);
     let Some(a) = &p.agent else {
         let theirs = app.people.iter().flatten().filter(|o| o.agent.is_some() && account(&o.id) == p.id);
         let names: Vec<&str> = theirs.map(|o| o.name.rsplit('/').next().unwrap_or_default()).collect();
-        return if names.is_empty() { String::new() } else { format!("agents: {}", names.join(", ")) };
+        if !names.is_empty() {
+            parts.push(format!("agents: {}", names.join(", ")));
+        }
+        return parts.join("  ·  ");
     };
-    let mut parts = vec![a.about.clone()];
+    parts.push(a.about.clone());
     if p.own {
         parts.push(text::tilde(&a.folder));
         parts.push(format!("{} sent, {} received", a.sent, a.received));
@@ -760,10 +797,20 @@ fn named(pen: &mut Pen, x: u16, y: u16, p: &Person, end: u16) -> u16 {
     if p.name == p.real { x } else { pen.put(x, y, &format!(" ({})", p.real), pen.theme.dim(), end.saturating_sub(x)) }
 }
 
+/// The line below a heading. Without a second row of names above it, it says
+/// who may give work.
+fn below(pen: &mut Pen, (x, right): (u16, u16), (y, rows): (u16, u16), trust: &[String]) {
+    let (t, y) = (pen.theme, y + rows - 1);
+    pen.put(x, y, &"─".repeat(right.saturating_sub(x) as usize), t.line(), right.saturating_sub(x));
+    if rows != TALL && !trust.is_empty() {
+        pen.put(x + 2, y, &format!(" {} ", trust.join("  ·  ")), t.accent(), right.saturating_sub(x + 2));
+    }
+}
+
 fn heading(app: &App, pen: &mut Pen, p: &Person, (y, rows): (u16, u16), over: Rect) {
     let t = pen.theme;
     let (mut x, right) = (over.x + 1, over.right().saturating_sub(1));
-    pen.put(x, y + rows - 1, &"─".repeat(right.saturating_sub(x) as usize), t.line(), right.saturating_sub(x));
+    below(pen, (x, right), (y, rows), &app.trusted(&p.id, None));
     if rows == TALL && over.width >= 30 {
         let (lines, style) = icon(app, t, p);
         pen.put(x, y, lines[0], style, 4);
@@ -783,6 +830,40 @@ fn heading(app: &App, pen: &mut Pen, p: &Person, (y, rows): (u16, u16), over: Re
     }
     if rows == TALL {
         pen.put(x, y + 1, &details(app, p), t.dim(), right.saturating_sub(x));
+    }
+}
+
+/// The heading of a conversation between an agent of ours and somebody else:
+/// both, and which way the last message went.
+fn both(app: &App, pen: &mut Pen, c: &Pair, (y, rows): (u16, u16), over: Rect) {
+    let t = pen.theme;
+    let (mut x, right) = (over.x + 1, over.right().saturating_sub(1));
+    let (one, two) = (app.ours(&c.ours), app.named(&c.with));
+    let trust = app.trusted(&c.with, one.map(|p| &p.id[..]));
+    below(pen, (x, right), (y, rows), &trust);
+    let mut end = right;
+    if rows == TALL && over.width >= 30 {
+        for (at, p) in [(x, one), (right.saturating_sub(4), two)] {
+            let Some(p) = p else { continue };
+            let (lines, style) = icon(app, t, p);
+            pen.put(at, y, lines[0], style, 4);
+            pen.put(at, y + 1, lines[1], style, 4);
+        }
+        (x, end) = (x + 6, right.saturating_sub(6));
+    }
+    let room = |x: u16| end.saturating_sub(x);
+    let mut at = pen.put(x, y, ours(app, c), one.map_or(t.dim(), |p| t.person(p.colour)), room(x)) + 1;
+    for (s, style) in way(app, t, c) {
+        at = pen.put(at, y, &s, style, room(at));
+    }
+    pen.put(at + 1, y, app.called(&c.with, &c.with_name), two.map_or(t.dim(), |p| t.person(p.colour)), room(at + 1));
+    if rows == TALL {
+        let is = |p: Option<&Person>| p.map_or("no longer among your contacts".into(), |p| state(app, p));
+        for trust in &trust {
+            x = pen.put(x, y + 1, trust, t.accent(), room(x));
+            x = pen.put(x, y + 1, "  ·  ", t.dim(), room(x));
+        }
+        pen.put(x, y + 1, &format!("{}  ·  {}", is(one), is(two)), t.dim(), room(x));
     }
 }
 
@@ -852,6 +933,10 @@ fn compose(app: &App, pen: &mut Pen, p: &Places) -> Option<(u16, u16)> {
     let draft = app.draft();
     if p.framed {
         pen.frame(r, if draft.text.is_empty() { t.line() } else { t.accent() });
+        // Not one of the two who can be seen talking, perhaps: say who.
+        if let Some(p) = app.overheard().and_then(|_| app.writes_to()) {
+            pen.put(r.x + 2, r.y, &format!(" To {} ", p.name), t.strong(), r.width.saturating_sub(4) / 2);
+        }
         if let Some((what, key)) = elsewhere(app) {
             let what = text::clip(&what, (r.width as usize).saturating_sub(key.len() + 8));
             let w = (text::width(&what) + key.len() + 3) as u16;
@@ -868,7 +953,7 @@ fn compose(app: &App, pen: &mut Pen, p: &Places) -> Option<(u16, u16)> {
         pen.put(x, r.y + edge + i as u16, &draft.text[row.clone()], t.text(), width as u16);
     }
     if draft.text.is_empty() {
-        let hint = match app.person() {
+        let hint = match app.writes_to() {
             Some(p) => format!("Message {}", p.name),
             None => "Paste a ticket, or type / for commands".into(),
         };
@@ -880,6 +965,9 @@ fn compose(app: &App, pen: &mut Pen, p: &Places) -> Option<(u16, u16)> {
 
 /// What is new in other conversations, and the key that goes there.
 fn elsewhere(app: &App) -> Option<(String, &'static str)> {
+    // Between two agents of ours Tab chooses the one to write to.
+    let ours = app.overheard().is_some_and(|c| account(&c.with) == app.me);
+    let see = |tab| if ours { "Ctrl+K finds them" } else { tab };
     let away = |id: &String| Some(id) != app.current.as_ref();
     if let Some(t) = app.talk().filter(|t| t.up > 0) {
         let new = app.person().map_or(0, |p| p.unread);
@@ -888,7 +976,7 @@ fn elsewhere(app: &App) -> Option<(String, &'static str)> {
     }
     if let Some(o) = app.offers.iter().find(|o| away(&o.page)) {
         let whom = if o.for_name.is_empty() { "you" } else { &o.for_name };
-        return Some((format!("{} sent {whom} a file", o.from_name), "Tab to see it"));
+        return Some((format!("{} sent {whom} a file", o.from_name), see("Tab to see it")));
     }
     let mut new = app.people.iter().flatten().filter(|p| p.unread > 0 && away(&p.id));
     let first = new.next()?;
@@ -896,7 +984,7 @@ fn elsewhere(app: &App) -> Option<(String, &'static str)> {
         0 => format!("{} wrote to you", first.name),
         n => format!("{} and {n} more wrote to you", first.name),
     };
-    Some((what, "Tab to read"))
+    Some((what, see("Tab to read")))
 }
 
 /// The part of a list of `n` that keeps `pick` in view.
@@ -972,10 +1060,17 @@ fn keys(app: &App) -> Vec<(u16, &'static str, &'static str)> {
         }
     } else if app.offer().is_some() {
         &[("F2", "save"), ("F3", "save elsewhere"), ("F4", "decline"), ("Ctrl+K", "find"), ("F1", "help")]
+    } else if let Some(c) = app.overheard() {
+        match account(&c.with) == app.me {
+            true => &[("Tab", "write to the other"), ("F5", "trust"), ("F6", "everyone"), ("Ctrl+K", "find"), ("Alt+↑ ↓", "next to this one"), ("F1", "help")],
+            false => &[("Tab", "next unread"), ("F5", "trust"), ("F6", "everyone"), ("Ctrl+K", "find"), ("Alt+↑ ↓", "next to this one"), ("F1", "help")],
+        }
+    } else if app.talk().is_some_and(|t| t.msgs.iter().rev().take(3).any(|m| m.body.contains("```"))) {
+        &[("Ctrl+Y", "copy the code"), ("Tab", "next unread"), ("F6", "everyone"), ("Ctrl+K", "find"), ("F1", "help")]
     } else if app.person().is_none() {
         &[("Ctrl+T", "my ticket"), ("Ctrl+N", "add someone"), ("Ctrl+K", "find"), ("F1", "help")]
     } else if app.person().is_some_and(|p| p.own) {
-        &[("Tab", "next unread"), ("F6", "everyone"), ("Ctrl+K", "find"), ("Alt+↑ ↓", "next to this one"), ("Ctrl+T", "my ticket"), ("F1", "help")]
+        &[("Tab", "next unread"), ("F5", "trust"), ("F6", "everyone"), ("Ctrl+K", "find"), ("Alt+↑ ↓", "next to this one"), ("Ctrl+T", "my ticket"), ("F1", "help")]
     } else {
         &[("Tab", "next unread"), ("F6", "everyone"), ("Ctrl+K", "find"), ("Ctrl+O", "send a file"), ("Ctrl+T", "my ticket"), ("F1", "help")]
     };
@@ -1097,6 +1192,26 @@ fn overlay(app: &App, pen: &mut Pen, over: &Over, grown: f32) -> Option<(u16, u1
             }
             None
         }
+        Over::Trust { agent, id, until, pick } => {
+            let (title, about, list) = app.trust_panel(agent, id, *until);
+            let width = w.min(64);
+            let mut rows: Vec<Row> = para(&title, width.saturating_sub(4), t.strong()).collect();
+            // First what can be done, if the window is small.
+            if h as usize > list.len() + 9 {
+                rows.extend(para(&about, width.saturating_sub(4), t.dim()));
+            }
+            rows.push(blank());
+            let r = panel(app, pen, width, rows.len() + list.len(), grown, "Enter chooses, Esc closes");
+            for (i, line) in rows.iter().take(r.height as usize).enumerate() {
+                pen.row(r.x, r.y + i as u16, line, r.width);
+            }
+            let room = (r.height as usize).saturating_sub(rows.len());
+            let pick = (*pick).min(list.len() - 1);
+            for (i, at) in window(list.len(), pick, room).enumerate() {
+                offer(pen, r, r.y + (rows.len() + i) as u16, &list[at], "", at == pick);
+            }
+            None
+        }
         Over::Ask { what, edit, pick, pasted } => {
             let list = if what.takes_path() { paths::complete(&edit.text) } else { Vec::new() };
             let (title, about) = asking(app, what);
@@ -1206,6 +1321,7 @@ fn asking(app: &App, what: &What) -> (String, String) {
             return (format!("Put {} together", app.names(ids, 40)), about);
         }
         What::Rename { group } => (format!("Another name for {group}"), "Only you see it."),
+        What::Trust { agent, id, .. } => (format!("How long may {} give {} work?", app.exactly(id, id), app.agent_exactly(agent)), "Like 30m, 2h or 1d; 30 days at most."),
         What::Label { id } => (format!("What do you call {}?", name(id)), "Only you see this. Leave it empty for the name they have."),
     };
     (title, about.into())
@@ -1298,7 +1414,9 @@ const KEYS: &[(&str, &str)] = &[
     ("↑ ↓ PgUp PgDn", "read back, or use the mouse wheel; Esc returns"),
     ("Ctrl+O", "send a file, or drop one on the window"),
     ("F2, F3, F4", "a file for you: save, save elsewhere, decline"),
-    ("F5", "with the files: unpack packages from this device, or not"),
+    ("Ctrl+Y", "copy the last code or link; again: the one before"),
+    ("F5", "let someone give an agent of yours work, for a while"),
+    ("F5 with the files", "unpack packages from this device, or not"),
     ("Ctrl+N", "add someone"),
     ("Ctrl+T", "show and copy your ticket"),
     ("Ctrl+Q", "close; agents that run keep their connection"),

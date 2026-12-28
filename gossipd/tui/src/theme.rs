@@ -97,6 +97,11 @@ impl Theme {
         self.pick((0x7f, 0xd1, 0xa8), (0x1d, 0x6b, 0x45), Color::Green)
     }
 
+    /// Code, inside a message.
+    pub fn code(&self) -> Style {
+        self.pick((0x9c, 0xcf, 0xd8), (0x24, 0x62, 0x6c), Color::Cyan)
+    }
+
     pub fn warn(&self) -> Style {
         self.pick((0xe8, 0xb7, 0x65), (0x8a, 0x53, 0x00), Color::Yellow)
     }
@@ -249,7 +254,7 @@ mod tests {
         for (bg, fg) in [((0x17, 0x18, 0x1b), (0xd9, 0xd8, 0xd3)), ((0, 0, 0), (255, 255, 255)),
                          ((255, 255, 255), (0x20, 0x20, 0x20)), ((0x1e, 5, 5), (0xf0, 0x85, 0x70)), ((0xfd, 0xf6, 0xe3), (0x40, 0x50, 0x55))] {
             let t = Theme::Full { bg, fg };
-            let mut styles = vec![("accent", t.accent()), ("online", t.online()), ("warn", t.warn())];
+            let mut styles = vec![("accent", t.accent()), ("online", t.online()), ("warn", t.warn()), ("code", t.code())];
             styles.extend((0..6).map(|i| ("person", t.person(i))));
             for (what, s) in styles {
                 let Some(Color::Rgb(r, g, b)) = s.fg else { panic!("{what}") };

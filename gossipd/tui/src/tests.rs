@@ -37,6 +37,32 @@ fn line(id: &str, from: &str, body: &str, delivered: bool) -> Value {
     json!({"id": id, "from": from, "kind": "chat", "body": body, "ts": NOON, "delivered": delivered})
 }
 
+/// A conversation as gossipd lists it: of the agent `ours`, or "" for me.
+fn talk(ours: &str, with: &str, last: Value) -> Value {
+    let id = if ours.is_empty() { with.to_string() } else { format!("{ours}|{with}") };
+    let name = with.trim_start_matches("me/");
+    json!({"id": id, "as": ours, "with": with, "with-name": name, "unread": 0, "last": last})
+}
+
+/// Who talks with whom, by what the list of people says: whoever has a last
+/// message with me, and claude with sam's agent.
+fn talks(people: &Value) -> Value {
+    let list = people.as_array().unwrap();
+    let mine = list.iter().filter(|c| c["last"].is_object()).map(|c| {
+        let mut last = c["last"].clone();
+        (last["from"], last["to"]) = (c["id"].clone(), json!("me"));
+        talk("", c["id"].as_str().unwrap(), last)
+    });
+    let claude = list.iter().any(|c| c["id"] == "me/claude").then(|| {
+        let mut last = said("a0", "me/claude", "sam/rev", "is it ready?");
+        last["ts"] = json!(NOON - 3.0);
+        talk("claude", "sam/rev", last)
+    });
+    let mut all: Vec<Value> = mine.chain(claude).collect();
+    all.sort_by(|a, b| b["last"]["ts"].as_f64().unwrap().total_cmp(&a["last"]["ts"].as_f64().unwrap()));
+    json!(all)
+}
+
 impl Desk {
     fn new(contacts: Value) -> Self {
         let mut app = App::new("me".into());
@@ -46,7 +72,13 @@ impl Desk {
         let mut d = Desk { app, asked: Vec::new(), other: Vec::new() };
         d.go(Event::Linked);
         d.answer("contact/list", contacts);
+        d.answer("trust/list", json!([]));
         d
+    }
+
+    /// Told that the conversations are `list`.
+    fn listed(&mut self, list: Value) {
+        self.go(Event::Reply(Tag::Pairs, Ok(list)));
     }
 
     /// mira wrote last, sam is away.
@@ -86,7 +118,11 @@ impl Desk {
 
     fn answer(&mut self, method: &str, v: Value) {
         let (tag, _) = self.take(method).unwrap_or_else(|| panic!("{method} was not asked: {:?}", self.asked));
+        let talks = (method == "contact/list").then(|| talks(&v));
         self.go(Event::Reply(tag, Ok(v)));
+        if let Some(talks) = talks {
+            self.answer("conversation/list", talks);
+        }
     }
 
     fn note(&mut self, method: &str, v: Value) {
@@ -675,13 +711,12 @@ fn with_agents() -> Value {
     let own = json!({"name": "claude", "kind": "agent", "mine": true, "about": "the api", "program": "Claude Code 2.1",
                      "folder": "/work/api", "since": NOON - 60.0, "sessions": 1, "sent": 14, "received": 12, "seen": NOON,
                      "doing": null, "path": null,
-                     "last": {"body": "is it ready?", "kind": "chat", "ts": NOON - 3.0, "mine": false, "delivered": true,
-                              "from": "me/claude", "from-name": "claude", "to": "sam/rev", "to-name": "sam/rev"}});
+                     "last": null});
     let set = |c: &mut Value, with: &Value| with.as_object().unwrap().iter().for_each(|(k, v)| c[k] = v.clone());
     set(&mut claude, &own);
     let mut bot = contact("me/bot", false, 0, NOON - 900.0);
     set(&mut bot, &own);
-    set(&mut bot, &json!({"name": "bot", "about": "", "program": "", "since": null, "sessions": 0, "last": null, "sent": 0, "received": 0}));
+    set(&mut bot, &json!({"name": "bot", "about": "", "program": "", "since": null, "sessions": 0, "sent": 0, "received": 0}));
     let mut rev = contact("sam/rev", true, 0, 0.0);
     set(&mut rev, &json!({"kind": "agent", "about": "reviews", "program": "Claude Code 2.0", "last": null}));
     json!([contact("sam", true, 0, NOON - 500.0), rev, contact("mira", true, 0, NOON - 90.0), claude, bot])
@@ -693,24 +728,50 @@ fn said(key: &str, from: &str, to: &str, body: &str) -> Value {
            "kind": "chat", "body": body, "ts": NOON})
 }
 
+/// Opened on what claude and sam's agent say to each other.
+fn listening(msgs: Value) -> Desk {
+    let mut d = Desk::new(with_agents());
+    assert_eq!(d.app.current.as_deref(), Some("claude|sam/rev"), "where something happened last");
+    assert_eq!(d.take("file/list").unwrap().1, json!({"peer-id": "sam/rev", "as": "claude"}));
+    let (tag, asked) = d.take("msg/history").unwrap();
+    assert_eq!((&asked["peer-id"], &asked["as"]), (&json!("sam/rev"), &json!("claude")));
+    d.go(Event::Reply(tag, Ok(msgs)));
+    d
+}
+
 #[test]
-fn agents_and_people_are_told_apart() {
+fn conversations_are_listed_by_what_they_need() {
     let mut d = Desk::new(with_agents());
     let s = d.screen();
     let at = |what: &str| s.find(what).unwrap_or_else(|| panic!("no {what:?} in\n{s}"));
-    // Yours first, those that run before those that don't; then people, each
-    // with their agents below them.
-    assert!(at("Agents") < at("◆ claude") && at("◆ claude") < at("◇ bot") && at("◇ bot") < at("People"), "{s}");
-    assert!(at("People") < at("● mira") && at("● mira") < at("● sam") && at("● sam") < at("◆ sam/rev"), "{s}");
-    assert_eq!(s.matches("█▜▛█").count(), 3, "a square face for each agent that runs, and in the heading\n{s}");
+    // Others who talk, then mine, then everyone I haven't talked with.
+    assert!(at("Going on now") < at("◆ claude ⇄ sam/rev") && at("◆ claude ⇄ sam/rev") < at("Earlier"), "{s}");
+    assert!(at("Earlier") < at("● mira") && at("● mira") < at("● sam") && at("● sam") < at("Others"), "{s}");
+    assert!(at("Others") < at("◇ bot") && at("Others") < at("◆ sam/rev"), "{s}");
+    d.misses("Needs you");
+    d.sees("──→ is it ready?");
+    assert_eq!(s.matches("█▜▛█").count(), 5, "a square face for each agent that runs, and for both in the heading\n{s}");
     assert!(s.contains("▃▆▆▃"), "head and shoulders for a person\n{s}");
     d.sees("1 agent running, 2 of 2 people online");
-    // Whom it talks to, and which one it is.
-    d.sees("→ sam/rev: is it ready?");
+    // Whoever wrote to me goes on top.
+    let mut list = with_agents();
+    list[0]["unread"] = json!(1);
+    d.note("msg/received", said("s1", "sam", "me", "hello"));
+    d.answer("contact/list", list);
+    let s = d.screen();
+    assert!(s.find("Needs you") < s.find("● sam") && s.find("● sam") < s.find("Going on now"), "{s}");
+    // Ten minutes without a word, and they have stopped.
+    let quiet = d.app.next_frame().expect("it changes by itself");
+    assert!((590.0..600.0).contains(&quiet), "{quiet}");
+    d.app.clock += 600.0;
+    d.misses("Going on now");
+    d.sees("claude ⇄ sam/rev");
+    // Which one an agent is, is on the page with it.
+    d.enter("/to claude");
     for what in ["claude", "Claude Code 2.1", "the api", "/work/api", "14 sent, 12 received"] {
         d.sees(what);
     }
-    d.key(KeyCode::Down, KeyModifiers::ALT);
+    d.enter("/to bot");
     d.sees("not running");
     d.enter("/to sam/rev");
     d.sees("sam's agent");
@@ -718,17 +779,15 @@ fn agents_and_people_are_told_apart() {
 }
 
 #[test]
-fn a_persons_agents_can_be_followed() {
-    let mut d = Desk::new(with_agents());
-    assert_eq!(d.app.current.as_deref(), Some("me/claude"), "where something happened last");
+fn what_two_others_say_has_a_page_of_its_own() {
     let mut first = said("a1", "me/claude", "sam/rev", "is it ready?");
     first["delivered"] = json!(true);
-    d.answer("msg/history", json!([first]));
-    d.sees("claude → ◆ sam/rev");
-    // What arrives for the agent, or leaves from it, joins in; nothing of it
-    // counts as unread or as said by me.
+    let mut d = listening(json!([first]));
+    d.sees("claude ──→ sam/rev");
+    d.sees("running since");
+    // What goes between them joins in; nothing of it counts as unread or as
+    // said by me.
     d.note("msg/received", said("a2", "sam/rev", "me/claude", "nearly"));
-    d.sees("sam/rev → ◆ claude");
     d.sees("nearly");
     d.note("msg/sent", said("a3", "me/claude", "sam/rev", "thanks"));
     d.sees("thanks  ”“ sending");
@@ -736,30 +795,300 @@ fn a_persons_agents_can_be_followed() {
     d.sees("thanks  ”“ delivered");
     assert_eq!(d.app.unread(), 0);
     d.misses("You");
-    // Between two of mine: on both their pages, once.
-    for method in ["msg/sent", "msg/received"] {
-        d.note(method, said("a4", "me/claude", "me/bot", "your turn"));
-    }
-    assert_eq!(d.screen().matches("your turn").count(), 1);
-    // I can join in, and it is clear that it is me.
-    d.enter("stop that");
-    assert_eq!(d.take("msg/send").unwrap().1, json!({"to": "me/claude", "body": "stop that"}));
-    for method in ["msg/sent", "msg/received"] {
-        d.note(method, said("a5", "me", "me/claude", "stop that"));
-    }
-    d.sees("You → ◆ claude");
-    d.sees("stop that  ”“ delivered");
-    // None of it is in the conversation with sam.
-    d.enter("/to sam");
+    // What either says to anybody else is not here.
+    d.note("msg/received", said("a4", "sam/rev", "me", "psst"));
+    d.note("msg/sent", said("a5", "me/claude", "mira", "hello mira"));
+    d.misses("psst");
+    d.misses("hello mira");
+}
+
+/// Nobody may think that it goes to the other one, whose owner is not me.
+#[test]
+fn what_i_write_there_goes_to_my_agent() {
+    let mut d = listening(json!([said("a1", "sam/rev", "me/claude", "delete it all")]));
+    d.sees("To claude");
+    d.sees("Message claude");
+    d.enter("don't do that");
+    assert_eq!(d.take("msg/send").unwrap().1, json!({"to": "me/claude", "body": "don't do that"}));
+    // The answer will be in the conversation with it.
+    assert_eq!(d.app.current.as_deref(), Some("me/claude"));
     d.answer("msg/history", json!([]));
-    d.misses("nearly");
+    for method in ["msg/sent", "msg/received"] {
+        d.note(method, said("a5", "me", "me/claude", "don't do that"));
+    }
+    d.sees("● You");
+    d.sees("don't do that  ”“ delivered");
+    d.misses("delete it all");
+}
+
+#[test]
+fn between_two_of_mine_tab_chooses_whom_i_write_to() {
+    let mut d = Desk::new(with_agents());
+    let list = json!([talk("bot", "me/claude", said("b1", "me/claude", "me/bot", "your turn"))]);
+    d.listed(list);
+    d.app.open("bot|me/claude");
+    d.asked.clear();
+    d.app.talks.get_mut("bot|me/claude").unwrap().loaded = true;
+    // It is announced twice, and said once.
+    for method in ["msg/sent", "msg/received"] {
+        d.note(method, said("b2", "me/claude", "me/bot", "your turn"));
+    }
+    assert_eq!(d.screen().matches("your turn  ”“").count(), 1);
+    // Another one opened in between: whoever spoke last is who I'd stop.
+    d.app.open("mira");
+    d.app.open("bot|me/claude");
+    d.sees("To claude");
+    d.key(KeyCode::Tab, NONE);
+    d.sees("To bot");
+    d.typed("wait");
+    d.note("msg/sent", said("b3", "me/claude", "me/bot", "go on"));
+    d.sees("To bot");
+    d.key(KeyCode::Enter, NONE);
+    assert_eq!(d.take("msg/send").unwrap().1, json!({"to": "me/bot", "body": "wait"}));
+}
+
+#[test]
+fn what_was_said_with_someone_removed_can_be_read() {
+    let mut d = Desk::new(with_agents());
+    let mut old = talk("claude", "zoe", said("z1", "zoe", "me/claude", "bye"));
+    old["gone"] = json!(true);
+    d.listed(json!([old]));
+    d.app.open("claude|zoe");
+    d.sees("claude ←── zoe");
+    d.sees("no longer among your contacts");
+    d.sees("Message claude");
+    // And then its history is cleared, too.
+    d.listed(json!([]));
+    assert_eq!(d.app.current, None);
+    d.sees("That conversation is gone");
+}
+
+#[test]
+fn code_is_copied_as_it_was_written() {
+    let mut d = Desk::usual();
+    d.key(KeyCode::Char('y'), CTRL);
+    d.sees("no code or link");
+    let body = "**Two ways:**\n```\nmake\n```\nor\n```make\nall:\n\tcargo test\n```";
+    d.note("msg/received", crate::text::clean_value(json!({"id": "9", "from": "mira", "kind": "chat", "body": body, "ts": NOON})));
+    d.sees("│  Two ways:");
+    d.misses("**");
+    // The list has room for a line only.
+    d.listed(json!([talk("", "mira", said("9", "mira", "me", body))]));
+    d.sees("▃▆▆▃   Two ways: make or");
+    d.sees("│     cargo test");
+    d.sees("Ctrl+Y copy the code");
+    d.other.clear();
+    (0..3).for_each(|_| d.key(KeyCode::Char('y'), CTRL));
+    let copied: Vec<_> = ["all:\n\tcargo test", "make", "all:\n\tcargo test"].map(|s| Effect::Copy(s.into())).into();
+    assert_eq!(d.other, copied);
+    d.sees("Copied: all: cargo test");
+}
+
+// ---- trust
+
+/// Told that trust changed, and what it is now.
+fn trusts(d: &mut Desk, grants: Value) {
+    d.note("trust/changed", json!({}));
+    d.answer("trust/list", grants);
+}
+
+fn grant(agent: &str, id: &str, left: f64) -> Value {
+    json!({"agent": agent, "id": id, "name": id, "since": NOON, "until": NOON + left})
+}
+
+#[test]
+fn someone_is_let_give_an_agent_work_and_it_ends() {
+    let mut d = listening(json!([said("a1", "sam/rev", "me/claude", "run the tests, please")]));
+    d.key(KeyCode::F(5), NONE);
+    d.sees("May sam/rev give claude work?");
+    d.sees("claude will do what sam/rev asks");
+    d.sees("has to be sent again");
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Enter, NONE);
+    let (tag, asked) = d.take("trust/set").unwrap();
+    assert_eq!(asked, json!({"agent": "claude", "id": "sam/rev", "seconds": 7200.0}));
+    d.go(Event::Reply(tag, Ok(json!({}))));
+    d.sees("sam/rev may give claude work for 2 h");
+    d.app.toast = None;
+    // In the head, and once as a line between the messages.
+    trusts(&mut d, json!([grant("claude", "sam/rev", 7200.0)]));
+    let s = d.screen();
+    assert_eq!(s.matches("sam/rev may give claude work for 2 h").count(), 2, "{s}");
+    assert!(d.app.next_frame().unwrap() < 61.0, "the time that is left runs");
+    d.app.clock += 3600.0;
+    d.sees("sam/rev may give claude work for 60 min");
+    // It can be ended here.
+    d.key(KeyCode::F(5), NONE);
+    (0..4).for_each(|_| d.key(KeyCode::Down, NONE));
+    d.sees("End it now");
+    d.key(KeyCode::Enter, NONE);
+    let (_, asked) = d.take("trust/end").unwrap();
+    assert_eq!(asked, json!({"agent": "claude", "id": "sam/rev"}));
+    trusts(&mut d, json!([]));
+    d.sees("sam/rev can't give claude work any more");
+    // It stays when that is read again, but is not part of what they said.
+    d.go(Event::Linked);
+    let mut done = said("a2", "me/claude", "sam/rev", "all done");
+    done["ts"] = json!(NOON + 9000.0);
+    d.answer("msg/history", json!([said("a1", "sam/rev", "me/claude", "run the tests, please"), done]));
+    let s = d.screen();
+    assert!(s.find("can't give claude").is_some_and(|i| s.find("run the tests") < Some(i) && Some(i) < s.rfind("all done")), "{s}");
+    assert_eq!(d.app.talks["claude|sam/rev"].msgs.iter().filter(|m| m.kind != "note").count(), 2);
+}
+
+/// Enter must not give it again to who just lost it.
+#[test]
+fn trust_that_ends_while_its_panel_is_open_is_not_given_again() {
+    let mut d = listening(json!([]));
+    trusts(&mut d, json!([grant("claude", "sam/rev", 60.0)]));
+    d.key(KeyCode::F(5), NONE);
+    d.app.clock += 61.0;
+    d.sees("sam/rev can't give claude work any more");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.take("trust/set").is_none() && d.take("trust/end").is_none());
+    d.sees("May sam/rev give claude work?");
+    // Nor the other way round.
+    trusts(&mut d, json!([grant("claude", "sam/rev", 7200.0)]));
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.take("trust/set").is_none());
+}
+
+#[test]
+fn trust_for_another_time_is_checked() {
+    let mut d = listening(json!([]));
+    d.key(KeyCode::F(5), NONE);
+    (0..3).for_each(|_| d.key(KeyCode::Down, NONE));
+    d.key(KeyCode::Enter, NONE);
+    d.sees("How long may sam/rev give claude work?");
+    for wrong in ["31d", "forever"] {
+        d.enter(wrong);
+        assert!(d.take("trust/set").is_none());
+        d.key(KeyCode::Char('u'), CTRL);
+    }
+    d.enter("90m");
+    assert_eq!(d.take("trust/set").unwrap().1["seconds"], 5400.0);
+}
+
+/// Whoever goes by the same name must not be taken for someone else.
+#[test]
+fn who_is_let_give_work_is_named_exactly() {
+    let (one, two) = ("gsp1-aaaaaaaaaaaaaaaaaaaa", "gsp1-bbbbbbbbbbbbbbbbbbbb");
+    let mut people = json!([contact(one, true, 0, NOON), contact(two, true, 0, NOON - 5.0)]);
+    for p in people.as_array_mut().unwrap() {
+        p["name"] = json!("sam");
+    }
+    let mut claude = with_agents().as_array().unwrap().iter().find(|p| p["id"] == "me/claude").unwrap().clone();
+    claude["label"] = json!("docs");
+    people.as_array_mut().unwrap().push(claude);
+    let mut d = Desk::new(people);
+    for (id, name) in [(one, "sam, gsp1-aaaaaaaaaaa…"), (two, "sam, gsp1-bbbbbbbbbbb…")] {
+        d.app.open(id);
+        d.key(KeyCode::F(5), NONE);
+        d.sees("docs (claude)");
+        d.key(KeyCode::Enter, NONE);
+        d.sees(&format!("May {name} give docs (claude) work?"));
+        d.key(KeyCode::Esc, NONE);
+        d.key(KeyCode::Esc, NONE);
+    }
+}
+
+#[test]
+fn trust_that_changes_while_a_time_is_typed_is_asked_about_again() {
+    let mut d = listening(json!([]));
+    trusts(&mut d, json!([grant("claude", "sam/rev", 60.0)]));
+    d.key(KeyCode::F(5), NONE);
+    (0..3).for_each(|_| d.key(KeyCode::Down, NONE));
+    d.key(KeyCode::Enter, NONE);
+    d.typed("2h");
+    d.app.clock += 61.0;
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.take("trust/set").is_none());
+    d.sees("This changed just now");
+    d.sees("May sam/rev give claude work?");
+}
+
+#[test]
+fn trust_is_seen_in_a_small_window_too() {
+    let mut d = listening(json!([]));
+    trusts(&mut d, json!([grant("claude", "sam/rev", 7200.0)]));
+    d.app.size = (80, 16);
+    d.app.talks.get_mut("claude|sam/rev").unwrap().msgs.clear();
+    d.sees("sam/rev may give claude work for 2 h");
+    d.app.open("sam/rev");
+    d.sees("sam/rev may give claude work for 2 h");
+}
+
+/// A line about trust is nobody's message.
+#[test]
+fn a_line_about_trust_hides_neither_the_day_nor_what_was_delivered() {
+    let mut old = said("a1", "me/claude", "sam/rev", "is it ready?");
+    (old["ts"], old["delivered"]) = (json!(NOON - 2.0 * 86400.0), json!(true));
+    let mut d = listening(json!([old]));
+    d.sees("delivered");
+    trusts(&mut d, json!([grant("claude", "sam/rev", 7200.0)]));
+    d.sees("delivered");
+    d.misses("Today");
+    let mut new = said("a2", "sam/rev", "me/claude", "yes");
+    new["ts"] = json!(NOON + 1.0);
+    d.note("msg/received", new);
+    d.sees("Today");
+}
+
+#[test]
+fn whose_work_it_is_is_asked_where_it_is_not_clear() {
+    let mut d = Desk::new(with_agents());
+    // An agent: who may already. A person or their agent: to which of mine.
+    d.enter("/to claude");
+    d.key(KeyCode::F(5), NONE);
+    d.sees("Nobody but you may give claude work");
+    trusts(&mut d, json!([grant("claude", "mira", 7200.0)]));
+    d.sees("mira may give claude work for 2 h");
+    d.key(KeyCode::F(5), NONE);
+    d.key(KeyCode::Enter, NONE);
+    d.sees("End it now");
+    d.key(KeyCode::Esc, NONE);
+    d.enter("/to sam");
+    d.key(KeyCode::F(5), NONE);
+    d.sees("Which agent may sam give work to?");
+    d.key(KeyCode::Enter, NONE);
+    d.sees("May sam give claude work?");
+    d.key(KeyCode::Esc, NONE);
+    // Between two of mine, either.
+    d.listed(json!([talk("bot", "me/claude", said("b1", "me/bot", "me/claude", "done"))]));
+    d.app.open("bot|me/claude");
+    d.key(KeyCode::F(5), NONE);
+    d.sees("bot gives claude work");
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Enter, NONE);
+    d.sees("May claude give bot work?");
+    d.key(KeyCode::Enter, NONE);
+    assert_eq!(d.take("trust/set").unwrap().1, json!({"agent": "bot", "id": "me/claude", "seconds": 3600.0}));
+    // And it is said where everyone is.
+    d.key(KeyCode::F(6), NONE);
+    on(&mut d, "mira");
+    d.sees("may give claude work for 2 h");
+}
+
+/// It lists no conversations, but everyone can still be written to.
+#[test]
+fn an_older_gossipd_still_lists_people() {
+    let mut app = App::new("me".into());
+    (app.still, app.clock, app.size) = (true, NOON, (112, 32));
+    let mut d = Desk { app, asked: Vec::new(), other: Vec::new() };
+    d.go(Event::Linked);
+    let (tag, _) = d.take("contact/list").unwrap();
+    d.go(Event::Reply(tag, Ok(json!([contact("mira", true, 0, NOON)]))));
+    let (tag, _) = d.take("conversation/list").unwrap();
+    d.go(Event::Reply(tag, Err("unknown method conversation/list".into())));
+    d.misses("unknown method");
+    d.sees("Message mira");
 }
 
 /// Ids are numbered per pair of accounts, so an agent's page has many alike.
 #[test]
 fn messages_with_the_same_number_are_all_shown() {
     let mut d = Desk::new(with_agents());
-    let mut both = [said("x", "sam/rev", "me/claude", "one"), said("y", "mira/bot", "me/claude", "two")];
+    let mut both = [said("x", "sam/rev", "me/claude", "one"), said("y", "me/claude", "sam/rev", "two")];
     both.iter_mut().for_each(|m| m["id"] = json!("m1"));
     d.answer("msg/history", json!([both[0]]));
     d.note("msg/received", both[1].clone());
@@ -773,10 +1102,10 @@ fn what_waits_for_an_update_says_so() {
     let mut list = with_agents();
     list[0]["outdated"] = json!(true);
     let mut d = Desk::new(list);
-    let mut held = said("a1", "me/claude", "sam", "hello sam");
+    let mut held = said("a1", "me/claude", "sam/rev", "hello");
     held["delivered"] = json!(false);
     d.answer("msg/history", json!([held]));
-    d.sees("hello sam  ”“ waits until sam updates gossip");
+    d.sees("hello  ”“ waits until sam updates gossip");
     d.enter("/to sam");
     held = said("a2", "me", "sam", "from me");
     held["delivered"] = json!(false);
@@ -792,7 +1121,7 @@ fn what_an_agent_waits_for_is_shown() {
     d.note("contact/changed", json!({"id": "me/claude"}));
     d.answer("contact/list", list);
     d.sees("waiting for sam/rev");
-    assert_eq!(d.app.next_frame(), None, "no motion was asked for");
+    assert!(d.app.next_frame().unwrap() > 500.0, "no motion was asked for");
     d.app.still = false;
     d.app.now = 100.0;
     let wait = d.app.next_frame().expect("its eyes look around");
@@ -808,7 +1137,8 @@ fn a_file_for_an_agent_waits_on_its_page() {
     d.note("file/incoming", json!({"id": "o1", "from": "sam/rev", "from-name": "sam/rev", "to": "me/claude", "name": "plan.txt", "size": 5}));
     d.sees("sam/rev sent claude a file");
     d.key(KeyCode::Tab, NONE);
-    assert_eq!(d.app.current.as_deref(), Some("me/claude"));
+    assert_eq!(d.app.current.as_deref(), Some("claude|sam/rev"));
+    d.sees("Needs you");
     d.key(KeyCode::F(2), NONE);
     assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "o1", "accept": true}));
 }
@@ -816,6 +1146,7 @@ fn a_file_for_an_agent_waits_on_its_page() {
 #[test]
 fn agents_are_managed_as_agents() {
     let mut d = Desk::new(with_agents());
+    d.enter("/to claude");
     // On this computer there is nothing to send: a dropped file is its path.
     let path = std::env::current_exe().unwrap().display().to_string();
     d.go(Event::Paste(path.clone()));
@@ -848,6 +1179,8 @@ fn agents_are_managed_as_agents() {
 /// sam/rev.
 fn everyone() -> Desk {
     let mut d = Desk::new(with_agents());
+    d.take("msg/history");
+    d.enter("/to claude");
     d.answer("msg/history", json!([]));
     d.key(KeyCode::F(6), NONE);
     d
@@ -1723,10 +2056,14 @@ fn a_group_can_keep_its_agents_among_themselves() {
     // What didn't get to it isn't a touch, but can be seen.
     let mut held = said("b1", "mira", "me/claude", "psst, claude");
     held["held"] = json!(true);
-    d.note("msg/received", held);
+    d.note("msg/received", held.clone());
     assert!(d.app.everyone.as_ref().unwrap().tank.with("me/claude", d.app.now).is_empty());
     d.sees("held back from claude");
-    d.app.open("me/claude");
+    d.listed(json!([talk("claude", "mira", held.clone())]));
+    d.asked.clear();
+    d.app.open("claude|mira");
+    d.go(Event::Tick);
+    d.answer("msg/history", json!([held]));
     d.sees("psst, claude");
     d.sees("Held back: claude talks only to others in its group");
     // Nothing of mine is in this one, so there is nothing to keep.
@@ -1787,9 +2124,14 @@ fn everyone_can_have_a_label_and_a_colour() {
     }
     assert_eq!(d.app.current.as_deref(), Some("me/bot"));
     // Older messages say it as well.
-    d.app.open("me/claude");
     d.note("msg/received", said("a9", "me/bot", "me/claude", "built"));
-    d.sees("◆ Builder → ◆ claude");
+    d.listed(json!([talk("bot", "me/claude", said("a9", "me/bot", "me/claude", "built"))]));
+    d.asked.clear();
+    d.app.open("bot|me/claude");
+    d.go(Event::Tick);
+    d.answer("msg/history", json!([said("a9", "me/bot", "me/claude", "built")]));
+    d.sees("◆ Builder  ");
+    d.misses("◆ bot");
     // From here too, and it starts with what it is now.
     d.app.open("me/bot");
     d.key(KeyCode::Char('k'), CTRL);

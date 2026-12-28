@@ -488,7 +488,9 @@ fn foot(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) -> Option<(u16, u16)> {
         let x = named(pen, x, y, p, right) + 2;
         let about = p.agent.as_ref().map_or("", |a| &a.about);
         let there = if p.online { "" } else if p.agent.is_some() { "not running" } else { "offline" };
-        pen.put(x, y, &[about, there].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", "), t.dim(), right.saturating_sub(x));
+        let mut parts = app.trusted(&p.id, None);
+        parts.extend([about, there].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()));
+        pen.put(x, y, &parts.join(", "), t.dim(), right.saturating_sub(x));
         return None;
     }
     let to = format!("To {}", app.names(&e.tank.chosen, (room as usize / 2).saturating_sub(3)));

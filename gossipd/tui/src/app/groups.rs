@@ -18,7 +18,7 @@ pub(super) fn colour_of(id: &str, chosen: &str) -> usize {
     COLOURS.iter().position(|c| *c == chosen).unwrap_or_else(any)
 }
 
-fn choice(name: impl Into<String>, note: &str, action: Action) -> Choice {
+pub(super) fn choice(name: impl Into<String>, note: &str, action: Action) -> Choice {
     Choice { name: name.into(), also: String::new(), note: note.into(), who: None, colour: None, action }
 }
 
