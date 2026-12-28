@@ -130,5 +130,7 @@
     (message "[human] 7 contact removed ok"))
 
   (smoke-write "done-human" "ok")
+  ;; An agent that loses gossipd ends with an error, as it should.
+  (smoke-await-file "helper-closed" 60)
   (gossip-daemon-stop)
   (message "AGENT SMOKE OK (human)"))
