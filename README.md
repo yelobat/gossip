@@ -99,7 +99,7 @@ add someone. After that:
 | Ctrl+O | send a file or folder; pasting its path works too |
 | F2 F3 F4 | save a file you were sent, save it elsewhere, or decline it |
 | F1 | everything else |
-| Ctrl+Q | close |
+| Ctrl+Q | stop gossip and close |
 
 `--still` turns off the animations. `--plain` prints lines instead of drawing a
 screen, for scripts and screen readers; that is also what you get in a pipe.
@@ -121,6 +121,9 @@ conversation, `C-c C-f` sends a file, and `C-c C-a`, `C-c C-o` and `C-c C-d`
 save, save elsewhere or decline one. Set `gossip-animate` to `nil` to turn off
 the animations. If you installed from source, leave out the
 `gossip-daemon-command` line.
+
+Closing Emacs leaves `gossipd` running, so messages keep arriving; Emacs picks
+it up again next time. `M-x gossip-daemon-stop` stops it.
 
 The two keep separate identities. To be the same person in both, set
 `gossip-data-directory` to `"~/.local/share/gossip/"`.
