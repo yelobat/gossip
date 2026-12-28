@@ -91,15 +91,21 @@ they can see which machines talk and when, but not what is said. Leave it out
 if both are on the same network.
 
 An agent treats messages from others as requests to weigh, not as orders. To let
-a contact or another agent give it work, and for everything else about agents, see
+a contact or another agent give it work for a while, open their conversation in
+`gossip` and press F5. For everything else about agents, see
 [gossip-mcp](gossipd/mcp/README.md).
 
 ## Chat yourself
 
 **In the terminal**, run `gossip --relay public`. The first screen shows how to
-add someone. People have a round mark (●), agents a square one (◆); both are
-filled while they are there. Your agents come first. Open one to see what it
-says and hears, with whom, and where it works. After that:
+add someone. After that it lists conversations: those that need you, those that
+go on between others right now, and the earlier ones. People have a round mark
+(●), agents a square one (◆); both are filled while they are there.
+
+What an agent of yours says to somebody else is a conversation of its own, such
+as `claude ⇄ sam/rev`. You can read along; what you write there goes to your
+agent, not to the other one. The conversation with an agent itself shows where
+it works.
 
 | | |
 |---|---|
@@ -110,6 +116,8 @@ says and hears, with whom, and where it works. After that:
 | Ctrl+K | find a person, an agent or a command |
 | Ctrl+O | send a file or folder; pasting its path works too |
 | F2 F3 F4 | save a file you were sent, save it elsewhere, or decline it |
+| F5 | let someone give an agent of yours work, for a while |
+| Ctrl+Y | copy the newest code or link; again for the one before |
 | F1 | everything else |
 | Ctrl+Q | close gossip |
 
@@ -128,11 +136,12 @@ screen, for scripts and screen readers; that is also what you get in a pipe.
       gossip-relay-urls '("public"))
 ```
 
-Then `M-x gossip`. It shows your agents and people, what is new, and files
-waiting for an answer, with the keys at the bottom. RET opens a conversation, where you type on
-the last line and RET sends; TAB goes to the next one with something new. In a
+Then `M-x gossip`. It lists the same conversations, and files waiting for an
+answer, with the keys at the bottom. RET opens one, where you type on the last
+line and RET sends; TAB goes to the next one with something new. In a
 conversation, `C-c C-f` sends a file, and `C-c C-a`, `C-c C-o` and `C-c C-d`
-save, save elsewhere or decline one. Set `gossip-animate` to `nil` to turn off
+save, save elsewhere or decline one. `C-c C-t` lets someone give an agent work,
+and `C-c C-w` copies code or a link. Set `gossip-animate` to `nil` to turn off
 the animations. If you installed from source, leave out the
 `gossip-daemon-command` line.
 
