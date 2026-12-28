@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agents::{self, address, split};
+use crate::groups;
 use crate::keys::Keys;
 use crate::net;
 use crate::peer::ensure_peer;
@@ -89,6 +90,15 @@ impl Session {
         let entry = LogEntry::sign_as(&self.keys.master, me, store.next_seq(&me, &me), kind, body, now_ts(), by, to);
         store.append(&entry);
         entry
+    }
+
+    /// Whether the person lets their agent `by` write to `to`.
+    fn lets(&self, by: &str, to: &str) -> Result<(), (i64, String)> {
+        let (store, me) = (self.shared.store.lock().unwrap(), &self.shared.my_id);
+        if groups::apart(&store, me, &address(me, by), to) {
+            return Err((-32003, "your user keeps you two apart, so this was not sent; they can change that in gossip".into()));
+        }
+        Ok(())
     }
 
     /// The contact at `address` and which agent of theirs is meant.
@@ -223,6 +233,19 @@ impl Daemon {
             "msg/history" => self.msg_history(params, origin.agent()),
             "msg/recent" => self.msg_recent(params),
             "msg/markRead" => self.mark_read(params),
+            "group/list" => Ok(json!(groups::all(&self.session()?.shared.store.lock().unwrap()))),
+            "group/set" => {
+                let shared = &self.session()?.shared;
+                let all = groups::set(&shared.store.lock().unwrap(), &shared.my_id, &params).map_err(|e| (-32602, e))?;
+                self.notifier.notify("group/changed", json!({}));
+                Ok(json!(all))
+            }
+            "look/set" => {
+                let shared = &self.session()?.shared;
+                groups::set_look(&shared.store.lock().unwrap(), &shared.my_id, &params).map_err(|e| (-32602, e))?;
+                self.notifier.notify("contact/changed", json!({"id": params["ids"][0]}));
+                Ok(json!({"ok": true}))
+            }
             "config/setDownloadsDir" => self.set_downloads_dir(params),
             "config/setFilePolicy" => self.set_file_policy(params),
             "config/setContactFilePolicy" => self.set_contact_file_policy(params),
@@ -693,6 +716,7 @@ impl Daemon {
         let kind = params["kind"].as_str().filter(|_| by.is_empty()).unwrap_or("chat");
         let body = params["body"].as_str().unwrap_or("");
         let (account, agent) = split(to);
+        s.lets(by, to)?;
         let (entry, status) = if account == s.shared.my_id {
             if agent == by {
                 return Err((-32602, "that is you".into()));
@@ -924,6 +948,7 @@ impl Daemon {
         if split(to).0 == s.shared.my_id {
             return Err((-32602, "that is on this computer: just say where the file is".into()));
         }
+        s.lets(origin.agent(), to)?;
         let (contact, agent) = s.recipient(to)?;
         let (by, agent) = (origin.agent().to_string(), agent.to_string());
         let picks: Vec<&str> = match params["paths"].as_array() {
@@ -1123,6 +1148,7 @@ impl Daemon {
             })
         };
         let mut rows = Vec::new();
+        let apart = |id: &str| !me.is_empty() && groups::apart(&store, &shared.my_id, &address(&shared.my_id, me), id);
         for c in &store.contacts() {
             let (theirs, waiting) = (agents::theirs(&store, &c.id), undelivered(c, &queued, &transfers));
             let connected = shared.is_connected(&c.id);
@@ -1142,6 +1168,9 @@ impl Daemon {
                     row["about"] = json!(a.about);
                     row["program"] = json!(a.program);
                 }
+                if apart(&id) {
+                    row["apart"] = json!(true);
+                }
                 if me.is_empty() {
                     let view = View::Talk { ours: "", peer: c.master_pub, theirs: &a.name };
                     row["path"] = json!(shared.live_connection(&c.id).map(|conn| net::path_kind(&conn)));
@@ -1158,6 +1187,9 @@ impl Daemon {
             let sessions: Vec<&agents::Live> = live.iter().filter(|l| l.agent == a.name).collect();
             let mut row = json!({"id": id, "name": a.name, "kind": "agent", "mine": true, "online": !sessions.is_empty(),
                                  "undelivered": 0, "turned-away": false, "about": info.about, "program": info.program});
+            if apart(&id) {
+                row["apart"] = json!(true);
+            }
             if me.is_empty() {
                 let (sent, received) = store.agent_counts(&shared.my_master, &a.name);
                 row["folder"] = json!(info.folder);
@@ -1175,6 +1207,13 @@ impl Daemon {
         if !me.is_empty() {
             rows.push(json!({"id": shared.my_id, "name": self.display_name, "kind": "person", "mine": true,
                              "online": crate::listen::attached() > live.len(), "undelivered": 0, "turned-away": false}));
+        } else {
+            let looks = groups::looks(&store);
+            for row in &mut rows {
+                if let Some(look) = row["id"].as_str().and_then(|id| looks.get(id)) {
+                    (row["label"], row["colour"]) = (json!(look.label), json!(look.colour));
+                }
+            }
         }
         rows
     }

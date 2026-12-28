@@ -189,6 +189,9 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
                 if c["id"] == ctx.owner() {
                     row["note"] = json!("your local user");
                 }
+                if c["apart"] == true {
+                    row["note"] = json!("your local user keeps you two apart: nothing you send is taken");
+                }
                 if c["undelivered"].as_u64().is_some_and(|n| n > 0) {
                     row["undelivered"] = c["undelivered"].clone();
                 }

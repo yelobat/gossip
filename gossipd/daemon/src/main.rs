@@ -1,6 +1,7 @@
 mod agents;
 mod blob;
 mod docs;
+mod groups;
 mod keys;
 mod listen;
 mod net;
@@ -66,10 +67,10 @@ impl Notifier {
     }
 
     /// Tell the person's apps, and those agents `params` names as `from` or
-    /// `to`: they don't hear of anything else.
+    /// `to`: they don't hear of anything else, nor of what is `held` back.
     pub fn notify(&self, method: &str, params: Value) {
         let concerns = |agent: &str| {
-            ["from", "to"].iter().any(|k| {
+            params["held"] != true && ["from", "to"].iter().any(|k| {
                 let (account, name) = agents::split(params[k].as_str().unwrap_or_default());
                 name == agent && self.me.get().is_some_and(|me| me == account)
             })

@@ -156,6 +156,7 @@ impl Store {
 
         let _ = conn.execute("ALTER TABLE contacts ADD COLUMN onion TEXT", []);
         let _ = conn.execute("ALTER TABLE log ADD COLUMN got REAL", []);
+        let _ = conn.execute("ALTER TABLE log ADD COLUMN held INTEGER NOT NULL DEFAULT 0", []);
         for label in ["by_agent", "for_agent"] {
             let _ = conn.execute(&format!("ALTER TABLE log ADD COLUMN {label} TEXT NOT NULL DEFAULT ''"), []);
             conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS log_{label} ON log({label}) WHERE {label}!=''"))?;
@@ -399,6 +400,17 @@ impl Store {
     /// The newest messages of `view`, oldest first.
     pub fn history(&self, me: &[u8; 32], view: &View, limit: u32) -> Vec<LogEntry> {
         self.shown(me, view, "", limit)
+    }
+
+    /// The agent `e` is for did not get it: see `groups`.
+    pub fn hold(&self, e: &LogEntry) {
+        let sql = "UPDATE log SET held=1 WHERE author=?1 AND recipient=?2 AND seq=?3";
+        self.conn.execute(sql, params![e.author, e.recipient, e.seq as i64]).expect("hold");
+    }
+
+    pub fn held(&self, e: &LogEntry) -> bool {
+        let sql = "SELECT held FROM log WHERE author=?1 AND recipient=?2 AND seq=?3";
+        self.conn.query_row(sql, params![e.author, e.recipient, e.seq as i64], |r| r.get(0)).unwrap_or(false)
     }
 
     /// The newest messages of all conversations here, the last to get here at
@@ -748,11 +760,11 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<LogEntry> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use gossipd_core::identity::MasterKey;
 
-    fn store() -> Store {
+    pub fn store() -> Store {
         let dir = tempdir();
         Store::open(&dir).unwrap()
     }

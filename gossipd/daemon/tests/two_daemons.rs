@@ -1877,6 +1877,14 @@ fn agents_share_the_persons_account() {
     assert_eq!((&recent[0]["from-name"], &recent[0]["to"], &recent[3]["delivered"]), (&json!("b/rev"), &json!(claude_id), &json!(true)));
     assert_eq!(b.request("msg/recent", json!({})).as_array().unwrap().len(), 3);
 
+    // What they are called here, and their colour, are the person's business.
+    a.request("look/set", json!({"ids": [claude_id, rev_id], "colour": "teal"}));
+    a.request("look/set", json!({"ids": [rev_id], "label": "The critic"}));
+    let row = a.wait_row(&rev_id, |r| r["label"] == "The critic");
+    assert_eq!((&row["name"], &row["colour"]), (&json!("b/rev"), &json!("teal")));
+    assert!(!b.request("contact/list", json!({})).to_string().contains("teal"));
+    assert!(!claude.request("contact/list", json!({})).to_string().contains("critic"));
+
     // Nobody can be named like someone's agent.
     let ticket = b.request("contact/makeTicket", json!({}))["ticket"].clone();
     a.request_err("contact/addTicket", json!({"ticket": ticket, "name": "b/rev"}));
@@ -1904,6 +1912,81 @@ fn agents_share_the_persons_account() {
     b.wait_row(&claude_id, |r| r["online"] == false);
     a.request("contact/remove", json!({"id": claude_id}));
     assert!(a.request("contact/list", json!({})).as_array().unwrap().iter().all(|r| r["id"] != json!(claude_id)));
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A group can keep the person's agents among themselves.
+#[test]
+fn a_group_keeps_agents_apart_from_others() {
+    let (base, mut a, mut b, b_id, port, _) = resume_pair("groups", &[]);
+    let a_id = a.node_id();
+    let mut claude = Daemon::agent(&base.join("a"), "claude", json!({}));
+    let mut docs = Daemon::agent(&base.join("a"), "docs", json!({}));
+    let mut bot = Daemon::agent(&base.join("a"), "bot", json!({}));
+    let mut rev = Daemon::agent(&base.join("b"), "rev", json!({}));
+    let own = |name: &str| format!("{a_id}/{name}");
+    let rev_id = format!("{b_id}/rev");
+    a.wait_row(&rev_id, |r| r["online"] == true);
+    b.wait_row(&own("claude"), |r| r["online"] == true);
+    rev.request("msg/send", json!({"to": own("claude"), "body": "before"}));
+    claude.hears("before");
+
+    let groups = a.request("group/set", json!({"name": "api", "members": [own("claude"), own("docs")], "only": true}));
+    assert_eq!(groups, json!([{"name": "api", "only": true, "members": [own("claude"), own("docs")]}]));
+    a.wait_notification(Duration::from_secs(5), |m, _| m == "group/changed");
+    assert_eq!(a.request("group/list", json!({})), groups);
+    // It is the person's business alone.
+    for (method, params) in [("group/list", json!({})), ("group/set", json!({"name": "api", "only": false}))] {
+        assert_eq!(claude.request_err(method, params)["code"], -32001);
+    }
+    assert!(!claude.told().contains("group/changed") && !b.told().contains("group"));
+
+    // Among themselves, and with their person, as before.
+    claude.request("msg/send", json!({"to": own("docs"), "body": "page 12?"}));
+    docs.hears("page 12?");
+    a.request("msg/send", json!({"to": own("claude"), "body": "carry on"}));
+    claude.hears("carry on");
+    // With nobody else, whoever begins; and nothing of it is kept.
+    std::fs::write(base.join("plan.txt"), "the plan").unwrap();
+    for (from, to) in [(0, own("bot")), (0, b_id.clone()), (0, rev_id.clone()), (1, own("docs"))] {
+        let from = if from == 0 { &mut claude } else { &mut bot };
+        let e = from.request_err("msg/send", json!({"to": to, "body": "psst"}));
+        assert!(e["message"].as_str().unwrap().contains("your user keeps"), "{e}");
+        if to.starts_with(&b_id) {
+            from.request_err("blob/send", json!({"to": to, "path": base.join("plan.txt")}));
+        }
+        assert_eq!(from.wait_row(&to, |_| true)["apart"], true);
+    }
+    assert!(claude.wait_row(&own("docs"), |_| true)["apart"].is_null());
+    assert!(!a.request("msg/recent", json!({})).to_string().contains("psst"));
+
+    // What comes from outside stops at the person.
+    rev.request("msg/send", json!({"to": own("claude"), "body": "are you there?"}));
+    let got = a.hears("are you there?");
+    assert_eq!((&got["held"], &got["to"]), (&json!(true), &json!(own("claude"))));
+    b.request("blob/send", json!({"to": own("claude"), "path": base.join("plan.txt")}));
+    a.wait_notification(Duration::from_secs(30), |m, _| m == "file/received");
+    let told = claude.told();
+    assert!(!told.contains("are you there?") && !told.contains("plan.txt"), "{told}");
+    assert_eq!(history_bodies(&mut claude, &rev_id), [""; 0]);
+    let seen = a.request("msg/history", json!({"peer-id": own("claude")}));
+    let held: Vec<&str> = seen.as_array().unwrap().iter().filter(|m| m["held"] == true).map(|m| m["body"].as_str().unwrap()).collect();
+    assert_eq!(held, ["are you there?", "plan.txt"], "what came before is not marked: {seen}");
+
+    // Until the person says otherwise. It holds over a restart.
+    drop((claude, docs, bot));
+    a.shutdown();
+    let mut a = Daemon::spawn(&base.join("a"), port);
+    let mut claude = Daemon::agent(&base.join("a"), "claude", json!({}));
+    claude.request_err("msg/send", json!({"to": rev_id, "body": "psst"}));
+    a.request("group/set", json!({"name": "api", "only": false}));
+    assert_eq!(history_bodies(&mut claude, &rev_id), ["before", "are you there?"]);
+    assert!(a.request("msg/history", json!({"peer-id": own("claude")})).as_array().unwrap().iter().all(|m| m["held"].is_null()));
+    a.wait_row(&rev_id, |r| r["online"] == true);
+    claude.request("msg/send", json!({"to": rev_id, "body": "here I am"}));
+    rev.hears("here I am");
     a.shutdown();
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);

@@ -9,6 +9,7 @@ use gossipd_core::log::{agent_name_ok, LogEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::groups;
 use crate::state::{msg_id, now_ts, Shared};
 use crate::store::{Contact, Store, View};
 use crate::sync::{PeerInfo, WireMsg};
@@ -265,7 +266,8 @@ pub fn message(shared: &Shared, store: &Store, e: &LogEntry) -> Value {
     let other = ed25519_dalek::VerifyingKey::from_bytes(if mine { &e.recipient } else { &e.author });
     let other = other.map(|key| gossipd_core::identity::node_id(&key)).unwrap_or_default();
     let (from, to) = parties(shared, store, &other, mine, &e.by, &e.to);
-    json!({
+    let held = groups::apart(store, &shared.my_id, &from, &to) && store.held(e);
+    let mut msg = json!({
         "id": msg_id(e.seq),
         "key": format!("{}>{}:{}", split(&from).0, split(&to).0, e.seq),
         "from-name": name_of(shared, store, &from),
@@ -275,13 +277,20 @@ pub fn message(shared: &Shared, store: &Store, e: &LogEntry) -> Value {
         "kind": e.kind,
         "body": crate::blob::declined_text(e).unwrap_or_else(|| e.body.clone()),
         "ts": e.ts.clamp(0.0, now_ts()),
-    })
+    });
+    if held {
+        msg["held"] = json!(true);
+    }
+    msg
 }
 
 /// Whom the client that is `me` ("" for the person) may see at `address`, and
 /// how: the messages, the contact (none for our own account).
 pub fn view<'a>(shared: &Shared, store: &Store, me: &'a str, address: &'a str) -> Option<(View<'a>, Option<Contact>)> {
     let (account, agent) = split(address);
+    if !me.is_empty() && groups::apart(store, &shared.my_id, &self::address(&shared.my_id, me), address) {
+        return None;
+    }
     if account == shared.my_id {
         // The person sees all that an agent of theirs says and hears.
         let view = match me.is_empty() {
@@ -311,7 +320,7 @@ mod tests {
 
     #[test]
     fn agents_may_not_act_as_the_person() {
-        for method in ["msg/markRead", "contact/remove", "file/respond", "file/list", "transfer/list", "shutdown",
+        for method in ["group/list", "group/set", "look/set", "msg/recent", "msg/markRead", "contact/remove", "file/respond", "file/list", "transfer/list", "shutdown",
                        "profile/export", "profile/import", "identity/setName", "config/setDownloadsDir",
                        "config/setFilePolicy", "config/setContactFilePolicy", "peer/disconnect", "doc/list", "made/up"] {
             assert!(!may(method), "{method}");

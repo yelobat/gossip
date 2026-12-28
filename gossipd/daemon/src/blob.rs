@@ -741,7 +741,8 @@ pub async fn received(
     shared.notifier.notify(
         "file/received",
         json!({"from": from, "from-name": from_name, "to": to, "name": name,
-               "path": paths.first(), "paths": paths}),
+               "path": paths.first(), "paths": paths,
+               "held": crate::groups::apart(&shared.store.lock().unwrap(), &shared.my_id, &from, &to)}),
     );
 }
 
