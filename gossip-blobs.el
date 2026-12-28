@@ -11,6 +11,8 @@
 ;; can be relied on.  Draw a loop round some of them, or choose them with
 ;; SPC, and RET writes to them all at once.
 ;;
+;; `gossip-transfers.el' is the other side of the page: files between devices.
+;;
 ;; The first half only knows where things are and how they move; it is the
 ;; same as `gossipd/tui/src/blobs.rs': keep the two alike.  One unit is a
 ;; character across.
@@ -23,6 +25,12 @@
 ;; Not there in an Emacs without windows, which shows rows.
 (declare-function font-info "font.c")
 (declare-function image-flush "image.c")
+;; Only called on the page of files, once that is loaded.
+(declare-function gossip-transfers--write "gossip-transfers")
+(declare-function gossip-transfers--last "gossip-transfers")
+(declare-function gossip-transfers--fill "gossip-transfers")
+(declare-function gossip-transfers--moves-p "gossip-transfers")
+(declare-function gossip-transfers--svg-pieces "gossip-transfers")
 
 ;;; How they move
 
@@ -604,8 +612,8 @@ Those who TALK may be closer."
 (defconst gossip-blobs--together 2.0 "What you say to several within this time is one line.")
 (defconst gossip-blobs--kept 200 "Messages kept to look back at.")
 (defconst gossip-blobs--most 20 "As many blobs as can be told apart.")
-(defconst gossip-blobs--lines 3 "How many lines of what was said are shown.")
 
+(defvar-local gossip-blobs--lines 3 "How many lines of what was said, or of files, are shown.")
 (defvar-local gossip-blobs--tank nil)
 (defvar-local gossip-blobs--at nil "Whom the keys are on.")
 (defvar-local gossip-blobs--recent nil "What was said in all conversations, the newest first.")
@@ -635,6 +643,7 @@ The newest first; each as `gossip-tank--said' takes it.")
     (define-key map (kbd "g") #'gossip-blobs-group)
     (define-key map (kbd "l") #'gossip-blobs-label)
     (define-key map (kbd "c") #'gossip-blobs-colour)
+    (define-key map (kbd "f") #'gossip-transfers)
     (define-key map (kbd "q") #'gossip-blobs-quit)
     (define-key map (kbd "?") #'gossip-menu)
     map)
@@ -663,7 +672,7 @@ Draw a loop round those you want to write to, or choose them with \\<gossip-ever
   (interactive)
   (gossip-ensure)
   (pop-to-buffer-same-window (get-buffer-create gossip-blobs--name))
-  (unless (derived-mode-p 'gossip-everyone-mode)
+  (unless (eq major-mode 'gossip-everyone-mode)
     (gossip-everyone-mode))
   (let ((buffer (current-buffer)))
     ;; An older gossipd doesn't know this: then there is only what comes.
@@ -674,6 +683,10 @@ Draw a loop round those you want to write to, or choose them with \\<gossip-ever
                     #'ignore))
   (gossip-ui--fetch)
   (gossip-blobs--draw))
+
+(defun gossip-blobs--files-p ()
+  "Whether this is the side of the page that shows files."
+  (derived-mode-p 'gossip-transfers-mode))
 
 (defmacro gossip-blobs--on-page (&rest body)
   "Run BODY on the page, if there is one."
@@ -729,6 +742,10 @@ Draw a loop round those you want to write to, or choose them with \\<gossip-ever
 
 (defun gossip-blobs--touch (msg)
   "Let who wrote MSG bump whoever got it."
+  (unless (gossip-blobs--files-p) (gossip-blobs--bump msg)))
+
+(defun gossip-blobs--bump (msg)
+  "Let who wrote MSG bump whoever got it, and show the words."
   (let* ((now (float-time)) (to (gossip-ui--to msg))
          (told (and (gossip-ui--mine-p msg) (cdr (assoc to gossip-blobs--told)))))
     (setq gossip-blobs--told (assoc-delete-all to gossip-blobs--told)
@@ -774,11 +791,14 @@ Draw a loop round those you want to write to, or choose them with \\<gossip-ever
 (defun gossip-blobs--next ()
   "In how many seconds there is something new to see, or nil."
   (let ((now (float-time)))
-    (if (gossip-tank--moving-p gossip-blobs--tank) 0.0
+    (cond
+     ((gossip-tank--moving-p gossip-blobs--tank) 0.0)
+     ((and (gossip-blobs--files-p) (gossip-transfers--moves-p)) 0.1)
+     (t
       (cl-loop for left in (list (gossip-tank--changes gossip-blobs--tank now)
                                  (and gossip-blobs--said
                                       (- (+ (cdr gossip-blobs--said) gossip-blobs--words-last) now)))
-               when (and left (> left 0)) minimize left))))
+               when (and left (> left 0)) minimize left)))))
 
 (defun gossip-blobs--go (&rest _)
   "Draw the page soon."
@@ -861,11 +881,15 @@ Whoever types comes first, and no more than half of the time goes into this."
                          (max (if-let* ((last (plist-get p :last))) (gossip-ui--ts last) 0) (gethash id said 0))
                          id))))
          (all (progn
-                (dolist (m (reverse gossip-blobs--recent))
-                  (puthash (gossip-ui--from m) (gossip-ui--ts m) said)
-                  (puthash (gossip-ui--to m) (gossip-ui--ts m) said))
+                (if (gossip-blobs--files-p)
+                    (pcase-dolist (`(,id . ,at) (reverse (gossip-transfers--last))) (puthash id at said))
+                  (dolist (m (reverse gossip-blobs--recent))
+                    (puthash (gossip-ui--from m) (gossip-ui--ts m) said)
+                    (puthash (gossip-ui--to m) (gossip-ui--ts m) said)))
                 (mapcar #'cdr
-                        (sort (mapcar (lambda (p) (cons (funcall rank p) p)) gossip-ui--people)
+                        (sort (mapcar (lambda (p) (cons (funcall rank p) p))
+                                      ;; Files go from device to device, whoever sends them.
+                                      (if (gossip-blobs--files-p) (seq-filter #'gossip-ui--human-p gossip-ui--people) gossip-ui--people))
                               (pcase-lambda (`((,a ,at ,id) . ,_) `((,b ,bt ,other) . ,_))
                                 (cond ((/= a b) (> a b)) ((/= at bt) (> at bt)) (t (string< id other))))))))
          (w (or (nth 0 space) 100.0)) (h (or (nth 1 space) 60.0))
@@ -968,19 +992,24 @@ No more of it than could be shown: it may be very long."
 
 (defun gossip-blobs--write (space)
   "Insert the page: a place for the picture if there is SPACE, or else rows."
-  (let* ((chosen (gossip-tank--chosen gossip-blobs--tank)) (at (gossip-ui--person gossip-blobs--at)))
-    (gossip-ui--draw-logo)
-    (if space
-        (insert (propertize " " 'gossip-picture t 'keymap gossip-blobs--picture-map) "\n")
-      (insert "\n")
-      (seq-doseq (b (gossip-tank--blobs gossip-blobs--tank))
-        (unless (equal (gossip-blob--id b) gossip--node-id)
-          (gossip-blobs--write-row (gossip-blob--id b)))))
-    (insert (propertize "\n" 'face 'gossip-rule-face))
-    (let ((lines (gossip-blobs--said-last gossip-blobs--lines)))
-      (mapc #'gossip-blobs--write-line lines)
-      ;; What is below stays where it is.
-      (insert (make-string (- gossip-blobs--lines (length lines)) ?\n)))
+  (gossip-ui--draw-logo)
+  (if space
+      (insert (propertize " " 'gossip-picture t 'keymap gossip-blobs--picture-map) "\n")
+    (insert "\n")
+    (seq-doseq (b (gossip-tank--blobs gossip-blobs--tank))
+      (unless (equal (gossip-blob--id b) gossip--node-id)
+        (gossip-blobs--write-row (gossip-blob--id b)))))
+  (insert (propertize "\n" 'face 'gossip-rule-face))
+  (if (gossip-blobs--files-p) (gossip-transfers--write)
+    (gossip-blobs--write-said space)))
+
+(defun gossip-blobs--write-said (space)
+  "Insert what was said last, and what can be done, with SPACE for blobs or not."
+  (let ((chosen (gossip-tank--chosen gossip-blobs--tank)) (at (gossip-ui--person gossip-blobs--at))
+        (lines (gossip-blobs--said-last gossip-blobs--lines)))
+    (mapc #'gossip-blobs--write-line lines)
+    ;; What is below stays where it is.
+    (insert (make-string (- gossip-blobs--lines (length lines)) ?\n))
     (insert "  "
             (cond (chosen (concat (propertize (concat "To " (gossip-blobs--names chosen (- (gossip-ui--width) 26))) 'face 'gossip-title-face)
                                   (gossip-ui--dim "   RET writes to them")))
@@ -989,14 +1018,18 @@ No more of it than could be shown: it may be very long."
                   (space (gossip-ui--dim "Draw a loop round those you want to write to, or choose them with ← → and SPC."))
                   (t (gossip-ui--dim "Choose those you want to write to with n, p and SPC.")))
             "\n\n  ")
-    (pcase-dolist (`(,key ,does ,command)
-                   `(("SPC" "choose" gossip-blobs-choose) ("RET" ,(if chosen "write" "open") gossip-blobs-enter)
-                     ("g" "group" gossip-blobs-group) ("l" "label" gossip-blobs-label) ("c" "colour" gossip-blobs-colour)
-                     ("a" "all" gossip-blobs-choose-all) ("q" ,(if chosen "let go" "back") gossip-blobs-quit)
-                     ("?" "more" gossip-menu)))
-      (insert-text-button (concat (propertize key 'face 'gossip-title-face) " " (gossip-ui--dim does))
-                          'face nil 'follow-link t 'skip t 'action (lambda (_) (call-interactively command)))
-      (insert "   "))))
+    (gossip-blobs--write-keys
+     `(("SPC" "choose" gossip-blobs-choose) ("RET" ,(if chosen "write" "open") gossip-blobs-enter) ("f" "files" gossip-transfers)
+       ("g" "group" gossip-blobs-group) ("l" "label" gossip-blobs-label) ("c" "colour" gossip-blobs-colour)
+       ("a" "all" gossip-blobs-choose-all) ("q" ,(if chosen "let go" "back") gossip-blobs-quit)
+       ("?" "more" gossip-menu)))))
+
+(defun gossip-blobs--write-keys (keys)
+  "Insert KEYS as buttons, each a list of the key, what it does, and the command."
+  (pcase-dolist (`(,key ,does ,command) keys)
+    (insert-text-button (concat (propertize key 'face 'gossip-title-face) " " (gossip-ui--dim does))
+                        'face nil 'follow-link t 'skip t 'action (lambda (_) (call-interactively command)))
+    (insert "   ")))
 
 (defun gossip-blobs--to-row ()
   "Move to the row of whom the keys are on."
@@ -1078,10 +1111,16 @@ No more of it than could be shown: it may be very long."
                (flash (if moving (max 0 (- 1 (/ (- now (gossip-blob--hit b)) 0.5))) 0))
                (unread (or (plist-get person :unread) 0))
                (name (concat (if chosen "✓ " "") (truncate-string-to-width (gossip-ui--called id id) (floor (+ 2 (* 2 size))) nil nil "…")))
-               (below (if (gossip-blob--agent b) (* 0.36 size) 0)))
+               (below (if (gossip-blob--agent b) (* 0.36 size) 0))
+               (fill (and (gossip-blobs--files-p) (gossip-transfers--fill id))) (level (and fill (+ y (* size (- 1 (* 2 fill))))))
+               (plain (if fill (gossip-blobs--mix inside bg 0.7) inside)))
     (concat
-     (format "<path fill='%s' stroke='%s' stroke-width='%s' d='%s'/>" inside (if chosen accent edge)
+     (format "<path fill='%s' stroke='%s' stroke-width='%s' d='%s'/>" plain (if chosen accent edge)
              (gossip-blobs--n (if chosen 0.6 0.35)) outline)
+     (when fill
+       ;; As full as what is on its way to them is there.
+       (format "<clipPath id='level%s'>%s</clipPath><path fill='%s' clip-path='url(#level%s)' d='%s'/>" (gossip-blobs--n x)
+               (gossip-blobs--svg-box (- x (* 2 size)) level (* 4 size) (* 4 size) 0 "") inside (gossip-blobs--n x) outline))
      (format "<ellipse cx='%s' cy='%s' rx='%s' ry='%s' fill='#fff' opacity='.45'/>" (gossip-blobs--n (- x (* 0.42 size)))
              (gossip-blobs--n (- y (* 0.52 size))) (gossip-blobs--n (* 0.13 size)) (gossip-blobs--n (* 0.085 size)))
      (when (gossip-blob--agent b)
@@ -1096,7 +1135,9 @@ No more of it than could be shown: it may be very long."
        (format "<path fill='#fff' opacity='%.2f' d='%s'/>" (* 0.35 flash) outline))
      (when here
        (let ((w (+ 1.0 (string-width name)))) (gossip-blobs--svg-box (- x (/ w 2)) (+ y below -0.95) w 1.9 0.4 (format "fill='%s'" accent))))
-     (gossip-blobs--svg-text x (+ y below) name (if here bg ink) t)
+     (gossip-blobs--svg-text x (+ y below) name (cond (here bg) ((and fill (> level y)) (gossip-ui--colour 'default)) (t ink)) t)
+     (when fill
+       (gossip-blobs--svg-text x (+ y 1.9) (format "%d%%" (floor (* 100 fill))) (if (> level (+ y 1.9)) (gossip-ui--colour 'default) ink)))
      (when (> unread 0)
        (let* ((s (number-to-string (min unread 99))) (w (+ 1.4 (length s))) (at (+ x (* 0.7 size))) (up (max 1.1 (- y (* 0.75 size)))))
          (concat (gossip-blobs--svg-box (- at (/ w 2)) (- up 1.0) w 2.0 1.0 (format "fill='%s'" accent))
@@ -1202,6 +1243,7 @@ No more of it than could be shown: it may be very long."
                     (gossip-blobs--n x) (gossip-blobs--n y) (gossip-blobs--n (if (> x 0) x w)) (gossip-blobs--n (if (> x 0) h y))))
         "")
       (mapconcat #'gossip-blobs--svg-area areas "")
+      (if (gossip-blobs--files-p) (gossip-transfers--svg-pieces now) "")
       (mapconcat (lambda (b) (gossip-blobs--svg-blob b now)) (gossip-tank--blobs tank) "")
       (gossip-blobs--svg-words now)
       (if (cdr gossip-blobs--loop)

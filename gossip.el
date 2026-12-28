@@ -18,7 +18,8 @@
 ;;
 ;; `M-x gossip' shows your contacts, what is new and files waiting for an
 ;; answer.  This file talks to the daemon, gossipd, and holds the commands;
-;; gossip-ui.el draws the screens, gossip-blobs.el shows everyone at once, and
+;; gossip-ui.el draws the screens, gossip-blobs.el shows everyone at once,
+;; gossip-transfers.el the files between them, and
 ;; gossip-doc.el edits buffers together.
 ;;
 ;;; Code:
@@ -422,8 +423,8 @@ folder, and you see here everything it says and hears."
     ('queue/update
      (run-hook-with-args 'gossip-queue-functions params)
      (gossip-ui--refresh))
-    ;; For `gossip-blobs', once that is there.
-    ('group/changed)
+    ;; For `gossip-blobs' and `gossip-transfers', once those are there.
+    ((or 'group/changed 'file/packing 'transfer/arriving))
     ;; transfer/update says the same, and more.
     ((or 'transfer/progress 'transfer/waiting))
     ('transfer/update (gossip--transfer-updated params))
@@ -614,10 +615,12 @@ inside the notification handler that called this."
 (defun gossip--handle-file-received (params)
   "Announce a file saved to disk (PARAMS) and refresh its files buffer."
   (mapc #'gossip-ui--reload (gossip-ui--pages params))
-  (message "gossip: saved %s to %s from %s"
+  (message "gossip: saved %s to %s from %s%s"
            (gossip-ui--line (plist-get params :name))
            (abbreviate-file-name (or (plist-get params :path) "?"))
-           (gossip-ui--line (plist-get params :from-name)))
+           (gossip-ui--line (plist-get params :from-name))
+           (pcase (length (plist-get params :left-out))
+             (0 "") (1 "; 1 thing in it was left out") (n (format "; %d things in it were left out" n))))
   (gossip--files-refresh-for (plist-get params :from)))
 
 ;;; Outgoing transfers
@@ -626,93 +629,11 @@ inside the notification handler that called this."
   "Outgoing transfers by id, as plists from the daemon.")
 
 (defun gossip--transfer-updated (transfer)
-  "Store TRANSFER and redraw the transfers buffer if it is open.
+  "Store TRANSFER and show it.
 Safe inside the notification handler: it never asks the daemon anything."
   (let ((old (gethash (plist-get transfer :id) gossip--transfers)))
     (puthash (plist-get transfer :id) (gossip-ui--transfer-updated old transfer) gossip--transfers))
-  (gossip-ui--draw-home-if-any)
-  (when-let* ((buffer (get-buffer "*gossip transfers*")))
-    (with-current-buffer buffer
-      (gossip--transfers-entries)
-      (tabulated-list-print t))))
-
-(defun gossip--transfer-progress (transfer)
-  "Return the Progress column text for TRANSFER."
-  (let* ((size (max 1 (or (plist-get transfer :size) 0)))
-         (sent (or (plist-get transfer :sent) 0))
-         (width 16)
-         (filled (/ (* width sent) size)))
-    (pcase (plist-get transfer :state)
-      ("failed" (or (plist-get transfer :error) "failed"))
-      ("waiting" "waiting for them to come online")
-      ("preparing" "reading files")
-      (_ (format "[%s%s] %3d%%  %s / %s"
-                 (make-string filled ?#) (make-string (- width filled) ?\s)
-                 (/ (* 100 sent) size)
-                 (file-size-human-readable sent)
-                 (file-size-human-readable size))))))
-
-(defun gossip--transfers-entries ()
-  "Fill `tabulated-list-entries' from `gossip--transfers', newest first."
-  (let (entries)
-    (maphash
-     (lambda (id tr)
-       (push (list id
-                   (vector (or (plist-get tr :to-name) "?")
-                           (plist-get tr :name)
-                           (propertize (plist-get tr :state)
-                                       'face (pcase (plist-get tr :state)
-                                               ("failed" 'error)
-                                               ("done" 'success)
-                                               (_ 'warning)))
-                           (format "%d" (plist-get tr :files))
-                           (gossip--transfer-progress tr)))
-             entries))
-     gossip--transfers)
-    (setq tabulated-list-entries
-          (sort entries
-                (lambda (a b)
-                  (> (plist-get (gethash (car a) gossip--transfers) :started)
-                     (plist-get (gethash (car b) gossip--transfers) :started)))))))
-
-(defun gossip-transfers-refresh ()
-  "Reload the outgoing transfer list from the daemon."
-  (interactive)
-  (clrhash gossip--transfers)
-  (seq-do (lambda (tr) (puthash (plist-get tr :id) tr gossip--transfers))
-          (gossip--request 'transfer/list))
-  (gossip--transfers-entries)
-  (tabulated-list-print t))
-
-(defun gossip-transfers-chat ()
-  "Open the chat with the recipient of the transfer at point."
-  (interactive)
-  (when-let* ((tr (gethash (tabulated-list-get-id) gossip--transfers)))
-    (gossip-chat (list :id (plist-get tr :to) :name (plist-get tr :to-name)))))
-
-(defvar gossip-transfers-mode-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "g") #'gossip-transfers-refresh)
-    (define-key map (kbd "RET") #'gossip-transfers-chat)
-    map)
-  "Keymap for `gossip-transfers-mode'.")
-
-(define-derived-mode gossip-transfers-mode tabulated-list-mode "gossip-transfers"
-  "Live list of outgoing gossip file and folder transfers."
-  (setq tabulated-list-format [("To" 14 t) ("Name" 32 t) ("State" 10 t)
-                               ("Files" 6 nil :right-align t) ("Progress" 0 nil)])
-  (tabulated-list-init-header))
-
-;;;###autoload
-(defun gossip-transfers ()
-  "Show every outgoing file and folder transfer: recipient, state, progress.
-The buffer updates live as transfers move; \\<gossip-transfers-mode-map>\\[gossip-transfers-chat] opens the recipient's chat."
-  (interactive)
-  (gossip-ensure)
-  (with-current-buffer (get-buffer-create "*gossip transfers*")
-    (gossip-transfers-mode)
-    (gossip-transfers-refresh)
-    (pop-to-buffer (current-buffer))))
+  (gossip-ui--draw-home-if-any))
 
 ;;;###autoload
 (defun gossip-file-policy ()
@@ -880,7 +801,7 @@ agent of yours that isn't running can be forgotten too, until it runs again."
     ("x" "remove" gossip-remove-contact)
     ("l" "list with presence" gossip-list-contacts)
     ("F" "browse files exchanged" gossip-files)
-    ("T" "outgoing transfers" gossip-transfers)
+    ("T" "files, sent and received" gossip-transfers)
     ("L" "give a label" gossip-label)
     ("C" "choose a colour" gossip-colour)]
    ["Talk"

@@ -428,8 +428,9 @@ What they are drawn with stays, and is only shown differently."
         (setq gossip-ui--face-timer
               (run-at-time (max 0.05 (- next now)) nil #'gossip-ui--show-faces))))))
 
-(defun gossip-ui--bar (share width)
-  "A bar WIDTH columns wide, SHARE of it full."
+(defun gossip-ui--bar (share width &optional face)
+  "A bar WIDTH columns wide, SHARE of it full, in the colour of FACE."
+  (setq face (or face 'gossip-accent-face))
   (setq share (max 0.0 (min 1.0 share)))
   (if (gossip-ui--graphic-p)
       (let ((w (* width (frame-char-width))) (h (max 4 (/ (frame-char-height) 3))))
@@ -440,10 +441,10 @@ What they are drawn with stays, and is only shown differently."
 <rect width='%d' height='%d' rx='%d' fill='%s' opacity='0.25'/>\
 <rect width='%d' height='%d' rx='%d' fill='%s'/></svg>"
                   w h w h (/ h 2) (gossip-ui--colour 'gossip-dim-face)
-                  (round (* share w)) h (/ h 2) (gossip-ui--colour 'gossip-accent-face))
+                  (round (* share w)) h (/ h 2) (gossip-ui--colour face))
           'svg t :ascent 'center :scale 1)))
     (let ((full (round (* share width))))
-      (concat (propertize (make-string full ?━) 'face 'gossip-accent-face)
+      (concat (propertize (make-string full ?━) 'face face)
               (propertize (make-string (- width full) ?─) 'face 'gossip-dim-face)))))
 
 (defun gossip-ui--button (label action &optional help)
@@ -577,6 +578,7 @@ It is looked up each time, as drawing again would take an overlay with it."
 ;;; Home
 
 (autoload 'gossip-everyone "gossip-blobs" "Show everyone at once, who talks to whom, and write to several." t)
+(autoload 'gossip-transfers "gossip-transfers" "Show the files that were sent and received, and how far each is." t)
 
 (defvar gossip-home-mode-map
   (let ((map (make-sparse-keymap)))
