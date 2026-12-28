@@ -121,6 +121,7 @@ pub struct Offer {
 
 pub struct Transfer {
     pub id: String,
+    to: String,
     pub to_name: String,
     pub name: String,
     pub size: u64,
@@ -466,7 +467,8 @@ impl App {
     /// Transfers worth a place in the side column.
     pub fn moving(&self) -> impl Iterator<Item = &Transfer> {
         let now = self.now;
-        self.transfers.iter().filter(move |t| t.active() || t.ended.is_some_and(|e| now - e < LINGER))
+        let about_to = |t: &Transfer| t.state == "waiting" && self.named(&t.to).is_some_and(|p| p.online);
+        self.transfers.iter().filter(move |t| t.active() || about_to(t) || t.ended.is_some_and(|e| now - e < LINGER))
     }
 
     /// Commands that fit what is typed so far.
@@ -1216,6 +1218,7 @@ impl App {
         let i = self.transfers.iter().position(|t| t.id == id).unwrap_or_else(|| {
             self.transfers.push(Transfer {
                 id,
+                to: s(v, "to"),
                 to_name: text::line(&s(v, "to-name")),
                 name: text::line(&s(v, "name")),
                 size: 0,

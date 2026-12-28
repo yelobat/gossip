@@ -148,6 +148,7 @@ impl Theme {
 }
 
 /// "rgb:1717/1818/1b1b" or "rgb:17/18/1b"
+#[cfg(any(unix, test))]
 fn parse_colour(s: &str) -> Option<Rgb> {
     let mut parts = s.strip_prefix("rgb:")?.split('/').map(|p| {
         let v = u32::from_str_radix(p, 16).ok()?;
@@ -158,6 +159,7 @@ fn parse_colour(s: &str) -> Option<Rgb> {
 }
 
 /// The answers to OSC 10 and 11 in `reply`.
+#[cfg(any(unix, test))]
 fn parse_reply(reply: &str) -> Option<(Rgb, Rgb)> {
     let find = |n: &str| {
         let rest = &reply[reply.find(n)? + n.len()..];

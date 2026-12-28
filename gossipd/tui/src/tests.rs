@@ -367,6 +367,11 @@ fn a_transfer_is_followed_to_its_end() {
     d.note("transfer/update", at("sending", 500));
     (0..60).for_each(|_| d.go(Event::Tick));
     d.sees("build.tar to mira");
+    // It stays in view while it is about to go on, not for days.
+    for to in ["mira", "sam"] {
+        d.note("transfer/update", json!({"id": to, "to": to, "to-name": to, "name": format!("for-{to}"), "size": 9, "sent": 0, "state": "waiting"}));
+    }
+    assert_eq!(d.app.moving().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["build.tar", "for-mira"]);
     d.sees("50%");
     d.sees("500 B of 1.0 kB, 500 B/s");
     d.note("transfer/update", at("done", 1000));
