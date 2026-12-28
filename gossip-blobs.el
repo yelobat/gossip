@@ -1014,7 +1014,8 @@ No more of it than could be shown: it may be very long."
             (cond (chosen (concat (propertize (concat "To " (gossip-blobs--names chosen (- (gossip-ui--width) 26))) 'face 'gossip-title-face)
                                   (gossip-ui--dim "   RET writes to them")))
                   (at (concat (gossip-ui--mark gossip-blobs--at) " " (propertize (gossip-ui--full-name at) 'face 'gossip-title-face) "  "
-                              (gossip-ui--dim (string-join (remove "" (list (gossip-ui--line (plist-get at :about)) (gossip-ui--how at))) ", "))))
+                              (gossip-ui--dim (string-join (append (gossip-talks--trusted (plist-get at :id))
+                                                                        (remove "" (list (gossip-ui--line (plist-get at :about)) (gossip-ui--how at)))) ", "))))
                   (space (gossip-ui--dim "Draw a loop round those you want to write to, or choose them with ← → and SPC."))
                   (t (gossip-ui--dim "Choose those you want to write to with n, p and SPC.")))
             "\n\n  ")

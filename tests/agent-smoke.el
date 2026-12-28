@@ -113,10 +113,9 @@
         (error "[human] what is this: %S" helper))
       (when (member "bot here" smoke-received)
         (error "[human] heard what was said to the helper"))
-      (with-current-buffer (gossip--chat-buffer (plist-get helper :id) "helper")
+      (with-current-buffer (gossip--chat-buffer (concat "helper|" id) "helper ⇄ ana/bot")
         (smoke-await (lambda ()
-                       (string-match-p "helper → ◆ ana/bot[^z-a]*helper here[^z-a]*ana/bot → ◆ helper[^z-a]*bot here"
-                                       (buffer-string)))
+                       (string-match-p "◆ helper [^z-a]*helper here[^z-a]*◆ ana/bot [^z-a]*bot here" (buffer-string)))
                      10 "what the helper said and heard"))
       (gossip-send (plist-get helper :id) "well done"))
     (smoke-await-body "thank you" 60)

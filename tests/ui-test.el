@@ -48,6 +48,7 @@
   (declare (indent 0))
   `(let ((ut-asked nil) (ut-live t) (gossip--connection 'fake) (gossip--node-id "me")
          (gossip-animate nil) (gossip-ui--offers nil) (gossip-ui--people nil)
+         (gossip-talks--all nil) (gossip-talks--trust nil)
          (gossip--transfers (make-hash-table :test #'equal))
          (gossip--chat-buffers (make-hash-table :test #'equal)))
      (cl-letf (((symbol-function 'jsonrpc-async-request) #'ut-async)
@@ -429,6 +430,16 @@
                                :since (- ut-now 60) :sessions 1 :sent 14 :received 12))
              (ut-agent "me/bot" :online nil :ts (- ut-now 900))))
 
+(defun ut-talks (&rest talks)
+  "Let the daemon list the conversations TALKS, each as (ID LAST . MORE)."
+  (gossip-talks--set
+   (vconcat (mapcar (lambda (talk)
+                      (let ((sides (gossip-talks--sides (car talk))))
+                        (append (cddr talk)
+                                (list :id (car talk) :as (or (car sides) "") :with (cdr sides) :with-name (cdr sides)
+                                      :last (cadr talk)))))
+                    talks))))
+
 (cl-defun ut-said (key from to body &rest more)
   (append more (list :id key :key key :from from :from-name (string-remove-prefix "me/" from)
                      :to to :to-name (string-remove-prefix "me/" to) :kind "chat" :body body :ts ut-now)))
@@ -440,14 +451,9 @@
 (ert-deftest ut-agents-and-people-are-told-apart ()
   (ut-with
     (ut-agents)
-    ;; Ours first, those that run on top; people with their agents below them.
-    (let ((at (mapcar (lambda (s) (or (string-match (regexp-quote s) (ut-text)) (ut-sees s)))
-                      '("Agents" "◆ claude" "◇ bot" "\n  People" "● mira" "● sam" "◆ sam/rev"))))
-      (should (equal at (sort (copy-sequence at) #'<))))
     (ut-sees "1 agent running, 2 of 2 people online")
     (should (= 2 (ut-times "█▜▛█")))
     (ut-sees "▃▆▆▃")
-    (ut-sees "──→ sam/rev: is it ready?")
     (ut-sees "the api · /work/api")
     (ut-agents :doing '(:state "waiting" :with "sam/rev"))
     (ut-sees "waiting for sam/rev")
@@ -462,27 +468,23 @@
 (ert-deftest ut-an-agents-conversations-can-be-followed ()
   (ut-with
     (ut-agents)
-    (ut-open "me/claude" (ut-said "a1" "me/claude" "sam/rev" "is it ready?" :delivered t))
-    (ut-sees "◆ claude → ◆ sam/rev")
+    (ut-talks (list "claude|sam/rev" (ut-said "a1" "me/claude" "sam/rev" "is it ready?")))
+    (ut-open "claude|sam/rev" (ut-said "a1" "me/claude" "sam/rev" "is it ready?" :delivered t))
+    (should (equal (buffer-name) "*gossip: claude ⇄ sam/rev*"))
+    (should (string-match-p "◆ claude ──→ ◆ sam/rev" (gossip-ui--header)))
+    (ut-sees "◆ claude  ")
     (ut-note 'msg/received :key "a2" :id "a1" :from "sam/rev" :from-name "sam/rev" :to "me/claude" :to-name "claude"
              :kind "chat" :body "nearly" :ts ut-now)
-    (ut-sees "◆ sam/rev → ◆ claude")
+    (ut-sees "◆ sam/rev  ")
     (ut-sees "nearly")
     (apply #'ut-note 'msg/sent (ut-said "a3" "me/claude" "sam/rev" "thanks"))
     (ut-sees "thanks  ”“ sending")
     (ut-note 'msg/delivered :key "a3" :msg-id "a3" :from "me/claude" :to "sam/rev")
     (ut-sees "thanks  ”“ delivered")
     (ut-misses "You")
-    (dolist (method '(msg/sent msg/received))
-      (apply #'ut-note method (ut-said "a4" "me/claude" "me/bot" "your turn")))
-    (should (= 1 (ut-times "your turn")))
-    (insert "stop that")
-    (ut-type "RET")
-    (should (equal (nth 1 (ut-take 'msg/send)) '(:to "me/claude" :kind "chat" :body "stop that")))
-    (dolist (method '(msg/sent msg/received))
-      (apply #'ut-note method (ut-said "a5" "me" "me/claude" "stop that")))
-    (ut-sees "● You → ◆ claude")
-    (ut-sees "stop that  ”“ delivered")
+    ;; What it says to anyone else is elsewhere.
+    (apply #'ut-note 'msg/sent (ut-said "a4" "me/claude" "sam" "hello, person"))
+    (ut-misses "hello, person")
     ;; None of it is in the conversation with sam.
     (ut-open "sam")
     (ut-misses "nearly")))
@@ -503,7 +505,7 @@
     (ut-note 'file/incoming :id "o1" :from "sam/rev" :from-name "sam/rev" :to "me/claude" :name "plan.txt" :size 5)
     (should (string-match-p "sam/rev sent claude a file" (gossip-ui--header)))
     (ut-type "TAB")
-    (should (equal gossip--chat-peer-id "me/claude"))
+    (should (equal gossip--chat-peer-id "claude|sam/rev"))
     (ut-type "C-c C-a")
     (should (equal (nth 1 (ut-take 'file/respond)) '(:id "o1" :accept t)))))
 
@@ -531,7 +533,7 @@
   "A contact with an older gossip gets what people write, but not agents."
   (ut-with
     (ut-people (append '(:outdated t) (ut-person "sam")) (ut-agent "me/claude"))
-    (ut-open "me/claude" (ut-said "a1" "me/claude" "sam" "hello sam" :delivered :json-false))
+    (ut-open "claude|sam" (ut-said "a1" "me/claude" "sam" "hello sam" :delivered :json-false))
     (ut-sees "hello sam  ”“ waits until sam updates gossip")
     (should-not (text-property-any (point-min) (point-max) 'gossip-turn t))
     (ut-open "sam" (ut-said "a2" "me" "sam" "from me" :delivered :json-false))
@@ -586,10 +588,12 @@
 (ert-deftest ut-a-label-is-shown-wherever-the-name-was ()
   (ut-with
     (ut-agents :label "Handbook")
-    (ut-open "me/claude" (ut-msg "1" "sam/rev" "hello") (ut-msg "2" "me/claude" "hello too"))
+    (ut-open "me/claude" (ut-msg "2" "me/claude" "hello too"))
     (should (string-match-p "Handbook (claude)" (gossip-ui--header)))
     (should (equal (buffer-name) "*gossip: Handbook*"))
     (ut-note 'file/incoming :id "f" :from "sam" :from-name "sam" :to "me/claude" :name "a.zip" :size 5)
+    (ut-open "claude|sam")
+    (should (equal (buffer-name) "*gossip: Handbook ⇄ sam*"))
     (ut-sees "For Handbook, not saved")
     (gossip)
     ;; Its own name stays in view, and finds it.
@@ -602,7 +606,8 @@
     (with-current-buffer (gethash "me/claude" gossip--chat-buffers)
       (should (equal (buffer-name) "*gossip: Docs*"))
       (should (string-match-p "Message Docs" (overlay-get gossip-ui--hint 'after-string)))
-      (ut-sees "Docs → "))
+      (ut-sees "◆ Docs  "))
+    (should (get-buffer "*gossip: Docs ⇄ sam*"))
     (ut-agents)
     (should (get-buffer "*gossip: claude*"))
     (ut-misses "Docs" gossip-ui--home-name)))

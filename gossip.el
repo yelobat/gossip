@@ -114,7 +114,9 @@ when, but not what is said."
 
 (declare-function gossip-ui--answered "gossip-ui")
 (declare-function gossip-ui--dot "gossip-ui")
-(declare-function gossip-ui--pages "gossip-ui")
+(declare-function gossip-ui--page "gossip-ui")
+(declare-function gossip-talks--fetch-trust "gossip-talks")
+(declare-function gossip-talks--which "gossip-talks")
 (declare-function gossip-ui--ours-p "gossip-ui")
 (declare-function gossip-ui--human-p "gossip-ui")
 (declare-function gossip-ui--agent-p "gossip-ui")
@@ -324,7 +326,7 @@ Whoever has a label goes by it; `:real' is then their own name."
 (defun gossip-add-agent ()
   "Copy the command that lets Claude Code sessions write from your account.
 Run it in the folder where the agent works; it goes by the name of that
-folder, and you see here everything it says and hears."
+folder, and what it says to others and hears is listed here as conversations."
   (interactive)
   (let* ((gossipd (executable-find (car gossip-daemon-command)))
          (beside (and gossipd (expand-file-name "gossip-mcp" (file-name-directory (file-truename gossipd)))))
@@ -394,7 +396,7 @@ folder, and you see here everything it says and hears."
      (gossip-ui--arrived params)
      (gossip-ui--refresh)
      (when (equal (plist-get params :kind) "file")
-       (gossip--files-refresh-for (plist-get params :to))))
+       (gossip--files-refresh-for (gossip-ui--page params))))
     ('msg/delivered
      (run-hook-with-args 'gossip-delivery-functions params)
      (gossip-ui--delivered params)
@@ -406,6 +408,7 @@ folder, and you see here everything it says and hears."
        (message "gossip: %s added %s to your contacts"
                 (gossip-ui--line agent) (gossip-ui--line (plist-get params :name)))))
     ('msg/read (gossip-ui--refresh))
+    ('trust/changed (gossip-talks--fetch-trust))
     ('file/incoming (gossip-ui--offered params))
     ('file/answered (gossip-ui--answered (plist-get params :id)))
     ('file/declined
@@ -429,7 +432,7 @@ folder, and you see here everything it says and hears."
     ((or 'transfer/progress 'transfer/waiting))
     ('transfer/update (gossip--transfer-updated params))
     ('transfer/failed
-     (mapc #'gossip-ui--reload (gossip-ui--pages params))
+     (gossip-ui--reload (gossip-ui--page params))
      (gossip-ui--refresh)
      (message "gossip: could not send %s: %s"
               (gossip-ui--line (plist-get params :name))
@@ -452,7 +455,7 @@ What your agents hear is shown with them, and otherwise left to them."
      ((member kind '("chat" "file" "file-declined" "doc-invite"))
       (gossip-ui--arrived msg)
       (gossip-ui--refresh)
-      (unless (or (not yours) (seq-some #'gossip-ui--shown-chat-p (gossip-ui--pages msg)))
+      (unless (or (not yours) (gossip-ui--shown-chat-p (gossip-ui--page msg)))
         (message "gossip: %s: %s" (gossip-ui--called (plist-get msg :from) (plist-get msg :from-name))
                  (gossip-ui--said kind (plist-get msg :body)))))
      ((not yours))
@@ -554,8 +557,9 @@ They go as a single transfer; see `gossip-send-file'."
   "Contact plist (:id :name) whose files this Dired buffer lists.")
 
 (defun gossip--files-paths (contact)
-  "Return on-disk paths of files exchanged with CONTACT, newest first."
-  (let ((files (gossip--request 'file/list (list :peer-id (plist-get contact :id)))))
+  "Return on-disk paths of files exchanged with CONTACT, newest first.
+In a conversation of an agent of ours, those are the agent's."
+  (let ((files (gossip--request 'file/list (gossip-talks--which (plist-get contact :id)))))
     (nreverse
      (seq-filter #'file-exists-p
                  (seq-mapcat (lambda (f) (append (plist-get f :paths) nil))
@@ -601,7 +605,7 @@ In a chat buffer the contact defaults to the one being chatted with."
     (pop-to-buffer buffer)))
 
 (defun gossip--files-refresh-for (peer-id)
-  "Revert the gossip files Dired buffer for PEER-ID if one is open.
+  "Revert the gossip files Dired buffer for the conversation PEER-ID, if open.
 Deferred: reverting asks the daemon synchronously, which must not happen
 inside the notification handler that called this."
   (run-at-time
@@ -614,14 +618,14 @@ inside the notification handler that called this."
 
 (defun gossip--handle-file-received (params)
   "Announce a file saved to disk (PARAMS) and refresh its files buffer."
-  (mapc #'gossip-ui--reload (gossip-ui--pages params))
+  (gossip-ui--reload (gossip-ui--page params))
   (message "gossip: saved %s to %s from %s%s"
            (gossip-ui--line (plist-get params :name))
            (abbreviate-file-name (or (plist-get params :path) "?"))
            (gossip-ui--line (plist-get params :from-name))
            (pcase (length (plist-get params :left-out))
              (0 "") (1 "; 1 thing in it was left out") (n (format "; %d things in it were left out" n))))
-  (gossip--files-refresh-for (plist-get params :from)))
+  (gossip--files-refresh-for (gossip-ui--page params)))
 
 ;;; Outgoing transfers
 
@@ -803,15 +807,18 @@ agent of yours that isn't running can be forgotten too, until it runs again."
     ("F" "browse files exchanged" gossip-files)
     ("T" "files, sent and received" gossip-transfers)
     ("L" "give a label" gossip-label)
-    ("C" "choose a colour" gossip-colour)]
+    ("C" "choose a colour" gossip-colour)
+    ("w" "who may give an agent work" gossip-trust)]
    ["Talk"
     ("h" "home" gossip)
     ("e" "everyone at once" gossip-everyone)
     ("c" "chat" gossip-chat)
+    ("y" "copy code or a link" gossip-copy-code)
     ("r" "send region" gossip-send-region)
     ("f" "send file or folder" gossip-send-file)]])
 
 (provide 'gossip)
 ;; After `provide', as it needs this file in turn.
 (require 'gossip-ui)
+(require 'gossip-talks)
 ;;; gossip.el ends here

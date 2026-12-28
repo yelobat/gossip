@@ -14,6 +14,7 @@
 ;;; Code:
 
 (require 'gossip)
+(require 'gossip-rich)
 (require 'button)
 (require 'color)
 (require 'hl-line)
@@ -26,6 +27,24 @@ Everything that motion says is there without it, too."
 (defcustom gossip-mode-line-unread t
   "Whether the mode line says how much is new."
   :group 'gossip :type 'boolean)
+
+(declare-function gossip-talks--agent-called "gossip-talks")
+(declare-function gossip-talks--aim "gossip-talks")
+(declare-function gossip-talks--draw "gossip-talks")
+(declare-function gossip-talks--entries "gossip-talks")
+(declare-function gossip-talks--faces "gossip-talks")
+(declare-function gossip-talks--fetch "gossip-talks")
+(declare-function gossip-talks--header "gossip-talks")
+(declare-function gossip-talks--both-ours-p "gossip-talks")
+(declare-function gossip-talks--overheard "gossip-talks")
+(declare-function gossip-talks--started "gossip-talks")
+(declare-function gossip-talks--title "gossip-talks")
+(declare-function gossip-talks--trusted "gossip-talks")
+(declare-function gossip-talks--which "gossip-talks")
+(declare-function gossip-talks--writes-to "gossip-talks")
+(declare-function gossip-talks-turn "gossip-talks")
+(declare-function gossip-trust "gossip-talks")
+(defvar gossip-talks--sections)
 
 (defface gossip-accent-face
   '((((background dark)) :foreground "#ff583d")
@@ -73,7 +92,7 @@ Everything that motion says is there without it, too."
 (defvar gossip-ui--turn-timer nil)
 (defvar gossip-ui--face-timer nil)
 (defvar gossip-ui--moved nil "Alist of ids to when they were last seen to come or go.")
-(defvar gossip-ui--spoke nil "Alist of our agents to when they last said or heard something.")
+(defvar gossip-ui--spoke nil "Alist of ids of conversations to when something was last said there.")
 
 (defvar gossip-ui-refresh-functions nil
   "Functions called without arguments when it is time to ask what changed.")
@@ -96,13 +115,17 @@ Everything that motion says is there without it, too."
 (defvar-local gossip-ui--hint nil "Overlay shown while nothing is written.")
 (defvar-local gossip-ui--watched nil "Whether the user was looking just now.")
 (defvar-local gossip-ui--fresh nil "Key of the first message below the New line.")
+(defvar-local gossip-ui--copied 0 "Which piece of code was copied last, from the newest back.")
 
 ;;; Words
 
 (defun gossip-ui--text (s)
-  "S without control characters and those that reorder what follows."
+  "S without control characters and those that reorder what follows.
+Letters that only a program can read, such as an agent, are seen to be there."
   (replace-regexp-in-string
-   "[\0-\10\13-\37\177\u0080-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]" "" (or s "")))
+   "[\U000e0000-\U000e007f]" "\ufffd"
+   (replace-regexp-in-string
+    "[\0-\10\13-\37\177\u0080-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]" "" (or s ""))))
 
 (defun gossip-ui--line (s)
   "S as one line: contacts choose their names, and those of files."
@@ -139,11 +162,12 @@ Everything that motion says is there without it, too."
 
 (defun gossip-ui--said (kind body)
   "What a message of KIND with BODY says, on one line."
-  (if (equal kind "doc-invite")
-      (format "shared a document: %s"
-              (gossip-ui--line (ignore-errors
-                                 (plist-get (json-parse-string body :object-type 'plist) :name))))
-    (gossip-ui--line body)))
+  (pcase kind
+    ("doc-invite" (format "shared a document: %s"
+                          (gossip-ui--line (ignore-errors
+                                             (plist-get (json-parse-string body :object-type 'plist) :name)))))
+    ((or 'nil "chat") (gossip-ui--line (gossip-rich-plain (or body ""))))
+    (_ (gossip-ui--line body))))
 
 (defun gossip-ui--true (v)
   "Whether V is a JSON true."
@@ -209,12 +233,19 @@ Who is gone has only the NAME that came with what they said."
   "What tells MSG from all others; its id is only a number."
   (or (plist-get msg :key) (format "%s:%s" (gossip-ui--from msg) (plist-get msg :id))))
 
-(defun gossip-ui--pages (msg)
-  "The conversations that MSG, a file or a transfer belongs to.
-Those are of each agent of ours that takes part, or else with the contact."
-  (let* ((ends (list (gossip-ui--from msg) (gossip-ui--to msg)))
-         (agents (seq-filter (lambda (id) (and (string-search "/" id) (gossip-ui--ours-p id))) ends)))
-    (or agents (seq-take (seq-remove #'gossip-ui--ours-p ends) 1))))
+(defun gossip-ui--conversation (one two)
+  "The conversation that has what goes between the addresses ONE and TWO.
+Two agents of ours are named in order."
+  (pcase-let* ((`(,ours ,with) (if (gossip-ui--ours-p one) (list one two) (list two one)))
+               (agent (cadr (split-string ours "/"))) (other (cadr (split-string with "/"))))
+    (cond ((null agent) with)
+          ((equal with gossip--node-id) ours)
+          ((and (gossip-ui--ours-p with) (string< other agent)) (concat other "|" ours))
+          (t (concat agent "|" with)))))
+
+(defun gossip-ui--page (msg)
+  "The conversation that MSG, a file or a transfer belongs to."
+  (gossip-ui--conversation (gossip-ui--from msg) (gossip-ui--to msg)))
 
 (defun gossip-ui--waiting (person)
   "What the agent PERSON is listening for, or nil."
@@ -372,27 +403,16 @@ Terminals don't tell theirs: those count as black and white."
 The latter is nil if that is until something happens."
   (let* ((id (plist-get person :id))
          (moved (- now (alist-get id gossip-ui--moved 0 nil #'equal)))
-         (spoke (- now (alist-get id gossip-ui--spoke 0 nil #'equal)))
          (every (+ 4 (/ (mod (string-to-number (substring (md5 (or id "")) 0 4) 16) 30) 10.0))))
     (cond ((not (gossip-ui--true (plist-get person :online))) '(closed))
           ((or (not gossip-animate) (gossip-ui--human-p person)) '(open))
           ((< -1 moved 0.35) (cons 'closed (+ now 0.35)))
-          ;; Its arrow moves.
-          ((< -1 spoke 8) (cons 'open (+ now 0.16)))
           ((gossip-ui--waiting person)
            (let ((step (floor now 0.9)))
              (cons (nth (mod step 4) '(left open right open)) (* 0.9 (1+ step)))))
           ;; Each blinks now and then, in its own time.
           ((< (mod now every) 0.15) (cons 'closed (+ now 0.15)))
           (t (cons 'open (* every (1+ (floor now every))))))))
-
-(defun gossip-ui--way (person last)
-  "Which way LAST went, to or from our agent PERSON, and who was at the other end."
-  (let* ((out (equal (gossip-ui--from last) (plist-get person :id)))
-         (other (if out (gossip-ui--to last) (gossip-ui--from last))))
-    (concat (propertize (if out "──→" "←──") 'face 'gossip-dim-face 'gossip-way (if out 'out 'in))
-            (gossip-ui--dim (format " %s: " (if (equal other gossip--node-id) "you"
-                                              (gossip-ui--called other (plist-get last (if out :to-name :from-name)))))))))
 
 (defun gossip-ui--show-faces ()
   "Move the faces of agents on the home screen; come back when they change.
@@ -406,10 +426,12 @@ What they are drawn with stays, and is only shown differently."
     (let ((now (float-time)) next)
       (with-current-buffer buffer
         (with-silent-modifications
-          (dolist (person (seq-filter #'gossip-ui--agent-p gossip-ui--people))
-            (when-let* ((region (gossip-ui--region-of (plist-get person :id))))
+          (pcase-dolist (`(,id . ,person) (append (mapcar (lambda (p) (cons (plist-get p :id) p))
+                                                          (seq-filter #'gossip-ui--agent-p gossip-ui--people))
+                                                  (gossip-talks--faces)))
+            (when-let* ((region (gossip-ui--region-of id)))
               (let* ((face (gossip-ui--face person now))
-                     (spoke (- now (alist-get (plist-get person :id) gossip-ui--spoke 0 nil #'equal)))
+                     (spoke (- now (alist-get id gossip-ui--spoke 0 nil #'equal)))
                      (pos (car region)))
                 (when (cdr face)
                   (setq next (min (cdr face) (or next (cdr face)))))
@@ -420,6 +442,8 @@ What they are drawn with stays, and is only shown differently."
                     (setq pos (+ pos 4))))
                 (when-let* ((way (text-property-not-all (car region) (cdr region) 'gossip-way nil)))
                   (let ((lit (and (< -1 spoke 8) (mod (floor (* 6 (max 0 spoke))) 5))))
+                    (when lit
+                      (setq next (min (+ now 0.16) (or next (+ now 0.16)))))
                     (dotimes (i 3)
                       (let ((along (if (eq (get-text-property way 'gossip-way) 'out) i (- 2 i))))
                         (put-text-property (+ way i) (+ way i 1) 'face
@@ -600,6 +624,8 @@ It is looked up each time, as drawing again would take an overlay with it."
     (define-key map (kbd "e") #'gossip-everyone)
     (define-key map (kbd "l") #'gossip-label)
     (define-key map (kbd "c") #'gossip-colour)
+    (define-key map (kbd "w") #'gossip-trust)
+    (define-key map (kbd "C-c C-t") #'gossip-trust)
     (define-key map (kbd "s") #'gossip-status)
     (define-key map (kbd "g") #'gossip-home-refresh)
     (define-key map (kbd "?") #'gossip-menu)
@@ -655,15 +681,13 @@ It is looked up each time, as drawing again would take an overlay with it."
     (dolist (offer gossip-ui--offers)
       (unless (eq offer (car gossip-ui--offers)) (insert "\n"))
       (gossip-ui--draw-offer offer "  " t)))
-  (dolist (section (list (cons "Agents" (seq-filter #'gossip-ui--own-p gossip-ui--people))
-                         (cons "People" (seq-remove #'gossip-ui--own-p gossip-ui--people))))
-    (when (cdr section)
-      (gossip-ui--heading (car section))
-      (dolist (person (cdr section))
-        ;; Pictures have room around them, letters don't.
-        (unless (or (gossip-ui--graphic-p) (eq person (cadr section)))
-          (insert "\n"))
-        (gossip-ui--draw-person person))))
+  (let (before)
+    (pcase-dolist (`(,section ,person ,talk) (gossip-talks--entries))
+      (cond ((not (eq section before)) (gossip-ui--heading (aref gossip-talks--sections section)))
+            ;; Pictures have room around them, letters don't.
+            ((not (gossip-ui--graphic-p)) (insert "\n")))
+      (setq before section)
+      (if talk (gossip-talks--draw talk) (gossip-ui--draw-person person))))
   (when-let* ((moving (gossip-ui--moving)))
     (gossip-ui--heading "Sending")
     (mapc #'gossip-ui--draw-transfer moving))
@@ -743,9 +767,7 @@ It is looked up each time, as drawing again would take an overlay with it."
               (propertize (format "%d not delivered yet" undelivered) 'face 'gossip-warn-face))
              ((and agent (gossip-ui--waiting person)))
              (last
-              (let ((before (cond ((gossip-ui--own-p person) (gossip-ui--way person last))
-                                  ((gossip-ui--true (plist-get last :mine)) (gossip-ui--dim "You: "))
-                                  (t ""))))
+              (let ((before (if (gossip-ui--true (plist-get last :mine)) (gossip-ui--dim "You: ") "")))
                 (concat before
                         (propertize (funcall cut (gossip-ui--said (plist-get last :kind) (plist-get last :body))
                                              (- room (string-width before) 5))
@@ -786,10 +808,6 @@ It is looked up each time, as drawing again would take an overlay with it."
   "What the agent with the address ID is called, or nil for a person."
   (when-let* ((name (cadr (split-string id "/"))))
     (gossip-ui--called id name)))
-
-(defun gossip-ui--page (offer)
-  "The conversation that the file OFFER is shown in."
-  (car (gossip-ui--pages offer)))
 
 (defun gossip-ui--moving ()
   "Transfers under way or about to be, and those that ended moments ago."
@@ -836,7 +854,7 @@ It is looked up each time, as drawing again would take an overlay with it."
       (setq new (plist-put new :ended (or (plist-get old :ended) (float-time))))
       (unless (plist-get old :ended)
         (run-at-time 10.5 nil #'gossip-ui--draw-home-if-any)
-        (mapc #'gossip-ui--reload (gossip-ui--pages new))))
+        (gossip-ui--reload (gossip-ui--page new))))
     new))
 
 (defun gossip-ui--here ()
@@ -849,9 +867,12 @@ It is looked up each time, as drawing again would take an overlay with it."
   (interactive)
   (cond ((button-at (point)) (push-button))
         ;; A document: its row has the one button.
+        ((get-text-property (point) 'gossip-talk)
+         (gossip-ui--open (get-text-property (point) 'gossip-talk)))
         ((and (get-text-property (point) 'gossip-id) (not (get-text-property (point) 'gossip-person)))
          (push-button (next-button (point))))
-        (t (gossip-ui--open (plist-get (gossip-ui--here) :id)))))
+        ;; An offer to an agent leads to that agent's conversation.
+        (t (gossip-ui--open (or (get-text-property (point) 'gossip-person) (plist-get (gossip-ui--here) :id))))))
 
 (defun gossip-ui--items ()
   "Where each person, offer and document starts."
@@ -968,7 +989,9 @@ Anything else gives them back the colour they had by themselves."
     (define-key map (kbd "C-j") #'newline)
     (define-key map (kbd "M-RET") #'newline)
     (define-key map (kbd "S-<return>") #'newline)
-    (define-key map (kbd "TAB") #'gossip-next-new)
+    (define-key map (kbd "TAB") #'gossip-talks-turn)
+    (define-key map (kbd "C-c C-t") #'gossip-trust)
+    (define-key map (kbd "C-c C-w") #'gossip-copy-code)
     (define-key map (kbd "C-c C-a") #'gossip-save-offer)
     (define-key map (kbd "C-c C-o") #'gossip-save-offer-elsewhere)
     (define-key map (kbd "C-c C-d") #'gossip-decline-offer)
@@ -988,6 +1011,10 @@ Anything else gives them back the colour they had by themselves."
   (setq-local truncate-lines nil)
   (setq-local fringe-indicator-alist '((continuation nil nil)))
   (setq header-line-format '((:eval (gossip-ui--header))))
+  ;; What is copied is the text as it was written, and nothing but text.
+  (setq-local filter-buffer-substring-function
+              (lambda (beg end &optional delete)
+                (substring-no-properties (buffer-substring--filter beg end delete))))
   (add-hook 'after-change-functions #'gossip-ui--show-hint nil t)
   (add-hook 'pre-command-hook #'gossip-ui--write-at-the-end nil t))
 
@@ -1022,12 +1049,21 @@ One that is still being loaded is left alone unless EVEN-NEW."
     (with-current-buffer buffer
       (setq gossip-ui--loading (1+ gossip-ui--loading)))
     (gossip-ui--ask
-     'msg/history (list :peer-id id :limit (buffer-local-value 'gossip-ui--limit buffer))
+     'msg/history (append (gossip-talks--which id) (list :limit (buffer-local-value 'gossip-ui--limit buffer)))
      (lambda (messages)
        (when (buffer-live-p buffer)
          (with-current-buffer buffer
-           (setq gossip-ui--messages (seq-filter #'gossip-ui--shown-p messages)
-                 gossip-ui--loaded t)
+           (unless gossip-ui--loaded
+             (let ((gossip-ui--messages (append messages nil))) (gossip-talks--aim)))
+           (let ((notes (seq-filter (lambda (m) (equal (plist-get m :kind) "note")) gossip-ui--messages)))
+             (setq gossip-ui--messages (seq-filter #'gossip-ui--shown-p messages)
+                   gossip-ui--loaded t)
+             ;; Only we know of these, and when.
+             (dolist (note notes)
+               (let ((after (cl-position-if (lambda (m) (> (gossip-ui--ts m) (gossip-ui--ts note))) gossip-ui--messages)))
+                 (setq gossip-ui--messages
+                       (append (seq-take gossip-ui--messages (or after (length gossip-ui--messages))) (list note)
+                               (and after (seq-drop gossip-ui--messages after)))))))
            ;; What came since we asked may be missing from the answer.
            (setq gossip-ui--messages
                  (append gossip-ui--messages
@@ -1040,7 +1076,7 @@ One that is still being loaded is left alone unless EVEN-NEW."
          (with-current-buffer buffer (gossip-ui--loading-ended)))
        (message "gossip: %s" (plist-get err :message))))
     (gossip-ui--ask
-     'file/list (list :peer-id id)
+     'file/list (gossip-talks--which id)
      (lambda (files)
        (when (buffer-live-p buffer)
          (with-current-buffer buffer
@@ -1068,21 +1104,27 @@ One that is still being loaded is left alone unless EVEN-NEW."
 
 (defun gossip-ui--header ()
   "The header line of a conversation."
-  (let ((person (gossip-ui--person gossip--chat-peer-id)))
+  (let ((person (gossip-ui--person gossip--chat-peer-id)) (talk (gossip-talks--overheard)))
     ;; A % in here would be read as a mode line construct.
     (replace-regexp-in-string
      "%" "%%"
-     (concat " " (gossip-ui--mark gossip--chat-peer-id) " "
-             (propertize (if person (gossip-ui--full-name person) (gossip-ui--line gossip--chat-peer-name))
-                         'face 'gossip-peer-face)
+     (concat " "
+             (if talk (gossip-talks--header talk)
+               (concat (gossip-ui--mark gossip--chat-peer-id) " "
+                       (propertize (if person (gossip-ui--full-name person) (gossip-ui--line gossip--chat-peer-name))
+                                   'face 'gossip-peer-face)))
              "   "
+             (unless talk
+               (mapconcat (lambda (s) (concat (propertize s 'face 'gossip-accent-face) (gossip-ui--dim " · ")))
+                          (gossip-talks--trusted gossip--chat-peer-id) ""))
              (cond ((not (gossip--live-p))
                     (propertize "not connected" 'face 'gossip-warn-face))
                    (person (concat (gossip-ui--dot person) " " (gossip-ui--dim (gossip-ui--how person)))))
              (when (gossip-ui--agent-p person)
                (gossip-ui--dim (concat "   " (gossip-ui--metadata person))))
              (when-let* ((new (gossip-ui--elsewhere)))
-               (gossip-ui--right (propertize (concat new "  TAB ") 'face 'gossip-accent-face)))))))
+               (gossip-ui--right (propertize (concat new (if (and talk (gossip-talks--both-ours-p talk)) " " "  TAB "))
+                                            'face 'gossip-accent-face)))))))
 
 (defun gossip-ui--metadata (person)
   "What tells the agent PERSON from others."
@@ -1118,25 +1160,31 @@ One that is still being loaded is left alone unless EVEN-NEW."
   "Insert the conversation, up to the line being written."
   (let ((start (point))
         (sent (seq-find #'gossip-ui--sent-p (reverse gossip-ui--messages)))
-        (own (gossip-ui--ours-p gossip--chat-peer-id))
-        before)
+        (talk (gossip-talks--overheard))
+        before day)
     (cond ((not gossip-ui--loaded) (insert (gossip-ui--dim "Loading…") "\n"))
           ((>= (length gossip-ui--messages) gossip-ui--limit)
            (gossip-ui--button "Show earlier messages" #'gossip-ui--earlier)
            (insert "\n"))
-          (t (insert (gossip-ui--dim (format (cond ((and own gossip-ui--messages) "The first that %s said or heard")
-                                                   (own "%s has said and heard nothing yet.")
+          (t (insert (gossip-ui--dim (format (cond ((and talk gossip-ui--messages) "The beginning of %s")
+                                                   (talk "Nothing said yet: %s")
                                                    (gossip-ui--messages "The beginning of your conversation with %s")
                                                    (t "Say hello to %s."))
                                              (gossip-ui--line gossip--chat-peer-name)))
                      "\n")))
     (seq-doseq (msg gossip-ui--messages)
-      (gossip-ui--draw-message msg before (eq msg sent))
-      (setq before msg))
+      (gossip-ui--draw-message msg before day (eq msg sent))
+      (setq before msg)
+      ;; A line about trust says no day, so that has yet to be said.
+      (unless (equal (plist-get msg :kind) "note") (setq day msg)))
     (when-let* ((offer (gossip-ui--offer)))
       (insert "\n")
       (gossip-ui--draw-offer offer "  " nil))
     (insert (propertize "\n" 'face 'gossip-rule-face)
+            ;; Not one of the two who can be seen talking, perhaps: say who.
+            (if-let* ((to (and talk (gossip-talks--writes-to))))
+                (propertize (format "To %s " (gossip-ui--name to)) 'face 'gossip-title-face)
+              "")
             (propertize "› " 'face 'gossip-accent-face))
     (add-text-properties start (point)
                          '(read-only t front-sticky (read-only) rear-nonsticky t field gossip))
@@ -1152,16 +1200,55 @@ One that is still being loaded is left alone unless EVEN-NEW."
 
 (defun gossip-ui--who (id name)
   "Whoever has the address ID and NAME, as shown above what they say."
-  (concat (when (string-search "/" gossip--chat-peer-id)
+  (concat (when (string-match-p "[/|]" gossip--chat-peer-id)
             (concat (gossip-ui--mark id) " "))
           (cond ((equal id gossip--node-id) (propertize "You" 'face 'gossip-self-face))
-                ((string-search "/" gossip--chat-peer-id)
+                ((string-match-p "[/|]" gossip--chat-peer-id)
                  (propertize (gossip-ui--called id (or name gossip--chat-peer-name))
                              'face (list :foreground (gossip-ui--tint id) :weight 'bold)))
                 (t (propertize (gossip-ui--line gossip--chat-peer-name) 'face 'gossip-peer-face)))))
 
-(defun gossip-ui--draw-message (msg before newest)
-  "Insert MSG, which follows BEFORE; NEWEST if it is the last one sent."
+(defun gossip-ui--rich (msg)
+  "What MSG says, formatted the first time it is shown."
+  (or (plist-get msg :rich)
+      (let ((text (gossip-rich (gossip-ui--text (plist-get msg :body)))))
+        (plist-put msg :rich text)
+        text)))
+
+(defun gossip-ui--put-missing (start end property value)
+  "Give what is between START and END the PROPERTY VALUE, where it has none."
+  (while (< start end)
+    (let ((next (next-single-property-change start property nil end)))
+      (unless (get-text-property start property)
+        (put-text-property start next property value))
+      (setq start next))))
+
+(defun gossip-copy-code ()
+  "Copy the code or link at point, or else the newest; again, the one before."
+  (interactive nil gossip-chat-mode)
+  (let* ((here (get-text-property (point) 'gossip-copy))
+         (all (if here (list here)
+                (cl-loop for msg in (reverse gossip-ui--messages)
+                         when (equal (or (plist-get msg :kind) "chat") "chat")
+                         append (gossip-rich-copies (gossip-ui--rich msg)))))
+         (what (nth (setq gossip-ui--copied
+                          (if (and all (eq last-command 'gossip-copy-code)) (mod (1+ gossip-ui--copied) (length all)) 0))
+                    all)))
+    (unless what (user-error "There is no code or link to copy here"))
+    (kill-new what)
+    (message "Copied: %s" (truncate-string-to-width (gossip-ui--line what) 60 nil nil t))))
+
+(defun gossip-ui--draw-message (msg before day newest)
+  "Insert MSG, which follows BEFORE; NEWEST if it is the last one sent.
+DAY is the last message before it that somebody wrote."
+  (if (equal (plist-get msg :kind) "note")
+      (insert "\n" (propertize (format "── %s  %s ──" (format-time-string "%H:%M" (gossip-ui--ts msg)) (plist-get msg :body))
+                               'face 'gossip-accent-face 'gossip-id (gossip-ui--key msg))
+              "\n")
+    (gossip-ui--draw-said msg before day newest)))
+
+(defun gossip-ui--draw-said (msg before day newest)
+  "Insert MSG, which somebody wrote.  For BEFORE, DAY and NEWEST see above."
   (let* ((start (point))
          (id (gossip-ui--key msg))
          (ts (gossip-ui--ts msg))
@@ -1169,7 +1256,7 @@ One that is still being loaded is left alone unless EVEN-NEW."
          (from (gossip-ui--from msg))
          (to (gossip-ui--to msg))
          (kind (or (plist-get msg :kind) "chat"))
-         (new-day (not (and before (gossip-ui--same-day-p (gossip-ui--ts before) ts))))
+         (new-day (not (and day (gossip-ui--same-day-p (gossip-ui--ts day) ts))))
          (fresh (equal id gossip-ui--fresh)))
     (when new-day
       (insert "\n" (gossip-ui--dim (concat "── " (gossip-ui--day ts) " ──")) "\n"))
@@ -1181,14 +1268,10 @@ One that is still being loaded is left alone unless EVEN-NEW."
       (insert "\n")
       (setq start (point))
       (insert (gossip-ui--who from (plist-get msg :from-name))
-              ;; An agent talks to many: say to whom each time.
-              (if (gossip-ui--ours-p gossip--chat-peer-id)
-                  (concat (gossip-ui--dim " → ") (gossip-ui--who to (plist-get msg :to-name)))
-                "")
               "  " (gossip-ui--dim (format-time-string "%H:%M" ts)) "\n"))
     (let ((body (point)))
       (pcase kind
-        ("chat" (insert (gossip-ui--text (plist-get msg :body))))
+        ("chat" (insert (gossip-ui--rich msg)))
         ("file" (insert (if sent (propertize "↑ " 'face 'gossip-accent-face)
                           (propertize "↓ " 'face 'gossip-online-face))
                         (propertize (gossip-ui--line (plist-get msg :body)) 'face 'gossip-title-face)))
@@ -1203,7 +1286,8 @@ One that is still being loaded is left alone unless EVEN-NEW."
         (insert-text-button (gossip-ui--line (abbreviate-file-name path))
                             'action (lambda (_) (find-file path)) 'follow-link t))
       (insert "\n")
-      (add-text-properties body (point) '(line-prefix "  " wrap-prefix "  ")))
+      (gossip-ui--put-missing body (point) 'line-prefix "  ")
+      (gossip-ui--put-missing body (point) 'wrap-prefix "  "))
     (put-text-property start (point) 'gossip-id id)))
 
 (defun gossip-ui--draw-marks (msg newest)
@@ -1272,7 +1356,8 @@ One mark: on its way.  Both: they have it."
     (move-overlay gossip-ui--hint (point-max) (point-max))
     (overlay-put gossip-ui--hint 'after-string
                  (when (= gossip-ui--input (point-max))
-                   (let ((hint (gossip-ui--dim (format "Message %s" (gossip-ui--line gossip--chat-peer-name)))))
+                   (let ((hint (gossip-ui--dim (format "Message %s" (gossip-ui--line (or (plist-get (gossip-talks--writes-to) :name)
+                                                                                               gossip--chat-peer-name))))))
                      ;; Or the cursor would come after it.
                      (put-text-property 0 1 'cursor t hint)
                      hint)))))
@@ -1285,17 +1370,23 @@ One mark: on its way.  Both: they have it."
 (defun gossip-chat-send ()
   "Send what is written, or press the button at point."
   (interactive nil gossip-chat-mode)
-  (let ((body (string-trim-right (gossip-ui--draft))) (id gossip--chat-peer-id) (buffer (current-buffer)))
+  (let ((body (string-trim-right (gossip-ui--draft))) (to (gossip-talks--writes-to)) (buffer (current-buffer)))
     (cond
      ((button-at (point)) (push-button))
      ((< (point) gossip-ui--input) (goto-char (point-max)))
      ((string-blank-p body) (message "Nothing written yet"))
      (t
       (gossip-ensure)
+      (when (and (null to) (gossip-talks--overheard))
+        (user-error "%s is gone" (gossip-ui--line gossip--chat-peer-name)))
       (delete-region gossip-ui--input (point-max))
       (setq gossip-ui--back "")
+      (when (gossip-talks--overheard)
+        ;; The answer will be in the conversation with them.
+        (gossip-ui--open (plist-get to :id))
+        (setq buffer (current-buffer)))
       (gossip-ui--ask
-       'msg/send (list :to id :kind "chat" :body body) #'ignore
+       'msg/send (list :to gossip--chat-peer-id :kind "chat" :body body) #'ignore
        (lambda (err)
          (when (buffer-live-p buffer)
            (with-current-buffer buffer
@@ -1321,7 +1412,9 @@ It goes after any that came back earlier."
 
 (defun gossip-chat-send-file (files)
   "Send FILES, a file or folder, to whom this conversation is with."
-  (interactive (list (unless (gossip-ui--ours-p gossip--chat-peer-id)
+  (interactive (list (unless (or (gossip-ui--ours-p gossip--chat-peer-id)
+                                 (and (gossip-talks--overheard)
+                                      (user-error "Open the conversation with whom you want to send it")))
                        (read-file-name (format "Send %s: " gossip--chat-peer-name) nil nil t)))
                gossip-chat-mode)
   (gossip-send-file files (list :id gossip--chat-peer-id :name gossip--chat-peer-name)))
@@ -1335,7 +1428,10 @@ It goes after any that came back earlier."
 (defun gossip-ui--open (id)
   "Show the conversation with the contact with ID."
   (pop-to-buffer-same-window
-   (gossip--chat-buffer id (or (plist-get (gossip-ui--person id) :name) id)))
+   (gossip--chat-buffer id (or (gossip-talks--title id) id)))
+  (when (string-search "|" id)
+    (gossip-talks--aim)
+    (gossip-ui--draw-again))
   (goto-char (point-max))
   (gossip-ui--show-end (selected-window))
   (gossip-ui--settle))
@@ -1418,6 +1514,7 @@ See `gossip-ui--answer'."
   "Ask who is there and what is new."
   (setq gossip-ui--refresh-timer nil)
   (gossip-ui--ask 'contact/list nil #'gossip-ui--set-people)
+  (gossip-talks--fetch)
   (run-hooks 'gossip-ui-refresh-functions))
 
 (defun gossip-ui--sorted (people)
@@ -1445,21 +1542,18 @@ below them.  Otherwise whoever wrote last comes first."
     (when known
       (dolist (p gossip-ui--people)
         (let* ((id (plist-get p :id))
-               (was (seq-find (lambda (o) (equal (plist-get o :id) id)) known))
-               (said (lambda (o) (plist-get (plist-get o :last) :ts))))
+               (was (seq-find (lambda (o) (equal (plist-get o :id) id)) known)))
           (when (and (gossip-ui--true (plist-get p :online))
                      (not (gossip-ui--true (plist-get was :online))))
             (setf (alist-get id gossip-ui--moved nil nil #'equal) now)
-            (gossip-ui--glow id))
-          (when (and (gossip-ui--own-p p) (not (equal (funcall said p) (funcall said was))))
-            (setf (alist-get id gossip-ui--spoke nil nil #'equal) now))))))
+            (gossip-ui--glow id))))))
   (gossip-ui--draw-everything)
   (gossip-ui--settle))
 
 (defun gossip-ui--rename (id buffer)
   "Name BUFFER, the conversation with ID, after what they are called now."
   (when-let* (((buffer-live-p buffer))
-              (name (plist-get (gossip-ui--person id) :name)))
+              (name (gossip-talks--title id)))
     (with-current-buffer buffer
       (unless (equal name gossip--chat-peer-name)
         (setq gossip--chat-peer-name name)
@@ -1509,19 +1603,18 @@ below them.  Otherwise whoever wrote last comes first."
   (when (timerp gossip-ui--face-timer)
     (gossip-ui--show-faces)))
 
-(defun gossip-ui--each-page (msg do)
-  "Call DO in each open conversation that MSG belongs to."
-  (dolist (id (gossip-ui--pages msg))
-    (when-let* ((buffer (gethash id gossip--chat-buffers))
-                ((buffer-live-p buffer)))
-      (with-current-buffer buffer (funcall do)))))
+(defun gossip-ui--in-page (msg do)
+  "Call DO in the conversation that MSG belongs to, if it is open."
+  (when-let* ((buffer (gethash (gossip-ui--page msg) gossip--chat-buffers))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer (funcall do))))
 
 (defun gossip-ui--arrived (msg)
-  "Add MSG, sent or received, to the conversations it belongs to."
+  "Add MSG, sent or received, to the conversation it belongs to."
   ;; Between you and your agents nothing has to travel.
   (when (and (gossip-ui--sent-p msg) (not (gossip-ui--ours-p (gossip-ui--to msg))))
     (setq msg (append msg (list :delivered :json-false))))
-  (gossip-ui--each-page
+  (gossip-ui--in-page
    msg
    (lambda ()
      (when (> gossip-ui--loading 0)
@@ -1534,7 +1627,7 @@ below them.  Otherwise whoever wrote last comes first."
 (defun gossip-ui--delivered (params)
   "They have the message PARAMS is about.  A file counts once its bytes are there."
   (let ((key (gossip-ui--key (append params (list :id (plist-get params :msg-id))))))
-    (gossip-ui--each-page
+    (gossip-ui--in-page
      params
      (lambda ()
        (when-let* ((msg (seq-find (lambda (m) (equal (gossip-ui--key m) key))
@@ -1546,6 +1639,7 @@ below them.  Otherwise whoever wrote last comes first."
 (defun gossip-ui--offered (offer)
   "Ask about the file OFFER, where the user will see it."
   (unless (seq-find (lambda (o) (equal (plist-get o :id) (plist-get offer :id))) gossip-ui--offers)
+    (gossip-ui--refresh)
     (setq gossip-ui--offers (append gossip-ui--offers (list offer)))
     (gossip-ui--glow (concat "offer " (plist-get offer :id)))
     (gossip-ui--draw-everything)
@@ -1578,6 +1672,7 @@ below them.  Otherwise whoever wrote last comes first."
                     (seq-doseq (tr transfers) (puthash (plist-get tr :id) tr gossip--transfers))
                     (gossip-ui--draw-home-if-any)))
   (maphash (lambda (id _) (gossip-ui--reload id t)) gossip--chat-buffers)
+  (gossip-talks--started)
   (gossip-ui--fetch))
 
 (defun gossip-ui--stopped ()
