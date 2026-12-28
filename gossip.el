@@ -421,6 +421,8 @@ folder, and you see here everything it says and hears."
     ('queue/update
      (run-hook-with-args 'gossip-queue-functions params)
      (gossip-ui--refresh))
+    ;; For `gossip-blobs', once that is there.
+    ('group/changed)
     ;; transfer/update says the same, and more.
     ((or 'transfer/progress 'transfer/waiting))
     ('transfer/update (gossip--transfer-updated params))
@@ -882,6 +884,7 @@ agent of yours that isn't running can be forgotten too, until it runs again."
     ("C" "choose a colour" gossip-colour)]
    ["Talk"
     ("h" "home" gossip)
+    ("e" "everyone at once" gossip-everyone)
     ("c" "chat" gossip-chat)
     ("r" "send region" gossip-send-region)
     ("f" "send file or folder" gossip-send-file)]])

@@ -81,6 +81,9 @@ Everything that motion says is there without it, too."
 (defvar gossip-ui-home-functions nil
   "Functions that insert more sections at the end of the home screen.")
 
+(defvar gossip-ui-draw-functions nil
+  "Functions called without arguments when everything is drawn again.")
+
 (defvar-local gossip-ui--messages nil "This conversation, oldest first.")
 (defvar-local gossip-ui--loaded nil)
 (defvar-local gossip-ui--loading 0 "How many histories were asked for and are not here.")
@@ -573,6 +576,8 @@ It is looked up each time, as drawing again would take an overlay with it."
 
 ;;; Home
 
+(autoload 'gossip-everyone "gossip-blobs" "Show everyone at once, who talks to whom, and write to several." t)
+
 (defvar gossip-home-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map (make-composed-keymap button-buffer-map special-mode-map))
@@ -590,6 +595,7 @@ It is looked up each time, as drawing again would take an overlay with it."
     (define-key map (kbd "F") #'gossip-home-files)
     (define-key map (kbd "x") #'gossip-home-remove)
     (define-key map (kbd "T") #'gossip-transfers)
+    (define-key map (kbd "e") #'gossip-everyone)
     (define-key map (kbd "l") #'gossip-label)
     (define-key map (kbd "c") #'gossip-colour)
     (define-key map (kbd "s") #'gossip-status)
@@ -663,7 +669,7 @@ It is looked up each time, as drawing again would take an overlay with it."
   (insert "\n  ")
   (dolist (hint (if gossip-ui--offers
                     '(("a" . "save") ("o" . "save elsewhere") ("d" . "decline") ("RET" . "talk") ("?" . "more"))
-                  '(("RET" . "talk") ("TAB" . "next unread") ("+" . "add someone")
+                  '(("RET" . "talk") ("e" . "everyone at once") ("TAB" . "next unread") ("+" . "add someone")
                     ("A" . "add an agent") ("t" . "my ticket") ("?" . "more"))))
     (insert (propertize (car hint) 'face 'gossip-title-face) " " (gossip-ui--dim (cdr hint)) "   ")))
 
@@ -1464,6 +1470,7 @@ below them.  Otherwise whoever wrote last comes first."
              (when (buffer-live-p buffer)
                (with-current-buffer buffer (gossip-ui--draw-again))))
            gossip--chat-buffers)
+  (run-hooks 'gossip-ui-draw-functions)
   (force-mode-line-update t))
 
 (defun gossip-ui--looking-p (buffer)
