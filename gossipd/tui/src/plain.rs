@@ -315,12 +315,13 @@ fn resolve_contact(client: &Safe, who: &str) -> Result<(String, String), String>
 
 /// The one contact `who` names, by name or by (the start of) their id.
 pub fn pick_contact(list: &Value, who: &str) -> Result<(String, String), String> {
-    let all: Vec<(String, String)> = list
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| Some((c["id"].as_str()?.to_string(), c["name"].as_str()?.to_string())))
-        .collect();
+    let labelled = |c: &&Value| c["label"].as_str().is_some_and(|l| !l.is_empty() && l.eq_ignore_ascii_case(who));
+    let one = |c: &Value| Some((c["id"].as_str()?.to_string(), c["name"].as_str()?.to_string()));
+    let list = list.as_array().map(Vec::as_slice).unwrap_or_default();
+    if let [c] = list.iter().filter(labelled).collect::<Vec<_>>()[..] {
+        return one(c).ok_or_else(|| "a contact without a name".into());
+    }
+    let all: Vec<(String, String)> = list.iter().filter_map(one).collect();
     if let Some(one) = all.iter().find(|(id, _)| id == who) {
         return Ok(one.clone());
     }
@@ -351,7 +352,8 @@ fn print_contacts(v: &Value) {
 
 fn contact_line(c: &Value) -> String {
     let dot = if c["online"].as_bool() == Some(true) { "*" } else { " " };
-    let mut line = format!("{dot} {}  {}", c["name"].as_str().unwrap_or("?"), c["id"].as_str().unwrap_or("?"));
+    let label = c["label"].as_str().filter(|l| !l.is_empty()).map_or(String::new(), |l| format!("{l}: "));
+    let mut line = format!("{dot} {label}{}  {}", c["name"].as_str().unwrap_or("?"), c["id"].as_str().unwrap_or("?"));
     if let Some(n @ 1..) = c["undelivered"].as_u64() {
         line += &format!("  ({n} not delivered yet)");
     }

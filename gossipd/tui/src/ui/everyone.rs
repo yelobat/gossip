@@ -5,7 +5,7 @@ use ratatui::style::{Color, Modifier};
 
 use super::*;
 use crate::app::{join, Everyone, WORDS};
-use crate::blobs::{Blob, HIT};
+use crate::blobs::{Area, Blob, HIT};
 
 /// The rows of the page: for everyone, and for what is said.
 fn split(app: &App) -> (Rect, Rect) {
@@ -50,7 +50,7 @@ pub(super) fn draw(app: &App, pen: &mut Pen, e: &Everyone) -> Option<(u16, u16)>
 fn hue(app: &App, theme: Theme, id: &str) -> Style {
     let there = if id == app.me { app.linked } else { app.named(id).is_some_and(|p| p.online) };
     match theme {
-        _ if there && id != app.me => theme.person(id),
+        _ if there && id != app.me => theme.person(app.colour(id)),
         Theme::Full { fg, .. } if there => Style::new().fg(Color::Rgb(fg.0, fg.1, fg.2)),
         Theme::Full { .. } => theme.fade(theme.dim(), 0.55),
         _ => Style::new().fg(if there { Color::Gray } else { Color::DarkGray }),
@@ -72,6 +72,74 @@ impl Dots {
     }
 }
 
+/// The outline of a group on the screen.
+fn outline(r: Rect, a: &Area) -> Rect {
+    let (x, y) = (a.x.ceil() as u16, (a.y / 2.0).ceil() as u16);
+    let (right, bottom) = ((a.x + a.w) as u16, ((a.y + a.h) / 2.0) as u16);
+    Rect::new(r.x + x, r.y + y, right.saturating_sub(x), bottom.saturating_sub(y)).intersection(r)
+}
+
+fn title(app: &App, name: &str, room: u16) -> String {
+    let only = app.groups.iter().any(|g| g.name == name && g.only);
+    let full = format!(" {name}{} ", if only { ", only among themselves" } else { "" });
+    if text::width(&full) <= room as usize { full } else { format!(" {} ", text::clip(name, (room as usize).saturating_sub(2))) }
+}
+
+/// The group whose name is there.
+pub fn group_at(app: &App, x: u16, y: u16) -> Option<String> {
+    let r = tank_area(app)?;
+    app.everyone.as_ref()?.tank.areas.iter().find_map(|a| {
+        let (o, name) = (outline(r, a), a.group.as_ref()?);
+        let wide = text::width(&title(app, name, o.width.saturating_sub(4))) as u16;
+        (y == o.y && (o.x + 1..o.x + 1 + wide).contains(&x)).then(|| name.clone())
+    })
+}
+
+/// Who belongs together, behind them.
+fn areas(app: &App, pen: &mut Pen, e: &Everyone, dots: &Dots, r: Rect) {
+    let t = pen.theme;
+    for a in &e.tank.areas {
+        let o = outline(r, a);
+        let Some(name) = &a.group else {
+            // Not half of it, if somebody is in the way.
+            let label = if a.here { "This computer" } else { "Elsewhere" };
+            let at = if a.here { o.x + 1 } else { o.right().saturating_sub(label.len() as u16 + 1).max(o.x) };
+            let (x, y) = ((at - r.x) as usize, (o.y - r.y) as usize * 2);
+            let free = |y: usize| dots.all[y * dots.w + x..].iter().take(label.len()).all(Option::is_none);
+            if free(y) && free(y + 1) {
+                pen.put(at, o.y, label, t.dim(), r.right().saturating_sub(at));
+            }
+            continue;
+        };
+        if o.width < 6 || o.height < 3 {
+            continue;
+        }
+        let group = app.groups.iter().find(|g| g.name == *name);
+        let (across, down) = if group.is_some_and(|g| g.only) { ("─", "│") } else { ("┄", "┆") };
+        let all = group.is_some_and(|g| g.members.iter().all(|m| e.tank.chosen.contains(m) || e.tank.find(m).is_none()));
+        let style = if all { t.accent() } else { t.line() };
+        let (right, bottom) = (o.right() - 1, o.bottom() - 1);
+        for (y, ends) in [(o.y, ["╭", "╮"]), (bottom, ["╰", "╯"])] {
+            pen.put(o.x, y, &format!("{}{}{}", ends[0], across.repeat(o.width as usize - 2), ends[1]), style, o.width);
+        }
+        for y in o.y + 1..bottom {
+            pen.put(o.x, y, down, style, 1);
+            pen.put(right, y, down, style, 1);
+        }
+        pen.put(o.x + 1, o.y, &title(app, name, o.width.saturating_sub(4)), if all { t.accent() } else { t.strong() }, o.width - 2);
+    }
+    // Between here and elsewhere, if nothing else is.
+    if let [_, b] = &e.tank.areas[..] {
+        if b.group.is_none() && e.tank.areas[0].group.is_none() {
+            let o = outline(r, b);
+            match b.x > 0.0 {
+                true => (r.y..r.bottom()).step_by(2).for_each(|y| _ = pen.put(o.x, y, "·", t.line(), 1)),
+                false => (r.x..r.right()).step_by(4).for_each(|x| _ = pen.put(x, o.y, "·", t.line(), 1)),
+            }
+        }
+    }
+}
+
 fn tank(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) {
     let t = pen.theme;
     let (w, h) = (r.width as usize, r.height as usize * 2);
@@ -79,16 +147,7 @@ fn tank(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) {
     for b in &e.tank.blobs {
         blob(app, t, e, b, &mut dots);
     }
-    if e.tank.line > 0.0 && e.tank.line < e.tank.w {
-        for y in (r.y..r.bottom()).step_by(2) {
-            pen.put(r.x + e.tank.line as u16, y, "·", t.line(), 1);
-        }
-        for (label, x) in [("This computer", 1), ("Elsewhere", w - 10)] {
-            if dots.all[x..x + label.len()].iter().chain(&dots.all[w + x..w + x + label.len()]).all(Option::is_none) {
-                pen.put(r.x + x as u16, r.y, label, t.dim(), r.width);
-            }
-        }
-    }
+    areas(app, pen, e, &dots, r);
     for y in 0..r.height {
         for x in 0..r.width {
             let dot = |row: usize| dots.all[row * w + x as usize];
@@ -250,9 +309,13 @@ fn list(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) {
         let x = pen.put(x, y, glyph, style, 1) + 1;
         let x = pen.put(x, y, &p.name, hue(app, t, id), 24) + 2;
         let with: Vec<String> = e.tank.with(id, app.now).into_iter().map(str::to_string).collect();
+        let right = match app.group_of(id) {
+            Some(g) => pen.end(r.right(), y, &text::clip(&format!("in {}", g.name), 20), t.dim()).saturating_sub(1),
+            None => r.right(),
+        };
         let x = if p.unread > 0 { pen.put(x, y, &format!("{} new", p.unread), t.accent(), 9) + 2 } else { x };
         if !with.is_empty() {
-            let room = r.right().saturating_sub(x);
+            let room = right.saturating_sub(x);
             pen.put(x, y, &format!("talking to {}", app.names(&with, room.saturating_sub(11) as usize).replacen("You", "you", (with[0] == app.me) as usize)), t.text(), room);
         }
     }
@@ -261,7 +324,7 @@ fn list(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) {
 // ---- below: what was said, and to whom one writes
 
 fn who_style(app: &App, t: Theme, id: &str) -> Style {
-    if id == app.me { t.strong() } else { t.person(id) }
+    if id == app.me { t.strong() } else { t.person(app.colour(id)) }
 }
 
 fn foot(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) -> Option<(u16, u16)> {
@@ -278,13 +341,14 @@ fn foot(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) -> Option<(u16, u16)> {
     let rows = r.height - 1 - 2 * edge;
     for (i, (m, all)) in e.lines(rows as usize).into_iter().enumerate() {
         let y = r.y + edge + i as u16;
-        let x = pen.put(x, y, &who(app, &m.from, &m.from_name), who_style(app, t, &m.from), 24);
+        let x = pen.put(x, y, app.called(&m.from, &m.from_name), who_style(app, t, &m.from), 24);
         let x = pen.put(x, y, " → ", t.dim(), right.saturating_sub(x));
-        let names = join(&all.iter().map(|m| who(app, &m.to, &m.to_name)).collect::<Vec<_>>(), 48);
+        let names = join(&all.iter().map(|m| app.called(&m.to, &m.to_name).to_string()).collect::<Vec<_>>(), 48);
         let x = pen.put(x, y, &names, if all.len() == 1 { who_style(app, t, &m.to) } else { t.strong() }, right.saturating_sub(x)) + 2;
-        let waits: Vec<String> = all.iter().filter(|m| !m.delivered && m.failed.is_none()).map(|m| who(app, &m.to, &m.to_name)).collect();
+        let waits: Vec<String> = all.iter().filter(|m| !m.delivered && m.failed.is_none()).map(|m| app.called(&m.to, &m.to_name).to_string()).collect();
         let note = match () {
             _ if all.iter().any(|m| m.failed.is_some()) => "not sent".into(),
+            _ if m.held => format!("held back from {}", app.called(&m.to, &m.to_name)),
             _ if !waits.is_empty() => format!("waiting for {}", join(&waits, 24)),
             _ => when(m.ts, app.clock),
         };
@@ -300,7 +364,7 @@ fn foot(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) -> Option<(u16, u16)> {
             pen.put(x, y, tip, t.dim(), room);
             return None;
         };
-        let x = pen.put(x, y, &p.name, t.person(&p.id), room) + 2;
+        let x = named(pen, x, y, p, right) + 2;
         let about = p.agent.as_ref().map_or("", |a| &a.about);
         let there = if p.online { "" } else if p.agent.is_some() { "not running" } else { "offline" };
         pen.put(x, y, &[about, there].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", "), t.dim(), right.saturating_sub(x));
@@ -315,13 +379,4 @@ fn foot(app: &App, pen: &mut Pen, e: &Everyone, r: Rect) -> Option<(u16, u16)> {
 
 fn words_of(m: &Msg) -> String {
     super::words(&m.kind, &m.body)
-}
-
-/// They may be gone, or never have been told of.
-fn who(app: &App, id: &str, name: &str) -> String {
-    match app.named(id) {
-        _ if id == app.me => "You".into(),
-        Some(p) => p.name.clone(),
-        None => name.to_string(),
-    }
 }

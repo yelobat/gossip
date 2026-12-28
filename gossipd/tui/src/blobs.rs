@@ -24,6 +24,56 @@ pub struct Who {
     pub id: String,
     pub agent: bool,
     pub here: bool,
+    /// The person's group it is in.
+    pub group: Option<String>,
+}
+
+/// Where those live who belong together: a group, or else all others here,
+/// or all others elsewhere.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Area {
+    pub group: Option<String>,
+    pub here: bool,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    n: usize,
+}
+
+/// Between a group's outline and those in it.
+const RIM: f32 = 1.6;
+
+impl Area {
+    /// How many columns its blobs are in, and the room for each.
+    fn grid(&self) -> (usize, f32) {
+        let rim = if self.group.is_some() { 2.0 * RIM } else { 0.0 };
+        let fits = |cols: usize| ((self.w - rim) / cols as f32).min((self.h - rim) / self.n.div_ceil(cols) as f32);
+        (1..=self.n).max_by(|a, b| fits(*a).total_cmp(&fits(*b))).map_or((1, f32::INFINITY), |cols| (cols, fits(cols)))
+    }
+
+    /// Give each of `all` a share of this, in order.
+    fn divide(&self, all: &mut [Area]) {
+        if let [one] = all {
+            (one.x, one.y, one.w, one.h) = (self.x, self.y, self.w, self.h);
+            return;
+        }
+        let total: usize = all.iter().map(|a| a.n).sum();
+        let first = |at: usize| all[..at].iter().map(|a| a.n).sum::<usize>();
+        let Some(at) = (1..all.len()).min_by_key(|at| (2 * first(*at)).abs_diff(total)) else { return };
+        let share = (first(at) as f32 / total as f32).clamp(0.3, 0.7);
+        let (a, b) = all.split_at_mut(at);
+        let (mut one, mut two) = (self.clone(), self.clone());
+        if self.w >= self.h {
+            one.w *= share;
+            (two.x, two.w) = (self.x + one.w, self.w - one.w);
+        } else {
+            one.h *= share;
+            (two.y, two.h) = (self.y + one.h, self.h - one.h);
+        }
+        one.divide(a);
+        two.divide(b);
+    }
 }
 
 pub struct Blob {
@@ -41,6 +91,8 @@ pub struct Blob {
     swell: [f32; RING],
     limit: [f32; RING],
     home: (f32, f32),
+    /// Which area that is in.
+    area: usize,
     /// Its size when it is not slipping past others, and since when it can't
     /// get home, or (below zero) is slipping.
     full: f32,
@@ -76,8 +128,7 @@ pub struct Tank {
     pub blobs: Vec<Blob>,
     pub w: f32,
     pub h: f32,
-    /// What is left of it is on this computer.
-    pub line: f32,
+    pub areas: Vec<Area>,
     /// No motion: everyone is where they would end up.
     pub still: bool,
     pub chosen: Vec<String>,
@@ -132,7 +183,7 @@ impl Tank {
     /// Who is there, in the order of their places, in `w` by `h`.
     pub fn set(&mut self, who: &[Who], w: f32, h: f32, now: f64) {
         let same = self.w == w && self.h == h && self.blobs.len() == who.len()
-            && self.blobs.iter().zip(who).all(|(b, p)| b.id == p.id);
+            && self.blobs.iter().zip(who).all(|(b, p)| b.id == p.id && self.areas[b.area].group == p.group);
         if same {
             return;
         }
@@ -141,21 +192,27 @@ impl Tank {
         self.blobs.iter_mut().for_each(|b| (b.x, b.y) = (b.x * kx, b.y * ky));
         self.hold = (self.hold.0 * kx, self.hold.1 * ky);
         (self.w, self.h) = (w, h);
-        let (here, there): (Vec<&Who>, Vec<&Who>) = who.iter().partition(|p| p.here);
-        let (cols, line, size) = Self::room(who, w, h);
-        (self.line, self.dirty) = (line, true);
+        let (areas, size) = Self::room(who, w, h);
+        (self.areas, self.dirty) = (areas, true);
         let size = size.clamp(2.0, 7.4);
         let mut old = std::mem::take(&mut self.blobs);
-        for (all, cols, a, b) in [(here, cols[0], 0.0, line), (there, cols[1], line, w)] {
-            let rows = all.len().div_ceil(cols);
-            for (i, p) in all.iter().enumerate() {
-                let (col, row) = (i % cols, i / cols);
+        let mut met = vec![0; self.areas.len()];
+        for p in who {
+            let same = |a: &Area| a.group == p.group && a.here == (p.here && p.group.is_none());
+            let Some(at) = self.areas.iter().position(same) else { continue };
+            {
+                let a = &self.areas[at];
+                let (cols, _) = a.grid();
+                let rows = a.n.div_ceil(cols);
+                let (col, row) = (met[at] % cols, met[at] / cols);
+                met[at] += 1;
                 // The last row may be shorter: spread it.
-                let across = if row + 1 == rows { all.len() - row * cols } else { cols };
-                let (cw, ch) = ((b - a) / across as f32, h / rows as f32);
+                let across = if row + 1 == rows { a.n - row * cols } else { cols };
+                let rim = if a.group.is_some() { RIM } else { 0.0 };
+                let (cw, ch) = ((a.w - 2.0 * rim) / across as f32, (a.h - 2.0 * rim) / rows as f32);
                 // Not in line like soldiers, if there is room.
                 let shift = (ch / 2.0 - size * 1.15 - APART / 2.0 - 0.5).clamp(0.0, ch * 0.2) * if col % 2 == 0 { -1.0 } else { 1.0 };
-                let home = (a + cw * (col as f32 + 0.5), ch * (row as f32 + 0.5) + shift);
+                let home = (a.x + rim + cw * (col as f32 + 0.5), a.y + rim + ch * (row as f32 + 0.5) + shift);
                 let size = if p.agent { size } else { size * 0.94 };
                 let was = old.iter().position(|b| b.id == p.id).map(|i| old.swap_remove(i));
                 let mut blob = was.unwrap_or(Blob {
@@ -171,10 +228,11 @@ impl Tank {
                     swell: [0.0; RING],
                     limit: [f32::INFINITY; RING],
                     home,
+                    area: at,
                     full: size,
                     stuck: 0.0,
                 });
-                (blob.home, blob.size, blob.full, blob.stuck) = (home, size, size, 0.0);
+                (blob.home, blob.area, blob.size, blob.full, blob.stuck) = (home, at, size, size, 0.0);
                 if blob.ring[0] == 0.0 {
                     blob.ring = std::array::from_fn(|k| blob.rest(k));
                 }
@@ -187,21 +245,24 @@ impl Tank {
         self.wake(now, 0.0);
     }
 
-    /// How `who` fit in `w` by `h`: the columns on each side, where the sides
-    /// meet, and how big each can be.
-    pub fn room(who: &[Who], w: f32, h: f32) -> ([usize; 2], f32, f32) {
-        let here = who.iter().filter(|p| p.here).count();
-        let there = who.len() - here;
-        let share = here as f32 / who.len().max(1) as f32;
-        let line = if there == 0 { w } else if here == 0 { 0.0 } else { w * share.clamp(0.3, 0.7) };
-        let grid = |n: usize, across: f32| {
-            let fits = |cols: usize| (across / cols as f32).min(h / n.div_ceil(cols) as f32);
-            (1..=n).max_by(|a, b| fits(*a).total_cmp(&fits(*b))).map_or((1, f32::INFINITY), |cols| (cols, fits(cols)))
-        };
-        let (a, b) = (grid(here, line), grid(there, w - line));
+    /// How `who` fit in `w` by `h`: where the areas are, and how big each can
+    /// be.
+    pub fn room(who: &[Who], w: f32, h: f32) -> (Vec<Area>, f32) {
+        let mut areas: Vec<Area> = Vec::new();
+        for p in who {
+            let here = p.here && p.group.is_none();
+            match areas.iter_mut().find(|a| a.group == p.group && a.here == here) {
+                Some(a) => a.n += 1,
+                None => areas.push(Area { group: p.group.clone(), here, n: 1, ..Default::default() }),
+            }
+        }
+        // This computer on the left, elsewhere on the right, groups between.
+        areas.sort_by_key(|a| (if a.here { 0 } else { 1 + a.group.is_none() as u8 }, a.group.clone()));
+        Area { w, h, ..Default::default() }.divide(&mut areas);
+        let room = areas.iter().map(|a| a.grid().1).fold(f32::INFINITY, f32::min);
         // So that any two can also pass each other.
-        let size = ((a.1.min(b.1) - APART - 1.0) / 2.3).min((h - APART - 2.2) / 4.1);
-        ([a.0, b.0], line, size)
+        let size = ((room - APART - 1.0) / 2.3).min((h - APART - 2.2) / 4.1);
+        (areas, size)
     }
 
     /// Something was said. `place`: where the user wants it to happen.
@@ -332,14 +393,14 @@ impl Tank {
         }
     }
 
-    /// Two on their way home on the same side take each other's place if that
+    /// Two on their way home to the same area take each other's place if that
     /// is shorter: then they needn't pass.
     fn trade(&mut self) {
         let group = self.targets().0.group;
         for i in 0..self.blobs.len() {
             for j in i + 1..self.blobs.len() {
                 let (a, b) = (&self.blobs[i], &self.blobs[j]);
-                if group[i].is_some() || group[j].is_some() || (a.home.0 < self.line) != (b.home.0 < self.line) {
+                if group[i].is_some() || group[j].is_some() || a.area != b.area {
                     continue;
                 }
                 let way = |b: &Blob, home: (f32, f32)| (b.x - home.0).powi(2) + (b.y - home.1).powi(2);
@@ -590,7 +651,16 @@ mod tests {
 
     fn names(n: usize) -> Vec<Who> {
         // As many as anybody would be shown.
-        (0..n).map(|i| Who { id: format!("p{i:02}"), agent: i % 3 != 0, here: i < n.div_ceil(2) }).collect()
+        (0..n).map(|i| Who { id: format!("p{i:02}"), agent: i % 3 != 0, here: i < n.div_ceil(2), group: None }).collect()
+    }
+
+    /// The same, some of them in two groups across both sides.
+    fn grouped(n: usize) -> Vec<Who> {
+        let mut who = names(n);
+        for (i, p) in who.iter_mut().enumerate().skip(1) {
+            p.group = [None, Some("api".to_string()), Some("books".to_string())][i % 3].clone();
+        }
+        who
     }
 
     struct Dice(u32);
@@ -632,9 +702,9 @@ mod tests {
     #[test]
     fn only_those_who_talk_touch_and_all_come_to_rest() {
         for (w, h) in SIZES {
-            for n in [2, 3, 7, 12, 20] {
+            for who in [names(2), names(3), names(7), names(12), names(20), grouped(7), grouped(12)] {
+                let n = who.len();
                 let mut t = Tank::default();
-                let who = names(n);
                 t.set(&who, w, h, 0.0);
                 let (mut dice, mut now, mut last) = (Dice(n as u32), 0.0, 0.0);
                 while now < 30.0 {
@@ -656,6 +726,14 @@ mod tests {
                 let at: Vec<_> = t.blobs.iter().map(|b| (b.x, b.y)).collect();
                 t.advance(now + 100.0);
                 assert_eq!(at, t.blobs.iter().map(|b| (b.x, b.y)).collect::<Vec<_>>());
+                if t.areas.len() > 2 {
+                    for b in &t.blobs {
+                        let a = &t.areas[b.area];
+                        let r = b.ring.iter().fold(0.0f32, |a, r| a.max(*r));
+                        let inside = b.x - r > a.x && b.x + r < a.x + a.w && b.y - r > a.y && b.y + r < a.y + a.h;
+                        assert!(inside || n > 10, "{} is not in its group in {w}x{h}: {},{} {r} {a:?}", b.id, b.x, b.y);
+                    }
+                }
                 if n <= 10 {
                     let away = |b: &Blob| (b.x - b.home.0).hypot(b.y - b.home.1);
                     assert!(t.blobs.iter().all(|b| away(b) < 1.5), "{n} in {w}x{h} are not home: {:?}", t.blobs.iter().map(|b| (b.size, b.home, b.x, b.y, b.v)).collect::<Vec<_>>());

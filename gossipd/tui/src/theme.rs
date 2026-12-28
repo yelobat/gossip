@@ -101,9 +101,8 @@ impl Theme {
         self.pick((0xe8, 0xb7, 0x65), (0x8a, 0x53, 0x00), Color::Yellow)
     }
 
-    /// The same person always gets the same colour.
-    pub fn person(&self, id: &str) -> Style {
-        let n = id.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize % 6;
+    /// One of the six colours people can have.
+    pub fn person(&self, n: usize) -> Style {
         self.pick(PEOPLE_ON_DARK[n], PEOPLE_ON_LIGHT[n], PEOPLE_BASIC[n]).add_modifier(Modifier::BOLD)
     }
 
@@ -251,7 +250,7 @@ mod tests {
                          ((255, 255, 255), (0x20, 0x20, 0x20)), ((0x1e, 5, 5), (0xf0, 0x85, 0x70)), ((0xfd, 0xf6, 0xe3), (0x40, 0x50, 0x55))] {
             let t = Theme::Full { bg, fg };
             let mut styles = vec![("accent", t.accent()), ("online", t.online()), ("warn", t.warn())];
-            styles.extend((0..40).map(|i| ("person", t.person(&format!("gsp1-{i}")))));
+            styles.extend((0..6).map(|i| ("person", t.person(i))));
             for (what, s) in styles {
                 let Some(Color::Rgb(r, g, b)) = s.fg else { panic!("{what}") };
                 assert!(contrast((r, g, b), bg) >= 4.4, "{what} {:?} on {bg:?}: {:.1}", (r, g, b), contrast((r, g, b), bg));

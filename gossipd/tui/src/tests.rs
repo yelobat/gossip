@@ -526,7 +526,7 @@ fn every_screen_fits_every_window() {
     d.note("transfer/update", json!({"id": "t", "to": id, "to-name": id, "name": "名前.tar", "size": 0, "sent": 9, "state": "sending"}));
     let draft = "日本語 text\nand more ".repeat(6);
     type Prepare = fn(&mut Desk);
-    let screens: [Prepare; 13] = [
+    let screens: [Prepare; 15] = [
         |_| {},
         |d| d.key(KeyCode::Char('k'), CTRL),
         |d| d.key(KeyCode::Char('o'), CTRL),
@@ -553,6 +553,19 @@ fn every_screen_fits_every_window() {
             d.key(KeyCode::Char('a'), NONE);
             d.key(KeyCode::Enter, NONE);
             d.go(Event::Paste("日本語 text\nand more ".repeat(6)));
+        },
+        |d| {
+            d.note("group/changed", json!({}));
+            let odd = "日本語のとても長い名前です、本当に長い";
+            d.go(Event::Reply(Tag::Groups, Ok(json!([{"name": odd, "only": true, "members": ["me/claude", "sam"]}, {"name": "b", "only": false, "members": ["me/bot"]}]))));
+            d.key(KeyCode::Esc, NONE);
+            d.key(KeyCode::Esc, NONE);
+            on(d, "me/claude");
+            d.key(KeyCode::F(7), NONE);
+        },
+        |d| {
+            d.key(KeyCode::Esc, NONE);
+            d.key(KeyCode::F(9), NONE);
         },
     ];
     for (i, prepare) in screens.iter().enumerate() {
@@ -1097,6 +1110,206 @@ fn everyone_moves_only_while_something_happens() {
     assert!(start.elapsed().as_secs_f64() < 2.0, "{:?} for 500 messages", start.elapsed());
     assert!(run(&mut d) > 7.0);
     assert_eq!(d.app.next_frame(), None);
+}
+
+fn grouped(d: &mut Desk, groups: Value) {
+    d.note("group/changed", json!({}));
+    d.answer("group/list", groups);
+}
+
+fn api(only: bool) -> Value {
+    json!([{"name": "api", "only": only, "members": ["me/claude", "sam/rev"]}])
+}
+
+/// With the cursor on `id`.
+fn on(d: &mut Desk, id: &str) {
+    while d.app.everyone.as_ref().unwrap().at.as_deref() != Some(id) {
+        d.key(KeyCode::Right, NONE);
+    }
+}
+
+#[test]
+fn those_who_belong_together_are_put_together() {
+    let mut d = everyone();
+    d.answer("group/list", json!([]));
+    d.key(KeyCode::Char('g'), NONE);
+    d.sees("Choose someone first");
+    for id in ["me/claude", "sam/rev"] {
+        on(&mut d, id);
+        d.key(KeyCode::Char(' '), NONE);
+    }
+    d.key(KeyCode::Char('g'), NONE);
+    d.sees("Put claude and sam/rev together");
+    d.enter("");
+    d.sees("Give the group a name");
+    d.enter("api");
+    let set = |d: &mut Desk| d.take("group/set").map(|(_, p)| p);
+    assert_eq!(set(&mut d), Some(json!({"name": "api", "members": ["me/claude", "sam/rev"]})));
+    d.misses("To claude");
+    grouped(&mut d, api(false));
+    d.sees("╭ api ┄");
+    let areas = |d: &Desk| d.app.everyone.as_ref().unwrap().tank.areas.len();
+    assert_eq!(areas(&d), 3);
+    // By the name of one there is, others join it.
+    on(&mut d, "me/bot");
+    d.key(KeyCode::Char('g'), NONE);
+    d.sees("api");
+    d.enter("API");
+    assert_eq!(set(&mut d), Some(json!({"name": "api", "members": ["me/claude", "sam/rev", "me/bot"]})));
+    // Whoever is in one is asked what to do with it.
+    on(&mut d, "me/claude");
+    d.key(KeyCode::Char('g'), NONE);
+    d.sees("Write to all of them");
+    d.key(KeyCode::Enter, NONE);
+    d.sees("To claude and sam/rev");
+    d.key(KeyCode::Esc, NONE);
+    d.key(KeyCode::Esc, NONE);
+    let pick = |d: &mut Desk, what: &str| {
+        on(d, "me/claude");
+        d.key(KeyCode::Char('g'), NONE);
+        while !d.screen().lines().any(|l| l.contains('▌') && l.contains(what)) {
+            d.key(KeyCode::Down, NONE);
+        }
+        d.key(KeyCode::Enter, NONE);
+    };
+    pick(&mut d, "Take claude out");
+    assert_eq!(set(&mut d), Some(json!({"name": "api", "members": ["sam/rev"]})));
+    pick(&mut d, "Another name");
+    d.enter(" two");
+    assert_eq!(set(&mut d), Some(json!({"name": "api", "rename": "api two"})));
+    pick(&mut d, "Break up");
+    assert_eq!(set(&mut d), Some(json!({"name": "api", "members": []})));
+    grouped(&mut d, json!([]));
+    d.misses("╭ api");
+    assert_eq!(areas(&d), 2);
+}
+
+#[test]
+fn a_group_can_keep_its_agents_among_themselves() {
+    let mut d = everyone();
+    grouped(&mut d, api(false));
+    on(&mut d, "me/claude");
+    d.key(KeyCode::Char('g'), NONE);
+    d.key(KeyCode::Down, NONE);
+    d.sees("Only among themselves");
+    d.key(KeyCode::Enter, NONE);
+    let (tag, asked) = d.take("group/set").unwrap();
+    assert_eq!(asked, json!({"name": "api", "only": true}));
+    d.go(Event::Reply(tag, Ok(json!([]))));
+    d.sees("claude now talks only to others in api, and to you");
+    grouped(&mut d, api(true));
+    d.sees("╭ api, only among themselves ─");
+    // What didn't get to it isn't a touch, but can be seen.
+    let mut held = said("b1", "mira", "me/claude", "psst, claude");
+    held["held"] = json!(true);
+    d.note("msg/received", held);
+    assert!(d.app.everyone.as_ref().unwrap().tank.with("me/claude", d.app.now).is_empty());
+    d.sees("held back from claude");
+    d.app.open("me/claude");
+    d.sees("psst, claude");
+    d.sees("Held back: claude talks only to others in its group");
+    // Nothing of mine is in this one, so there is nothing to keep.
+    d.key(KeyCode::F(6), NONE);
+    grouped(&mut d, json!([{"name": "sams", "only": false, "members": ["sam", "sam/rev"]}]));
+    on(&mut d, "sam");
+    d.key(KeyCode::Char('g'), NONE);
+    d.sees("Break up");
+    d.misses("Only among themselves");
+}
+
+#[test]
+fn everyone_can_have_a_label_and_a_colour() {
+    let mut d = everyone();
+    on(&mut d, "me/bot");
+    d.key(KeyCode::Char('l'), NONE);
+    d.sees("What do you call bot?");
+    d.enter("Builder");
+    assert_eq!(d.take("look/set").unwrap().1, json!({"ids": ["me/bot"], "label": "Builder"}));
+    for id in ["me/claude", "me/bot"] {
+        on(&mut d, id);
+        d.key(KeyCode::Char(' '), NONE);
+    }
+    d.key(KeyCode::Char('c'), NONE);
+    for colour in ["Blue", "Teal", "Violet", "Automatic"] {
+        d.sees(colour);
+    }
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Enter, NONE);
+    let (tag, asked) = d.take("look/set").unwrap();
+    let mut ids: Vec<&str> = asked["ids"].as_array().unwrap().iter().map(|i| i.as_str().unwrap()).collect();
+    ids.sort();
+    assert_eq!((ids, &asked["colour"]), (vec!["me/bot", "me/claude"], &json!("teal")));
+    d.go(Event::Reply(tag, Ok(json!({"ok": true}))));
+    let mut people = with_agents();
+    for p in people.as_array_mut().unwrap() {
+        match p["id"].as_str().unwrap() {
+            "me/bot" => (p["label"], p["colour"]) = (json!("Builder"), json!("teal")),
+            "me/claude" => (p["label"], p["colour"]) = (json!(""), json!("teal")),
+            _ => {}
+        }
+    }
+    d.note("contact/changed", json!({"id": "me/bot"}));
+    d.answer("contact/list", people);
+    assert_eq!((d.app.colour("me/bot"), d.app.colour("me/claude")), (2, 2));
+    d.sees("To claude and Builder");
+    // Its own name is still known, and finds it.
+    d.key(KeyCode::Esc, NONE);
+    on(&mut d, "me/bot");
+    d.sees("Builder (bot)");
+    d.key(KeyCode::Esc, NONE);
+    d.key(KeyCode::Char('k'), CTRL);
+    d.enter("bot");
+    d.sees("Builder (bot)");
+    for name in ["mira", "bot", "mira", "builder"] {
+        d.enter(&format!("/to {name}"));
+    }
+    assert_eq!(d.app.current.as_deref(), Some("me/bot"));
+    // Older messages say it as well.
+    d.app.open("me/claude");
+    d.note("msg/received", said("a9", "me/bot", "me/claude", "built"));
+    d.sees("◆ Builder → ◆ claude");
+    // From here too, and it starts with what it is now.
+    d.app.open("me/bot");
+    d.key(KeyCode::Char('k'), CTRL);
+    d.enter("label");
+    assert!(matches!(&d.app.over, Some(Over::Ask { edit, .. }) if edit.text == "Builder"));
+    (0..7).for_each(|_| d.key(KeyCode::Backspace, NONE));
+    d.enter("");
+    assert_eq!(d.take("look/set").unwrap().1["label"], "");
+}
+
+/// Whoever drew a loop has the mouse in hand, and is already writing.
+#[test]
+fn the_mouse_alone_can_arrange_them() {
+    let mut d = everyone();
+    let click = |d: &mut Desk, at: (u16, u16)| {
+        mouse(d, DOWN, at);
+        mouse(d, UP, at);
+        d.app.now += 1.0;
+    };
+    let find = |d: &Desk, what: &str| {
+        let s = d.screen();
+        let (y, line) = s.lines().enumerate().filter(|(_, l)| l.contains(what)).last().unwrap_or_else(|| panic!("no {what} in {s}"));
+        (line[..line.find(what).unwrap()].chars().count() as u16, y as u16)
+    };
+    let at = spot(&d, "me/claude");
+    click(&mut d, at);
+    assert!(d.app.everyone.as_ref().unwrap().writing);
+    let at = find(&d, "F7 group");
+    click(&mut d, at);
+    d.sees("Put claude together");
+    d.enter("api");
+    assert_eq!(d.take("group/set").unwrap().1["members"], json!(["me/claude"]));
+    grouped(&mut d, api(false));
+    let at = find(&d, "╭ api");
+    click(&mut d, (at.0 + 3, at.1));
+    d.sees("To claude and sam/rev");
+    // Letters are part of what is written.
+    d.typed("glc");
+    d.sees("  glc");
+    d.key(KeyCode::F(9), NONE);
+    d.sees("Automatic");
 }
 
 /// Pictures for people: `GOSSIP_PICTURES=<folder> cargo test pictures`.

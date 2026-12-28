@@ -99,7 +99,7 @@ impl Everyone {
         self.recent.push(m.clone());
         let old = self.recent.len().saturating_sub(KEPT);
         self.recent.drain(..old);
-        if m.delivered {
+        if m.delivered && !m.held {
             self.touch(m, now);
         }
     }
@@ -153,16 +153,18 @@ impl App {
         all.sort_by(|a, b| b.online.cmp(&a.online).then(ts(b).total_cmp(&ts(a))).then_with(|| a.id.cmp(&b.id)));
         let (w, h) = ui::tank_area(self).filter(|_| pictured).map_or((100.0, 60.0), |r| (r.width as f32, r.height as f32 * 2.0));
         let who = |n: usize| {
-            let mut who: Vec<Who> = all[..n].iter().map(|p| Who { id: p.id.clone(), agent: p.agent.is_some(), here: p.own }).collect();
-            // Always in the same place.
-            who.sort_by(|a, b| b.here.cmp(&a.here).then_with(|| a.id.cmp(&b.id)));
-            who.insert(0, Who { id: me.clone(), agent: false, here: true });
+            let group = |id: &str| self.group_of(id).map(|g| g.name.clone());
+            let mut who: Vec<Who> = all[..n].iter().map(|p| Who { id: p.id.clone(), agent: p.agent.is_some(), here: p.own, group: group(&p.id) }).collect();
+            // Always in the same place, and those of a group after each other.
+            let area = |w: &Who| (if w.group.is_some() { 1 } else if w.here { 0 } else { 2 }, w.group.clone());
+            who.sort_by(|a, b| area(a).cmp(&area(b)).then_with(|| a.id.cmp(&b.id)));
+            who.insert(0, Who { id: me.clone(), agent: false, here: true, group: None });
             who
         };
         let mut n = all.len();
         if pictured {
             n = n.min(MOST - 1);
-            while n > 1 && Tank::room(&who(n), w, h).2 < 3.0 {
+            while n > 1 && Tank::room(&who(n), w, h).1 < 3.0 {
                 n -= 1;
             }
         }
@@ -184,8 +186,7 @@ impl App {
 
     /// "claude, docs and sam/rev", or as many as fit in `max` columns.
     pub fn names(&self, ids: &[String], max: usize) -> String {
-        let name = |id: &String| if *id == self.me { "You".into() } else { self.named(id).map_or_else(|| text::line(id), |p| p.name.clone()) };
-        join(&ids.iter().map(name).collect::<Vec<_>>(), max)
+        join(&ids.iter().map(|id| self.called(id, id).to_string()).collect::<Vec<_>>(), max)
     }
 
     // ---- by hand
@@ -193,6 +194,9 @@ impl App {
     pub(super) fn key_everyone(&mut self, k: KeyEvent) {
         let now = self.now;
         let me = self.me.clone();
+        if let KeyCode::F(n @ 7..=9) = k.code {
+            return self.arrange(['g', 'l', 'c'][n as usize - 7]);
+        }
         let Some(e) = &mut self.everyone else { return };
         if e.writing {
             let alt = k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
@@ -220,6 +224,7 @@ impl App {
                 let all = if e.tank.chosen.len() == n { Vec::new() } else { others };
                 e.tank.choose(all, now);
             }
+            KeyCode::Char(key @ ('g' | 'l' | 'c')) => self.arrange(key),
             KeyCode::Enter if !e.tank.chosen.is_empty() => e.writing = true,
             KeyCode::Enter => {
                 if let Some(at) = e.at.clone() {
@@ -285,6 +290,22 @@ impl App {
         }
         let Some(area) = ui::tank_area(self) else { return };
         let (now, me) = (self.now, self.me.clone());
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            if m.row + 1 == self.size.1 {
+                let code = match ui::key_at(self, m.column) {
+                    Some("Enter") => KeyCode::Enter,
+                    Some("Esc") => KeyCode::Esc,
+                    Some(f) if f.len() == 2 => KeyCode::F(f.as_bytes()[1] - b'0'),
+                    Some(c) if c.len() == 1 => KeyCode::Char(c.as_bytes()[0] as char),
+                    _ => return,
+                };
+                return self.key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            if let Some(name) = ui::group_at(self, m.column, m.row) {
+                let all = self.groups.iter().find(|g| g.name == name).map_or(Vec::new(), |g| g.members.clone());
+                return self.choose(all);
+            }
+        }
         let Some(e) = &mut self.everyone else { return };
         let p = (m.column as f32 + 0.5 - area.x as f32, (m.row as f32 + 0.5 - area.y as f32) * 2.0);
         match m.kind {

@@ -11,7 +11,9 @@ use crate::plain::{parse_command, pick_contact, Command};
 use crate::{paths, text, ui};
 
 mod everyone;
+mod groups;
 pub use everyone::{join, Everyone, WORDS};
+pub use groups::Group;
 
 /// How much of a conversation is loaded at first; scrolling up doubles it.
 const PAGE: u32 = 200;
@@ -58,6 +60,7 @@ pub enum Tag {
     Transfers,
     Talk(String),
     Recent,
+    Groups,
     Saved(String),
     Ticket,
     Added,
@@ -106,7 +109,10 @@ pub fn account(id: &str) -> &str {
 
 pub struct Person {
     pub id: String,
+    /// The label they were given here, or else their own.
     pub name: String,
+    pub real: String,
+    pub colour: usize,
     pub online: bool,
     pub path: Option<String>,
     pub unread: u64,
@@ -141,6 +147,8 @@ pub struct Msg {
     pub body: String,
     pub ts: f64,
     pub delivered: bool,
+    /// The agent it is for did not get it, because of its group.
+    pub held: bool,
     /// Why a file of ours will not get there.
     pub failed: Option<String>,
     pub born: f64,
@@ -243,6 +251,7 @@ pub struct Toast {
 pub enum Over {
     Find { edit: Edit, pick: usize },
     Ask { what: What, edit: Edit, pick: Option<usize>, pasted: bool },
+    Pick { title: String, list: Vec<Choice>, pick: usize },
     Page { page: Page, up: usize },
 }
 
@@ -255,6 +264,9 @@ pub enum What {
     Downloads,
     Backup,
     Remove { id: String },
+    Group { ids: Vec<String> },
+    Rename { group: String },
+    Label { id: String },
 }
 
 impl What {
@@ -285,6 +297,12 @@ pub enum Action {
     Backup,
     MyId,
     Quit,
+    Prompt(What),
+    Colours(Vec<String>),
+    /// Write to these.
+    Choose(Vec<String>),
+    /// Ask gossipd for this, and say so once it is done.
+    Call(&'static str, Value, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -297,9 +315,12 @@ pub enum Eyes {
 
 pub struct Choice {
     pub name: String,
+    /// Also found by this.
+    pub also: String,
     pub note: String,
     /// Somebody: whether they are an agent, and whether they are there.
     pub who: Option<(bool, bool)>,
+    pub colour: Option<usize>,
     pub action: Action,
 }
 
@@ -364,6 +385,7 @@ pub struct App {
     pub copied: Option<bool>,
     /// `None` until the first answer.
     pub people: Option<Vec<Person>>,
+    pub groups: Vec<Group>,
     pub current: Option<String>,
     pub opened: f64,
     pub talks: HashMap<String, Talk>,
@@ -405,6 +427,7 @@ impl App {
             hurry: false,
             copied: None,
             people: None,
+            groups: Vec::new(),
             current: None,
             opened: -9.0,
             talks: HashMap::new(),
@@ -453,6 +476,7 @@ impl App {
                 }
                 self.linked = true;
                 self.stale = true;
+                self.ask(Tag::Groups, "group/list", json!({}));
                 self.ask(Tag::Transfers, "transfer/list", json!({}));
                 for t in self.talks.values_mut() {
                     (t.loaded, t.loading) = (false, 0);
@@ -639,6 +663,7 @@ impl App {
             sent: account(&from) == self.me,
             // Between us and our agents nothing has to travel.
             delivered: m["delivered"].as_bool().unwrap_or(account(&from) != self.me || account(&to) == self.me),
+            held: m["held"] == true,
             from,
             to,
             kind: s(m, "kind"),
@@ -710,7 +735,11 @@ impl App {
             let cwd = std::env::current_dir().ok().and_then(|d| d.to_str().map(text::tilde));
             Edit::new(&format!("{}/", cwd.unwrap_or_else(|| "~".into()).trim_end_matches('/')))
         } else {
-            Edit::default()
+            Edit::new(match &what {
+                What::Rename { group } => group,
+                What::Label { id } => self.named(id).filter(|p| p.name != p.real).map_or("", |p| &p.name),
+                _ => "",
+            })
         };
         self.show(Over::Ask { what, edit, pick: None, pasted: false });
     }
@@ -1066,7 +1095,7 @@ impl App {
             f(self, id);
             return true;
         }
-        let list = json!(self.people.iter().flatten().map(|p| json!({"id": p.id, "name": p.name})).collect::<Vec<_>>());
+        let list = json!(self.people.iter().flatten().map(|p| json!({"id": p.id, "name": p.real, "label": p.name})).collect::<Vec<_>>());
         match pick_contact(&list, who) {
             Ok((id, _)) => f(self, id),
             Err(e) => {
@@ -1142,6 +1171,14 @@ impl App {
                 self.say(format!("Your id, copied: {}", self.me));
             }
             Action::Quit => self.out.push(Effect::Quit),
+            Action::Prompt(what) => self.prompt(what),
+            Action::Colours(ids) => self.show(self.colours(ids)),
+            Action::Choose(ids) => self.choose(ids),
+            Action::Call(method, params, said) => {
+                if !self.cut_off() {
+                    self.ask(if said.is_empty() { Tag::Quiet } else { Tag::Done(said) }, method, params);
+                }
+            }
         }
     }
 
@@ -1150,7 +1187,7 @@ impl App {
     /// People and things to do that fit `query`, best first.
     pub fn choices(&self, query: &str) -> Vec<Choice> {
         let mut all: Vec<Choice> = Vec::new();
-        let mut add = |name: String, note: String, action| all.push(Choice { name, note, who: None, action });
+        let mut add = |name: String, note: String, action| all.push(Choice { name, also: String::new(), note, who: None, colour: None, action });
         let person = self.person();
         if let Some(p) = person.filter(|p| !p.own) {
             add(format!("Send {} a file", p.name), "Ctrl+O".into(), Action::SendFile);
@@ -1167,6 +1204,10 @@ impl App {
                 add(format!("Files from {}: {what}", p.name), now, Action::Files(p.id.clone(), rule));
             }
         }
+        if let Some(p) = person {
+            add(format!("Label for {}", p.name), String::new(), Action::Prompt(What::Label { id: p.id.clone() }));
+            add(format!("Colour of {}", p.name), String::new(), Action::Colours(vec![p.id.clone()]));
+        }
         add("Where received files go".into(), String::new(), Action::Downloads);
         add("Back up my profile".into(), String::new(), Action::Backup);
         add("My id".into(), String::new(), Action::MyId);
@@ -1177,6 +1218,8 @@ impl App {
         add("Close gossip".into(), "Ctrl+Q".into(), Action::Quit);
         let people = self.people.iter().flatten().map(|p| Choice {
             name: p.name.clone(),
+            also: p.real.clone(),
+            colour: None,
             note: match &p.last {
                 _ if p.unread > 0 => format!("{} new", p.unread),
                 Some(l) => format!("last message {}", ui::when(l.ts, self.clock)),
@@ -1186,7 +1229,7 @@ impl App {
             action: Action::Open(p.id.clone()),
         });
         let q = query.trim().to_lowercase();
-        let mut hits: Vec<(u8, Choice)> = people.chain(all).filter_map(|c| Some((fit(&c.name.to_lowercase(), &q)?, c))).collect();
+        let mut hits: Vec<(u8, Choice)> = people.chain(all).filter_map(|c| Some((fit(&c.name.to_lowercase(), &q).or_else(|| fit(&c.also.to_lowercase(), &q))?, c))).collect();
         hits.sort_by_key(|(rank, _)| *rank);
         hits.into_iter().map(|(_, c)| c).collect()
     }
@@ -1221,6 +1264,16 @@ impl App {
                     _ => {}
                 }
                 self.over = Some(Over::Find { edit, pick });
+            }
+            Over::Pick { title, mut list, mut pick } => {
+                match k.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => return self.act(list.swap_remove(pick).action),
+                    KeyCode::Up | KeyCode::BackTab => pick = (pick + list.len() - 1) % list.len(),
+                    KeyCode::Down | KeyCode::Tab => pick = (pick + 1) % list.len(),
+                    _ => {}
+                }
+                self.over = Some(Over::Pick { title, list, pick });
             }
             Over::Ask { what, mut edit, mut pick, pasted } => {
                 let list = if what.takes_path() { paths::complete(&edit.text) } else { Vec::new() };
@@ -1305,6 +1358,10 @@ impl App {
                 }
                 self.ask(Tag::Removed(id.clone()), "contact/remove", json!({"id": id}));
             }
+            what @ (What::Group { .. } | What::Rename { .. }) if typed.is_empty() => again(self, what, "Give the group a name, or press Esc"),
+            What::Group { ids } => self.group(&typed, ids),
+            What::Rename { group } => self.ask(Tag::Quiet, "group/set", json!({"name": group, "rename": typed})),
+            What::Label { id } => self.ask(Tag::Quiet, "look/set", json!({"ids": [id], "label": typed})),
         }
     }
 
@@ -1327,9 +1384,9 @@ impl App {
                         self.talks.entry(to).or_default().give_back(&text);
                     }
                     Tag::Told { to, text } => return self.not_told(to, text, &e),
-                    Tag::People | Tag::Transfers | Tag::Talk(_) | Tag::Saved(_) if !self.linked => return,
+                    Tag::People | Tag::Transfers | Tag::Groups | Tag::Talk(_) | Tag::Saved(_) if !self.linked => return,
                     // An older daemon doesn't keep read marks.
-                    Tag::Quiet | Tag::Recent if e.starts_with("unknown method") => return,
+                    Tag::Quiet | Tag::Recent | Tag::Groups if e.starts_with("unknown method") => return,
                     _ => {}
                 }
                 return self.warn(e);
@@ -1344,6 +1401,7 @@ impl App {
             }
             Tag::Talk(id) => self.set_talk(&id, &v),
             Tag::Recent => self.set_recent(&v),
+            Tag::Groups => self.set_groups(&v),
             Tag::Saved(id) => {
                 let files = v.as_array().into_iter().flatten().filter(|f| f["direction"] == "received");
                 let saved = files.filter_map(|f| Some((s(f, "key"), f["path"].as_str()?.to_string())));
@@ -1409,8 +1467,11 @@ impl App {
             let was = old.get(&id);
             let (online, unread) = (c["online"] == true, c["unread"].as_u64().unwrap_or(0));
             let l = &c["last"];
+            let (real, label) = (text::line(&s(c, "name")), text::line(&s(c, "label")));
             Person {
-                name: text::line(&s(c, "name")),
+                name: if label.is_empty() { real.clone() } else { label },
+                real,
+                colour: groups::colour_of(&id, &s(c, "colour")),
                 path: c["path"].as_str().map(str::to_string),
                 undelivered: c["undelivered"].as_u64().unwrap_or(0),
                 turned_away: c["turned-away"] == true,
@@ -1620,6 +1681,7 @@ impl App {
                     self.say(format!("{by} added {} to your contacts", text::line(&s(p, "name"))));
                 }
             }
+            "group/changed" => self.ask(Tag::Groups, "group/list", json!({})),
             "msg/read" | "peer/presence" | "queue/update" => self.stale = true,
             "transfer/update" => {
                 self.set_transfer(p, false);
@@ -1638,8 +1700,8 @@ impl App {
                     self.offers.push(Offer {
                         id,
                         page: self.pages(&from, &to).into_iter().next().unwrap_or_default(),
-                        for_name: to.split_once('/').map_or(String::new(), |(_, agent)| text::line(agent)),
-                        from_name: text::line(&s(p, "from-name")),
+                        for_name: to.split_once('/').map_or(String::new(), |(_, agent)| self.called(&to, &text::line(agent)).to_string()),
+                        from_name: self.called(&from, &text::line(&s(p, "from-name"))).to_string(),
                         name: text::line(&s(p, "name")),
                         size: p["size"].as_u64().unwrap_or(0),
                         born: self.now,
