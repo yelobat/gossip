@@ -1,3 +1,4 @@
+mod agents;
 mod blob;
 mod docs;
 mod keys;
@@ -19,12 +20,18 @@ use tokio::sync::mpsc;
 #[derive(Clone)]
 pub struct ClientHandle {
     id: u64,
+    /// The agent this client works for; empty for the person's own apps.
+    agent: Arc<str>,
     tx: mpsc::UnboundedSender<Arc<Vec<u8>>>,
 }
 
 impl ClientHandle {
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub fn agent(&self) -> &str {
+        &self.agent
     }
 
     fn send(&self, payload: &Value) {
@@ -45,6 +52,8 @@ impl ClientHandle {
 #[derive(Clone, Default)]
 pub struct Notifier {
     clients: Arc<Mutex<Vec<ClientHandle>>>,
+    /// Our account's id, once known.
+    me: Arc<std::sync::OnceLock<String>>,
 }
 
 impl Notifier {
@@ -56,13 +65,23 @@ impl Notifier {
         self.clients.lock().unwrap().push(handle);
     }
 
+    /// Tell the person's apps, and those agents `params` names as `from` or
+    /// `to`: they don't hear of anything else.
     pub fn notify(&self, method: &str, params: Value) {
-        let payload = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        let bytes = Arc::new(encode_frame(payload.to_string().as_bytes()));
+        let concerns = |agent: &str| {
+            ["from", "to"].iter().any(|k| {
+                let (account, name) = agents::split(params[k].as_str().unwrap_or_default());
+                name == agent && self.me.get().is_some_and(|me| me == account)
+            })
+        };
+        let bytes = {
+            let payload = json!({"jsonrpc": "2.0", "method": method, "params": &params});
+            Arc::new(encode_frame(payload.to_string().as_bytes()))
+        };
         self.clients
             .lock()
             .unwrap()
-            .retain(|c| c.tx.send(bytes.clone()).is_ok());
+            .retain(|c| !(c.agent.is_empty() || concerns(&c.agent)) || c.tx.send(bytes.clone()).is_ok());
     }
 
     pub fn notify_client(&self, id: u64, method: &str, params: Value) {

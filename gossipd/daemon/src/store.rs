@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use gossipd_core::log::LogEntry;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use crate::state::now_ts;
 
@@ -43,6 +43,53 @@ pub struct DocRow {
     pub name: String,
     pub state: String,
     pub inviter: Option<String>,
+}
+
+/// An agent of ours that has been here.
+pub struct AgentRow {
+    pub name: String,
+    /// What it said about itself, as JSON.
+    pub info: String,
+    pub last: f64,
+}
+
+/// Messages that are shown together.
+pub enum View<'a> {
+    /// Between one of us (the person is "", or an agent) and one of `peer`:
+    /// a contact, or our own account.
+    Talk { ours: &'a str, peer: [u8; 32], theirs: &'a str },
+    /// All that an agent of ours says and hears.
+    Agent(&'a str),
+}
+
+impl View<'_> {
+    /// SQL for what our side said, and for what it heard.
+    fn halves(&self) -> [&'static str; 2] {
+        match self {
+            // What is for an agent we don't have is the person's.
+            View::Talk { ours: "", .. } => [
+                "author=:me AND recipient=:peer AND by_agent=:ours AND for_agent=:theirs",
+                "author=:peer AND recipient=:me AND by_agent=:theirs
+                   AND (for_agent='' OR for_agent NOT IN (SELECT name FROM agents)) AND :ours=''",
+            ],
+            View::Talk { .. } => [
+                "author=:me AND recipient=:peer AND by_agent=:ours AND for_agent=:theirs",
+                "author=:peer AND recipient=:me AND by_agent=:theirs AND for_agent=:ours",
+            ],
+            View::Agent(_) => [
+                "by_agent=:ours AND by_agent!='' AND author=:me AND :peer=:me AND :theirs=''",
+                "for_agent=:ours AND for_agent!='' AND recipient=:me AND :peer=:me AND :theirs=''",
+            ],
+        }
+    }
+
+    /// Who `:peer`, `:ours` and `:theirs` are.
+    fn parties(&self, me: &[u8; 32]) -> ([u8; 32], &str, &str) {
+        match *self {
+            View::Talk { ours, peer, theirs } => (peer, ours, theirs),
+            View::Agent(name) => (*me, name, ""),
+        }
+    }
 }
 
 pub struct Store {
@@ -100,11 +147,19 @@ impl Store {
                seq INTEGER NOT NULL,
                started REAL NOT NULL,
                state TEXT NOT NULL,
-               error TEXT);",
+               error TEXT);
+             CREATE TABLE IF NOT EXISTS agents(
+               name TEXT PRIMARY KEY,
+               info TEXT NOT NULL,
+               last REAL NOT NULL);",
         )?;
 
         let _ = conn.execute("ALTER TABLE contacts ADD COLUMN onion TEXT", []);
         let _ = conn.execute("ALTER TABLE log ADD COLUMN got REAL", []);
+        for label in ["by_agent", "for_agent"] {
+            let _ = conn.execute(&format!("ALTER TABLE log ADD COLUMN {label} TEXT NOT NULL DEFAULT ''"), []);
+            conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS log_{label} ON log({label}) WHERE {label}!=''"))?;
+        }
         Ok(Self { conn })
     }
 
@@ -247,6 +302,7 @@ impl Store {
         self.conn.execute("DELETE FROM queue WHERE recipient=?1", params![c.master_pub]).expect("queue delete");
         self.meta_del(&format!("filepol:{}", c.id));
         self.meta_del(&read_key(&c.id));
+        self.meta_del(&format!("agents:{}", c.id));
     }
 
     pub fn contacts(&self) -> Vec<Contact> {
@@ -285,8 +341,8 @@ impl Store {
     pub fn append(&self, e: &LogEntry) -> bool {
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO log(author,recipient,seq,kind,body,ts,sig,got)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT OR IGNORE INTO log(author,recipient,seq,kind,body,ts,sig,got,by_agent,for_agent)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     e.author,
                     e.recipient,
@@ -295,7 +351,9 @@ impl Store {
                     e.body,
                     e.ts,
                     e.sig,
-                    now_ts()
+                    now_ts(),
+                    e.by,
+                    e.to
                 ],
             )
             .expect("log append")
@@ -328,7 +386,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT author,recipient,seq,kind,body,ts,sig FROM log
+                "SELECT author,recipient,seq,kind,body,ts,sig,by_agent,for_agent FROM log
                  WHERE author=?1 AND recipient=?2 AND seq>?3 ORDER BY seq",
             )
             .expect("entries query");
@@ -338,20 +396,32 @@ impl Store {
         rows.filter_map(Result::ok).collect()
     }
 
-    pub fn history(&self, me: &[u8; 32], peer: &[u8; 32], limit: u32) -> Vec<LogEntry> {
+    /// The newest messages of `view`, oldest first.
+    pub fn history(&self, me: &[u8; 32], view: &View, limit: u32) -> Vec<LogEntry> {
+        self.shown(me, view, "", limit)
+    }
+
+    /// The files of `view`, oldest first.
+    pub fn file_entries(&self, me: &[u8; 32], view: &View) -> Vec<LogEntry> {
+        self.shown(me, view, "AND kind='file'", u32::MAX)
+    }
+
+    fn shown(&self, me: &[u8; 32], view: &View, and: &str, limit: u32) -> Vec<LogEntry> {
+        let ([said, heard], (peer, ours, theirs)) = (view.halves(), view.parties(me));
         let mut stmt = self
             .conn
-            .prepare(
-                &format!(
-                    "SELECT author,recipient,seq,kind,body,{} AS shown,sig FROM log
-                     WHERE (author=?1 AND recipient=?2) OR (author=?2 AND recipient=?1)
-                     ORDER BY shown DESC, rowid DESC LIMIT ?3",
-                    shown_ts()
-                ),
-            )
+            .prepare(&format!(
+                "SELECT author,recipient,seq,kind,body,{} AS shown,sig,by_agent,for_agent FROM log
+                 WHERE (({said}) OR ({heard})) {and}
+                 ORDER BY shown DESC, rowid DESC LIMIT :limit",
+                shown_ts()
+            ))
             .expect("history query");
         let mut entries: Vec<LogEntry> = stmt
-            .query_map(params![me, peer, limit], row_to_entry)
+            .query_map(
+                named_params! {":me": me, ":peer": peer, ":ours": ours, ":theirs": theirs, ":limit": limit},
+                row_to_entry,
+            )
             .expect("history rows")
             .filter_map(Result::ok)
             .collect();
@@ -359,34 +429,35 @@ impl Store {
         entries
     }
 
-    /// The newest entry between us and `peer` that belongs in a conversation.
-    pub fn last_entry(&self, me: &[u8; 32], peer: &[u8; 32]) -> Option<LogEntry> {
-        let newest = |author: &[u8; 32], recipient: &[u8; 32]| {
+    /// The newest entry of `view` that belongs in a conversation.
+    pub fn last_entry(&self, me: &[u8; 32], view: &View) -> Option<LogEntry> {
+        let (peer, ours, theirs) = view.parties(me);
+        // Each half on its own, so that an index finds it without sorting.
+        let newest = |half: &str| {
             self.conn
                 .query_row(
                     &format!(
-                        "SELECT author,recipient,seq,kind,body,{},sig FROM log
-                         WHERE author=?1 AND recipient=?2
-                           AND kind IN ('chat','file','file-declined','doc-invite')
-                         ORDER BY seq DESC LIMIT 1",
-                        shown_ts()
+                        "SELECT author,recipient,seq,kind,body,{},sig,by_agent,for_agent,rowid FROM log
+                         WHERE {half} AND kind IN ('chat','file','file-declined','doc-invite')
+                         ORDER BY {} DESC LIMIT 1",
+                        shown_ts(),
+                        if matches!(view, View::Agent(_)) { "rowid" } else { "seq" },
                     ),
-                    params![author, recipient],
-                    row_to_entry,
+                    named_params! {":me": me, ":peer": peer, ":ours": ours, ":theirs": theirs},
+                    |r| Ok((r.get::<_, i64>(9)?, row_to_entry(r)?)),
                 )
                 .optional()
                 .ok()
                 .flatten()
         };
-        match (newest(me, peer), newest(peer, me)) {
-            (Some(a), Some(b)) => Some(if a.ts > b.ts { a } else { b }),
-            (a, b) => a.or(b),
-        }
+        let both = view.halves().map(newest);
+        both.into_iter().flatten().max_by_key(|(row, _)| *row).map(|(_, e)| e)
     }
 
-    /// Everything `c` sent us so far is read. False if it already was.
-    pub fn mark_read(&self, me: &[u8; 32], c: &Contact) -> bool {
-        let (key, upto) = (read_key(&c.id), self.frontier(&c.master_pub, me).to_string());
+    /// The person has read everything that came from `address`, one of
+    /// `account`. False if that was so already.
+    pub fn mark_read(&self, me: &[u8; 32], address: &str, account: &[u8; 32]) -> bool {
+        let (key, upto) = (read_key(address), self.frontier(account, me).to_string());
         let changed = self.meta_get(&key).as_deref() != Some(&upto);
         if changed {
             self.meta_set(&key, &upto);
@@ -398,39 +469,73 @@ impl Store {
     /// there counts as read.
     pub fn start_read_mark(&self, me: &[u8; 32], c: &Contact) {
         if self.meta_get(&read_key(&c.id)).is_none() {
-            self.mark_read(me, c);
+            self.mark_read(me, &c.id, &c.master_pub);
         }
     }
 
-    pub fn unread(&self, me: &[u8; 32], c: &Contact) -> u64 {
-        let read: i64 = self.meta_get(&read_key(&c.id)).and_then(|v| v.parse().ok()).unwrap_or(i64::MAX);
+    /// How much of what `address` (`theirs` of `account`) told the person is new.
+    pub fn unread(&self, me: &[u8; 32], address: &str, account: &[u8; 32], theirs: &str) -> u64 {
+        // An agent turns up with its first message, which is new.
+        let start = if theirs.is_empty() { i64::MAX } else { 0 };
+        let read: i64 = self.meta_get(&read_key(address)).and_then(|v| v.parse().ok()).unwrap_or(start);
+        let view = View::Talk { ours: "", peer: *account, theirs };
+        let [_, heard] = view.halves();
         self.conn
             .query_row(
-                "SELECT COUNT(*) FROM log WHERE author=?1 AND recipient=?2 AND seq>?3
-                   AND kind IN ('chat','file','doc-invite')",
-                params![c.master_pub, me, read],
+                &format!("SELECT COUNT(*) FROM log WHERE {heard} AND seq>:read AND kind IN ('chat','file','doc-invite')"),
+                named_params! {":me": me, ":peer": account, ":ours": "", ":theirs": theirs, ":read": read},
                 |r| r.get::<_, i64>(0),
             )
             .unwrap_or(0) as u64
     }
 
-    pub fn file_entries(&self, me: &[u8; 32], peer: &[u8; 32]) -> Vec<LogEntry> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                &format!(
-                    "SELECT author,recipient,seq,kind,body,{} AS shown,sig FROM log
-                     WHERE kind='file'
-                       AND ((author=?1 AND recipient=?2) OR (author=?2 AND recipient=?1))
-                     ORDER BY shown, rowid",
-                    shown_ts()
-                ),
+    /// Note that our agent `name` is here, and what it says about itself.
+    pub fn agent_set(&self, name: &str, info: &str, now: f64) {
+        self.conn
+            .execute(
+                "INSERT INTO agents(name,info,last) VALUES(?1,?2,?3)
+                 ON CONFLICT(name) DO UPDATE SET info=excluded.info, last=excluded.last",
+                params![name, info, now],
             )
-            .expect("files query");
-        stmt.query_map(params![me, peer], row_to_entry)
-            .expect("files rows")
-            .filter_map(Result::ok)
-            .collect()
+            .expect("agent write");
+    }
+
+    pub fn agents(&self) -> Vec<AgentRow> {
+        let mut stmt = self.conn.prepare("SELECT name,info,last FROM agents ORDER BY name").expect("agents query");
+        stmt.query_map([], |r| Ok(AgentRow { name: r.get(0)?, info: r.get(1)?, last: r.get(2)? }))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn has_agent(&self, name: &str) -> bool {
+        self.conn.query_row("SELECT 1 FROM agents WHERE name=?1", [name], |_| Ok(())).is_ok()
+    }
+
+    /// How many messages an agent of ours sent, and how many it got.
+    pub fn agent_counts(&self, me: &[u8; 32], name: &str) -> (u64, u64) {
+        let count = |half: &str| {
+            let sql = format!("SELECT COUNT(*) FROM log WHERE {half} AND kind IN ('chat','file')");
+            let named = named_params! {":me": me, ":peer": me, ":ours": name, ":theirs": ""};
+            self.conn.query_row(&sql, named, |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+        };
+        let [said, heard] = View::Agent(name).halves();
+        (count(said), count(heard))
+    }
+
+    /// Which agents wrote and should get a message ("" for the person).
+    pub fn labels(&self, author: &[u8; 32], recipient: &[u8; 32], seq: u64) -> Option<(String, String)> {
+        self.conn
+            .query_row(
+                "SELECT by_agent,for_agent FROM log WHERE author=?1 AND recipient=?2 AND seq=?3",
+                params![author, recipient, seq as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+    }
+
+    /// Its messages stay; those to it are the person's from now on.
+    pub fn agent_remove(&self, name: &str) -> bool {
+        self.conn.execute("DELETE FROM agents WHERE name=?1", [name]).unwrap_or(0) > 0
     }
 
     pub fn enqueue(&self, recipient: &[u8; 32], seq: u64) {
@@ -442,25 +547,11 @@ impl Store {
             .expect("enqueue");
     }
 
-    pub fn dequeue_up_to(&self, recipient: &[u8; 32], seq: u64) -> Vec<u64> {
-        let flushed: Vec<u64> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT seq FROM queue WHERE recipient=?1 AND seq<=?2 ORDER BY seq")
-                .expect("queue query");
-            stmt.query_map(params![recipient, seq as i64], |r| {
-                r.get::<_, i64>(0).map(|v| v as u64)
-            })
-            .expect("queue rows")
-            .filter_map(Result::ok)
-            .collect()
-        };
-        self.conn
-            .execute(
-                "DELETE FROM queue WHERE recipient=?1 AND seq<=?2",
-                params![recipient, seq as i64],
-            )
-            .expect("dequeue");
+    /// Take those of `sent` up to `upto` off the queue; returns which were on it.
+    pub fn dequeue(&self, recipient: &[u8; 32], upto: u64, sent: &[u64]) -> Vec<u64> {
+        let mut stmt = self.conn.prepare("DELETE FROM queue WHERE recipient=?1 AND seq=?2").expect("dequeue");
+        let mut flushed = sent.to_vec();
+        flushed.retain(|seq| *seq <= upto && stmt.execute(params![recipient, *seq as i64]).unwrap_or(0) > 0);
         flushed
     }
 
@@ -620,6 +711,8 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<LogEntry> {
         body: r.get(4)?,
         ts: r.get(5)?,
         sig: r.get(6)?,
+        by: r.get(7)?,
+        to: r.get(8)?,
     })
 }
 
@@ -658,8 +751,9 @@ mod tests {
         assert_eq!(s.frontier(&me.public().to_bytes(), &peer), 3);
         assert_eq!(s.entries_after(&me.public().to_bytes(), &peer, 1).len(), 2);
         assert_eq!(s.queued().len(), 3);
-        assert_eq!(s.dequeue_up_to(&peer, 2), vec![1, 2]);
-        assert_eq!(s.queued().len(), 1);
+        assert_eq!(s.dequeue(&peer, 2, &[2, 3]), vec![2], "1 wasn't sent, 3 didn't arrive");
+        assert_eq!(s.queued().iter().map(|q| q.seq).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(s.dequeue(&peer, 3, &[1, 2, 3]), vec![1, 3]);
     }
 
     fn row(id: &str, state: &str, started: f64) -> TransferRow {
@@ -708,25 +802,107 @@ mod tests {
         assert_eq!(ids, ["b", "c", "d"]);
     }
 
+    /// The owner's talk, each agent's, and what they tell each other.
+    #[test]
+    fn everyone_has_their_own_conversations() {
+        let s = store();
+        let (me, k) = (MasterKey::from_bytes(&[1; 32]), MasterKey::from_bytes(&[2; 32]));
+        let (mine, sam) = (me.public().to_bytes(), k.public().to_bytes());
+        for name in ["claude", "bot"] {
+            s.agent_set(name, "{}", 1.0);
+        }
+        let say = |by: &str, to: &str, body: &str| {
+            let seq = s.next_seq(&mine, &sam);
+            s.append(&LogEntry::sign_as(&me, sam, seq, "chat", body, now_ts(), by, to));
+        };
+        let hear = |by: &str, to: &str, body: &str| {
+            let seq = s.next_seq(&sam, &mine);
+            s.append(&LogEntry::sign_as(&k, mine, seq, "chat", body, now_ts(), by, to));
+        };
+        let local = |by: &str, to: &str, body: &str| {
+            let seq = s.next_seq(&mine, &mine);
+            s.append(&LogEntry::sign_as(&me, mine, seq, "chat", body, now_ts(), by, to));
+        };
+        say("", "", "me to sam");
+        hear("", "", "sam to me");
+        say("claude", "rev", "claude to rev");
+        hear("rev", "claude", "rev to claude");
+        hear("rev", "", "rev to me");
+        hear("", "claude", "sam to claude");
+        hear("", "gone", "sam to an agent I don't have");
+        local("", "claude", "do this");
+        local("claude", "", "done");
+        local("claude", "bot", "claude to bot");
+        let read = |v: View| s.history(&mine, &v, 50).into_iter().map(|e| e.body).collect::<Vec<_>>();
+        let talk = |ours, peer, theirs| read(View::Talk { ours, peer, theirs });
+        assert_eq!(talk("", sam, ""), ["me to sam", "sam to me", "sam to an agent I don't have"]);
+        assert_eq!(talk("", sam, "rev"), ["rev to me"]);
+        assert_eq!(talk("claude", sam, "rev"), ["claude to rev", "rev to claude"]);
+        assert_eq!(talk("claude", sam, ""), ["sam to claude"]);
+        assert_eq!(talk("bot", sam, ""), [""; 0]);
+        assert_eq!(talk("", mine, "claude"), ["do this", "done"]);
+        assert_eq!(talk("claude", mine, ""), ["do this", "done"]);
+        assert_eq!(talk("bot", mine, "claude"), ["claude to bot"]);
+        assert_eq!(
+            read(View::Agent("claude")),
+            ["claude to rev", "rev to claude", "sam to claude", "do this", "done", "claude to bot"]
+        );
+        assert_eq!(read(View::Agent("bot")), ["claude to bot"]);
+        assert_eq!(read(View::Agent("nobody")), [""; 0]);
+        let last = |v: View| s.last_entry(&mine, &v).map(|e| e.body);
+        assert_eq!(last(View::Agent("claude")).as_deref(), Some("claude to bot"));
+        assert_eq!(last(View::Talk { ours: "", peer: sam, theirs: "" }).as_deref(), Some("sam to an agent I don't have"));
+        assert_eq!(last(View::Talk { ours: "bot", peer: sam, theirs: "" }), None);
+        // Only what is for the owner waits for the owner.
+        assert_eq!(s.unread(&mine, "gsp1-sam/rev", &sam, "rev"), 1);
+        assert_eq!(s.unread(&mine, "gsp1-me/claude", &mine, "claude"), 1);
+        assert!(s.mark_read(&mine, "gsp1-sam/rev", &sam));
+        assert_eq!(s.unread(&mine, "gsp1-sam/rev", &sam, "rev"), 0);
+        assert_eq!((s.agent_counts(&mine, "claude"), s.agent_counts(&mine, "bot")), ((3, 3), (0, 1)));
+        assert_eq!(s.labels(&sam, &mine, 2), Some(("rev".into(), "claude".into())));
+        assert_eq!(s.labels(&sam, &mine, 99), None);
+        assert!(s.has_agent("claude") && !s.has_agent("gone") && !s.has_agent(""));
+        // Labels survive, or what waits for a contact would no longer verify.
+        assert!(s.entries_after(&mine, &sam, 0).iter().all(LogEntry::verify));
+        // An agent started later finds what was sent to it.
+        s.agent_set("gone", "{}", 2.0);
+        assert_eq!(talk("gone", sam, ""), ["sam to an agent I don't have"]);
+        assert_eq!(talk("", sam, ""), ["me to sam", "sam to me"]);
+    }
+
+    #[test]
+    fn agents_are_remembered() {
+        let s = store();
+        s.agent_set("claude", r#"{"about":"x"}"#, 5.0);
+        s.agent_set("claude", r#"{"about":"y"}"#, 9.0);
+        s.agent_set("bot", "{}", 7.0);
+        let all = s.agents();
+        assert_eq!(all.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["bot", "claude"]);
+        assert_eq!((all[1].info.as_str(), all[1].last), (r#"{"about":"y"}"#, 9.0));
+        assert!(s.agent_remove("bot") && !s.agent_remove("bot"));
+        assert_eq!(s.agents().len(), 1);
+    }
+
     /// Contacts date their messages themselves.
     #[test]
     fn nothing_is_shown_as_sent_later_than_it_arrived() {
         let s = store();
         let (me, k) = (MasterKey::from_bytes(&[1; 32]), MasterKey::from_bytes(&[2; 32]));
         let (mine, theirs) = (me.public().to_bytes(), k.public().to_bytes());
+        let talk = View::Talk { ours: "", peer: theirs, theirs: "" };
         for (seq, ts) in [(1, 1e300), (2, -1e300), (3, 1.7e9)] {
             s.append(&LogEntry::sign(&k, mine, seq, "chat", &format!("m{seq}"), ts));
         }
         let now = now_ts();
-        let shown = s.history(&mine, &theirs, 10);
+        let shown = s.history(&mine, &talk, 10);
         assert_eq!(shown.iter().map(|e| e.body.as_str()).collect::<Vec<_>>(), ["m2", "m3", "m1"]);
         assert_eq!((shown[0].ts, shown[1].ts), (0.0, 1.7e9));
         assert!((now - 60.0..=now + 1.0).contains(&shown[2].ts), "{}", shown[2].ts);
         // It keeps the time it came, so later messages come after it.
         s.append(&LogEntry::sign(&me, theirs, 1, "chat", "later", now_ts() + 0.5));
         s.append(&LogEntry::sign(&k, mine, 4, "chat", "m4", 1e300));
-        assert_eq!(s.history(&mine, &theirs, 10).iter().map(|e| e.body.clone()).collect::<Vec<_>>(), ["m2", "m3", "m1", "later", "m4"]);
-        assert!(s.last_entry(&mine, &theirs).unwrap().ts <= now_ts());
+        assert_eq!(s.history(&mine, &talk, 10).iter().map(|e| e.body.clone()).collect::<Vec<_>>(), ["m2", "m3", "m1", "later", "m4"]);
+        assert!(s.last_entry(&mine, &talk).unwrap().ts <= now_ts());
         // What we pass on is what they signed.
         assert_eq!(s.entries_after(&theirs, &mine, 0)[0].ts, 1e300);
     }
@@ -774,7 +950,7 @@ mod sig_roundtrip {
         let _ = std::fs::remove_file(dir.join("gossip.db"));
         let s = Store::open(&dir).unwrap();
         let k = MasterKey::from_bytes(&[1; 32]);
-        let e = LogEntry::sign(&k, [2; 32], 1, "chat", "hello bob", 1755741180.2868862);
+        let e = LogEntry::sign_as(&k, [2; 32], 1, "chat", "hello bob", 1755741180.2868862, "claude", "bot");
         assert!(s.append(&e));
         let back = s.entries_after(&e.author, &e.recipient, 0).remove(0);
         assert_eq!(back, e);

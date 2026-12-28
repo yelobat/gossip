@@ -1,8 +1,10 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 
 use gossipd_core::frame::{auth_frame_matches, FrameDecoder, FrameError};
+use gossipd_core::log::agent_name_ok;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,10 +32,36 @@ fn drain_frames<F: FnMut(Value) -> bool>(decoder: &mut FrameDecoder, mut on_requ
     }
 }
 
-fn make_handle(notifier: &Notifier) -> (ClientHandle, mpsc::UnboundedReceiver<Arc<Vec<u8>>>) {
+/// Clients on the control port now.
+static ATTACHED: AtomicUsize = AtomicUsize::new(0);
+/// An app that quit wanted gossip to stop, but others were using it.
+static STOP_WITH_THE_LAST: AtomicBool = AtomicBool::new(false);
+/// The person opened an app: gossip runs until they stop it, even if it was
+/// an agent that started it.
+static STAY: AtomicBool = AtomicBool::new(false);
+
+pub fn stay() {
+    STAY.store(true, SeqCst);
+    STOP_WITH_THE_LAST.store(false, SeqCst);
+}
+
+pub fn attached() -> usize {
+    ATTACHED.load(SeqCst)
+}
+
+/// Whether to stop now, for a client that would like that but not cut others
+/// off. If not, it happens when the last one leaves.
+pub fn may_stop() -> bool {
+    let alone = ATTACHED.load(SeqCst) <= 1;
+    STOP_WITH_THE_LAST.store(!alone, SeqCst);
+    alone
+}
+
+fn make_handle(notifier: &Notifier, agent: &str) -> (ClientHandle, mpsc::UnboundedReceiver<Arc<Vec<u8>>>) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let (tx, rx) = mpsc::unbounded_channel();
     let handle = ClientHandle {
+        agent: agent.into(),
         id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         tx,
     };
@@ -42,7 +70,7 @@ fn make_handle(notifier: &Notifier) -> (ClientHandle, mpsc::UnboundedReceiver<Ar
 }
 
 pub fn serve_stdio(requests: Requests, notifier: &Notifier) {
-    let (handle, mut rx) = make_handle(notifier);
+    let (handle, mut rx) = make_handle(notifier, "");
 
     tokio::task::spawn_blocking(move || {
         let mut out = std::io::stdout();
@@ -53,6 +81,7 @@ pub fn serve_stdio(requests: Requests, notifier: &Notifier) {
         }
     });
 
+    ATTACHED.fetch_add(1, SeqCst);
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
         let mut decoder = FrameDecoder::new();
@@ -72,6 +101,7 @@ pub fn serve_stdio(requests: Requests, notifier: &Notifier) {
         }
         let gone = serde_json::json!({"jsonrpc": "2.0", "method": "client/gone"});
         requests.blocking_send((gone, handle)).ok();
+        ATTACHED.fetch_sub(1, SeqCst);
     });
 }
 
@@ -135,15 +165,17 @@ async fn wait_for_lock(control_file: &Path) -> std::fs::File {
 /// `GOSSIPD_IDLE_EXIT_MS=<ms>` (set by gossip-mcp): once the last control
 /// client disconnects and none reconnects within that grace, remove the
 /// control file and shut down. Ties an agent's presence to its sessions,
-/// however they end (even SIGKILL). Off for Emacs/TUI.
+/// however they end (even SIGKILL). Off for Emacs/TUI, until one of them quits
+/// while others are attached (`may_stop`).
 #[derive(Clone)]
 struct IdleExit {
     grace: Option<std::time::Duration>,
-    clients: Arc<std::sync::atomic::AtomicUsize>,
     control_file: PathBuf,
     requests: Requests,
     notifier: Notifier,
 }
+
+const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl IdleExit {
     fn from_env(control_file: PathBuf, requests: Requests, notifier: Notifier) -> Self {
@@ -151,23 +183,23 @@ impl IdleExit {
             .ok()
             .and_then(|v| v.parse().ok())
             .map(std::time::Duration::from_millis);
-        Self { grace, clients: Arc::default(), control_file, requests, notifier }
+        Self { grace, control_file, requests, notifier }
     }
 
     fn joined(&self) {
-        self.clients.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ATTACHED.fetch_add(1, SeqCst);
     }
 
     fn left(&self) {
-        use std::sync::atomic::Ordering::SeqCst;
-        let Some(grace) = self.grace else { return };
-        if self.clients.fetch_sub(1, SeqCst) != 1 {
+        if ATTACHED.fetch_sub(1, SeqCst) != 1 {
             return;
         }
+        let wanted = STOP_WITH_THE_LAST.load(SeqCst);
+        let Some(grace) = self.grace.filter(|_| wanted || !STAY.load(SeqCst)).or(wanted.then_some(SECOND)) else { return };
         let me = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
-            if me.clients.load(SeqCst) != 0 {
+            if ATTACHED.load(SeqCst) != 0 {
                 return; // someone came back
             }
             // ponytail: a client connecting in the instant between this check
@@ -175,7 +207,7 @@ impl IdleExit {
             // point find no control file and wait for our lock instead.
             std::fs::remove_file(&me.control_file).ok();
             tracing::info!("last client gone, shutting down");
-            let (handle, _rx) = make_handle(&me.notifier);
+            let (handle, _rx) = make_handle(&me.notifier, "");
             let req = serde_json::json!({"jsonrpc": "2.0", "id": null, "method": "shutdown"});
             me.requests.send((req, handle)).await.ok();
         });
@@ -191,12 +223,10 @@ async fn serve_conn(
 ) {
     let (mut read, mut write) = stream.into_split();
     let mut decoder = FrameDecoder::new();
-    if !authenticate(&mut read, &mut decoder, &token).await {
-        return;
-    }
+    let Some(agent) = authenticate(&mut read, &mut decoder, &token).await else { return };
     idle.joined();
 
-    let (handle, mut rx) = make_handle(&notifier);
+    let (handle, mut rx) = make_handle(&notifier, &agent);
     tokio::spawn(async move {
         while let Some(bytes) = rx.recv().await {
             if write.write_all(&bytes).await.is_err() {
@@ -231,22 +261,32 @@ async fn serve_conn(
     idle.left();
 }
 
-async fn authenticate<R>(read: &mut R, decoder: &mut FrameDecoder, token: &str) -> bool
+/// The agent a client logs in as ("" for the person), if it may come in.
+async fn authenticate<R>(read: &mut R, decoder: &mut FrameDecoder, token: &str) -> Option<String>
 where
     R: AsyncReadExt + Unpin,
 {
     let mut chunk = [0u8; 8192];
     loop {
         match decoder.next_frame() {
-            Ok(Some(body)) => return auth_frame_matches(&body, token),
+            Ok(Some(body)) => return login(&body, token),
             Ok(None) => {}
-            Err(_) => return false,
+            Err(_) => return None,
         }
         let n = match read.read(&mut chunk).await {
-            Ok(0) | Err(_) => return false,
+            Ok(0) | Err(_) => return None,
             Ok(n) => n,
         };
         decoder.feed(&chunk[..n]);
+    }
+}
+
+fn login(body: &[u8], token: &str) -> Option<String> {
+    let frame: Value = serde_json::from_slice(body).ok().filter(|_| auth_frame_matches(body, token))?;
+    match &frame["agent"] {
+        Value::Null => Some(String::new()),
+        // Never the person by mistake: a name we can't use is refused.
+        name => name.as_str().filter(|n| agent_name_ok(n)).map(str::to_string),
     }
 }
 
@@ -272,3 +312,19 @@ fn restrict(path: &Path) {
 
 #[cfg(not(unix))]
 fn restrict(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_never_gets_in_as_the_person() {
+        let login = |frame: &str| login(frame.as_bytes(), "secret");
+        assert_eq!(login(r#"{"auth":"secret"}"#).as_deref(), Some(""));
+        assert_eq!(login(r#"{"auth":"secret","agent":"claude"}"#).as_deref(), Some("claude"));
+        for bad in [r#"{"auth":"wrong"}"#, r#"{"auth":"wrong","agent":"claude"}"#, r#"{"auth":"secret","agent":""}"#,
+                    r#"{"auth":"secret","agent":"a/b"}"#, r#"{"auth":"secret","agent":7}"#] {
+            assert_eq!(login(bad), None, "{bad}");
+        }
+    }
+}

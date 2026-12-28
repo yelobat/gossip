@@ -14,6 +14,8 @@ const BACKOFF_JITTER: f64 = 0.2;
 
 struct Daemon {
     child: Option<Child>,
+    /// The connection, of a client that only attached.
+    stream: Option<TcpStream>,
     out: Box<dyn Write + Send>,
     rx: mpsc::Receiver<Value>,
     stash: Vec<Value>,
@@ -46,6 +48,9 @@ fn reader(mut input: impl Read + Send + 'static) -> mpsc::Receiver<Value> {
 impl Drop for Daemon {
     /// A test that panics mustn't leave its daemon holding ports and dirs.
     fn drop(&mut self) {
+        if let Some(stream) = &self.stream {
+            stream.shutdown(std::net::Shutdown::Both).ok();
+        }
         if let Some(child) = &mut self.child {
             if child.try_wait().ok().flatten().is_none() {
                 child.kill().ok();
@@ -81,7 +86,8 @@ impl Daemon {
         transport: Value,
     ) -> Self {
         std::fs::create_dir_all(data_dir).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gossipd"));
+        let bin = envs.iter().find(|(k, _)| *k == "GOSSIPD_TEST_BIN").map_or(env!("CARGO_BIN_EXE_gossipd"), |(_, v)| v);
+        let mut cmd = Command::new(bin);
         // Port 0: let the daemon choose, as it does for a user.
         if port != 0 {
             cmd.env("GOSSIPD_BIND", format!("127.0.0.1:{port}"));
@@ -103,6 +109,7 @@ impl Daemon {
         let rx = reader(child.stdout.take().unwrap());
         let mut daemon = Self {
             child: Some(child),
+            stream: None,
             out: Box::new(stdin),
             rx,
             stash: Vec::new(),
@@ -113,6 +120,21 @@ impl Daemon {
     }
 
     fn attach(data_dir: &std::path::Path) -> Self {
+        Self::log_in(data_dir, |token| json!({"auth": token}))
+    }
+
+    /// A session of an agent that shares the account in `data_dir`.
+    fn agent(data_dir: &std::path::Path, name: &str, about: Value) -> Self {
+        let mut client = Self::log_in(data_dir, |token| json!({"auth": token, "agent": name}));
+        let mut params = json!({"data-dir": data_dir, "display-name": "not the person's name"});
+        for (k, v) in about.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        assert_eq!(client.request("init", params)["agent"], name);
+        client
+    }
+
+    fn log_in(data_dir: &std::path::Path, login: impl Fn(&str) -> Value) -> Self {
         let control = std::fs::read_to_string(data_dir.join("gossip.port")).unwrap();
         let mut lines = control.lines();
         let port: u16 = lines.next().unwrap().parse().unwrap();
@@ -121,12 +143,13 @@ impl Daemon {
         let rx = reader(stream.try_clone().unwrap());
         let mut client = Self {
             child: None,
+            stream: stream.try_clone().ok(),
             out: Box::new(stream),
             rx,
             stash: Vec::new(),
             next_id: 0,
         };
-        client.send_frame(&json!({"auth": token}));
+        client.send_frame(&login(&token));
         client
     }
 
@@ -236,6 +259,29 @@ impl Daemon {
         if let Some(child) = &mut self.child {
             child.wait().ok();
         }
+    }
+
+    /// The row of `id` in the contact list, once it is as wanted.
+    fn wait_row(&mut self, id: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let list = self.request("contact/list", json!({}));
+            if let Some(row) = list.as_array().unwrap().iter().find(|r| r["id"] == id && wanted(r)) {
+                return row.clone();
+            }
+            assert!(Instant::now() < deadline, "{id} is never as wanted: {list}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn hears(&mut self, body: &str) -> Value {
+        self.wait_notification(Duration::from_secs(20), |m, p| m == "msg/received" && p["body"] == body)
+    }
+
+    /// Everything it was told so far.
+    fn told(&mut self) -> String {
+        self.request("status", json!({}));
+        json!(self.stash).to_string()
     }
 
     fn node_id(&mut self) -> String {
@@ -1737,6 +1783,185 @@ fn an_answered_offer_is_gone_for_every_client() {
         let heard = b2.wait_notification(Duration::from_secs(10), |m, p| m == "file/answered" && p["id"] == offer["id"]);
         assert_eq!(heard["accepted"], accept);
     }
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Agents write through the person's account, under their own names, and the
+/// person sees all of it. An agent sees only what is its own.
+#[test]
+fn agents_share_the_persons_account() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("agents", &[]);
+    let a_id = a.node_id();
+    a.request("identity/setName", json!({"name": "Ann"}));
+    let work = base.join("api");
+    let mut claude =
+        Daemon::agent(&base.join("a"), "claude", json!({"about": "the api", "program": "Claude Code 2", "folder": work}));
+    let mut bot = Daemon::agent(&base.join("a"), "bot", json!({}));
+    let mut rev = Daemon::agent(&base.join("b"), "rev", json!({}));
+    let (claude_id, rev_id) = (format!("{a_id}/claude"), format!("{b_id}/rev"));
+
+    // Both people see who is there; where it works is told to nobody else.
+    let row = a.wait_row(&claude_id, |r| r["online"] == true);
+    assert_eq!((&row["kind"], &row["mine"], &row["name"]), (&json!("agent"), &json!(true), &json!("claude")));
+    assert_eq!((&row["about"], &row["folder"], &row["sessions"]), (&json!("the api"), &json!(work), &json!(1)));
+    let row = b.wait_row(&claude_id, |r| r["online"] == true && r["about"] == "the api");
+    assert_eq!((&row["name"], &row["program"]), (&json!("a/claude"), &json!("Claude Code 2")));
+    assert!(row["folder"].is_null() && row["mine"].is_null(), "{row}");
+    a.wait_row(&rev_id, |r| r["online"] == true);
+
+    // Agent to agent, on two computers.
+    a.request("msg/send", json!({"to": b_id, "body": "between people"}));
+    b.hears("between people");
+    claude.request("msg/send", json!({"to": rev_id, "body": "is it ready?"}));
+    for heard in [rev.hears("is it ready?"), b.hears("is it ready?")] {
+        assert_eq!((&heard["from"], &heard["from-name"]), (&json!(claude_id), &json!("a/claude")));
+        assert_eq!((&heard["to"], &heard["to-name"]), (&json!(rev_id), &json!("rev")));
+    }
+    rev.request("msg/send", json!({"to": claude_id, "body": "nearly"}));
+    assert_eq!(claude.hears("nearly")["from-name"], "b/rev");
+    assert_eq!(a.hears("nearly")["to"], json!(claude_id));
+    let talk = ["is it ready?", "nearly"];
+    assert_eq!(history_bodies(&mut claude, &rev_id), talk);
+    assert_eq!(history_bodies(&mut rev, &claude_id), talk);
+    assert_eq!(history_bodies(&mut a, &claude_id), talk, "the person can follow it");
+    assert_eq!(history_bodies(&mut b, &rev_id), talk);
+
+    // It isn't mixed up with the person's own conversation, nor new to them.
+    assert_eq!(history_bodies(&mut a, &b_id), ["between people"]);
+    let row = a.wait_row(&claude_id, |_| true);
+    assert_eq!((&row["sent"], &row["received"], &row["unread"]), (&json!(1), &json!(1), &json!(0)));
+    assert_eq!((&row["last"]["body"], &row["last"]["from-name"]), (&json!("nearly"), &json!("b/rev")));
+
+    // An agent neither reads other people's conversations nor acts for the
+    // person.
+    assert_eq!(history_bodies(&mut claude, &b_id), [""; 0]);
+    assert_eq!(history_bodies(&mut bot, &rev_id), [""; 0]);
+    assert_eq!(history_bodies(&mut bot, &claude_id), [""; 0]);
+    let told = claude.told() + &bot.told();
+    assert!(!told.contains("between people"), "{told}");
+    assert!(!bot.told().contains("nearly"));
+    for row in bot.request("contact/list", json!({})).as_array().unwrap() {
+        for private in ["last", "unread", "folder", "doing", "sent", "path"] {
+            assert!(row.get(private).is_none(), "{row}");
+        }
+    }
+    for method in ["shutdown", "profile/export", "contact/remove", "msg/markRead", "config/setFilePolicy", "transfer/list"] {
+        let e = claude.request_err(method, json!({"id": b_id, "peer-id": b_id, "path": base, "default": "accept"}));
+        assert_eq!(e["code"], -32001, "{method}: {e}");
+    }
+    assert_eq!(a.request("identity/get", json!({}))["display-name"], "Ann");
+
+    // With their own person and with each other, nothing leaves the computer.
+    claude.request("msg/send", json!({"to": a_id, "body": "may I?"}));
+    assert_eq!(a.hears("may I?")["from"], json!(claude_id));
+    assert_eq!(a.wait_row(&claude_id, |_| true)["unread"], 1);
+    a.request("msg/markRead", json!({"peer-id": claude_id}));
+    assert_eq!(a.wait_row(&claude_id, |_| true)["unread"], 0);
+    a.request("msg/send", json!({"to": claude_id, "body": "yes"}));
+    let heard = claude.hears("yes");
+    assert_eq!((&heard["from"], &heard["from-name"]), (&json!(a_id), &json!("Ann")));
+    let sent = claude.request("msg/send", json!({"to": format!("{a_id}/bot"), "body": "help me"}));
+    assert_eq!(sent["status"], "delivered");
+    bot.hears("help me");
+    a.hears("help me");
+    assert_eq!(history_bodies(&mut a, &format!("{a_id}/bot")), ["help me"]);
+    assert_eq!(history_bodies(&mut a, &claude_id), [&talk[..], &["may I?", "yes", "help me"]].concat());
+    assert!(!b.told().contains("help me") && !b.told().contains("may I?"));
+
+    // Nobody can be named like someone's agent.
+    let ticket = b.request("contact/makeTicket", json!({}))["ticket"].clone();
+    a.request_err("contact/addTicket", json!({"ticket": ticket, "name": "b/rev"}));
+
+    // Nobody by that name.
+    for to in [format!("{b_id}/nobody"), format!("{a_id}/nobody"), claude_id.clone(), "gsp1-x/y".into()] {
+        claude.request_err("msg/send", json!({"to": to, "body": "x"}));
+    }
+
+    // Files say whom they are from and for, too.
+    std::fs::write(base.join("plan.txt"), "the plan").unwrap();
+    claude.request("blob/send", json!({"to": rev_id, "path": base.join("plan.txt")}));
+    let got = rev.wait_notification(Duration::from_secs(30), |m, _| m == "file/received");
+    assert_eq!((&got["from"], &got["from-name"], &got["to"]), (&json!(claude_id), &json!("a/claude"), &json!(rev_id)));
+    let files = b.request("file/list", json!({"peer-id": rev_id}));
+    assert_eq!((&files[0]["name"], &files[0]["path"]), (&json!("plan.txt"), &got["path"]));
+    assert_eq!(b.request("file/list", json!({"peer-id": a_id})), json!([]));
+
+    // Gone, and forgotten.
+    claude.request("agent/update", json!({"doing": {"state": "waiting", "with": rev_id}}));
+    assert_eq!(a.wait_row(&claude_id, |_| true)["doing"]["with"], json!(rev_id));
+    a.request_err("contact/remove", json!({"id": claude_id}));
+    drop(claude);
+    a.wait_row(&claude_id, |r| r["online"] == false);
+    b.wait_row(&claude_id, |r| r["online"] == false);
+    a.request("contact/remove", json!({"id": claude_id}));
+    assert!(a.request("contact/list", json!({})).as_array().unwrap().iter().all(|r| r["id"] != json!(claude_id)));
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Quitting the app mustn't cut off agents that are using the account.
+#[test]
+fn quitting_leaves_agents_at_work() {
+    let base = std::env::temp_dir().join(format!("gossipd-quit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut d = Daemon::spawn(&base, 0);
+    let mut claude = Daemon::agent(&base, "claude", json!({}));
+    let mut app = Daemon::attach(&base);
+    assert_eq!(app.request("shutdown", json!({"if-last": true}))["stays"], true);
+    drop(app);
+    std::thread::sleep(Duration::from_secs(2));
+    claude.request("status", json!({}));
+    // The other app quits as well; the agent is the last one.
+    let mut child = d.child.take().unwrap();
+    assert_eq!(d.request("shutdown", json!({"if-last": true}))["stays"], true);
+    drop(d);
+    std::thread::sleep(Duration::from_secs(2));
+    claude.request("status", json!({}));
+    drop(claude);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "still running with nobody left");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!base.join("gossip.port").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `GOSSIPD_OLD=<gossipd from before agents shared accounts> cargo test -- --ignored older`
+#[test]
+#[ignore = "needs an older gossipd"]
+fn a_contact_on_an_older_version_loses_nothing() {
+    let old = std::env::var("GOSSIPD_OLD").expect("GOSSIPD_OLD");
+    let base = std::env::temp_dir().join(format!("gossipd-older-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut a = Daemon::spawn(&base.join("a"), 0);
+    let mut b = Daemon::spawn_env(&base.join("b"), 0, json!({}), &[("GOSSIPD_TEST_BIN", &old)]);
+    a.befriend(&mut b, "a", "b");
+    let (a_id, b_id) = (a.node_id(), b.node_id());
+    let mut claude = Daemon::agent(&base.join("a"), "claude", json!({}));
+    a.wait_row(&b_id, |r| r["online"] == true && r["outdated"] == true);
+    std::fs::write(base.join("f.txt"), "file").unwrap();
+    claude.request("msg/send", json!({"to": b_id, "body": "from an agent"}));
+    claude.request("blob/send", json!({"to": b_id, "path": base.join("f.txt")}));
+    a.request("msg/send", json!({"to": b_id, "body": "from the person"}));
+    b.hears("from the person");
+    b.request("msg/send", json!({"to": a_id, "body": "hi"}));
+    a.hears("hi");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(history_bodies(&mut b, &a_id), ["from the person", "hi"]);
+    // Nobody is told that what is held back arrived.
+    assert_eq!(claude.wait_row(&b_id, |_| true)["undelivered"], 2);
+    assert_eq!(a.wait_row(&b_id, |_| true)["undelivered"], 0);
+    // They update, and it all arrives.
+    b.shutdown();
+    let mut b = Daemon::spawn(&base.join("b"), 0);
+    assert_eq!(b.hears("from an agent")["from"], json!(format!("{a_id}/claude")));
+    let got = b.wait_notification(Duration::from_secs(30), |m, _| m == "file/received");
+    assert_eq!(got["from-name"], "a/claude");
+    claude.wait_row(&b_id, |r| r["undelivered"] == 0 && r["outdated"] == false);
     a.shutdown();
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);

@@ -172,9 +172,10 @@ fn give_up(shared: &Shared, transfer_id: &str, contact_id: &str, name: &str, seq
         t.state = "failed";
         t.error = Some(msg.to_string());
     });
+    let (from, to) = crate::agents::parties_of(shared, contact_id, true, Some(seq));
     shared.notifier.notify(
         "transfer/failed",
-        json!({"transfer-id": transfer_id, "to": contact_id, "name": name, "error": msg}),
+        json!({"transfer-id": transfer_id, "from": from, "to": to, "name": name, "error": msg}),
     );
 }
 
@@ -188,8 +189,14 @@ pub fn spawn_transfer(shared: Arc<Shared>, row: TransferRow) {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Offer {
     pub id: String,
+    /// The contact.
     pub from: String,
     pub from_name: String,
+    /// The addresses it goes from and to; empty in records from older versions.
+    #[serde(default)]
+    pub by: String,
+    #[serde(default)]
+    pub to: String,
     pub name: String,
     pub size: u64,
     pub hash: String,
@@ -201,7 +208,9 @@ pub struct Offer {
 impl Offer {
     /// The `file/incoming` notification.
     pub fn note(&self) -> serde_json::Value {
-        json!({"id": self.id, "from": self.from, "from-name": self.from_name,
+        let from = if self.by.is_empty() { &self.from } else { &self.by };
+        let name = crate::agents::address(&self.from_name, crate::agents::split(from).1);
+        json!({"id": self.id, "from": from, "from-name": name, "to": self.to,
                "name": self.name, "size": self.size})
     }
 }
@@ -395,10 +404,11 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
         return give_up(&shared, &id, &contact_id, &name, seq, "corrupt transfer record");
     };
     let total = size.max(1);
+    let (from, to) = crate::agents::parties_of(&shared, &contact_id, true, Some(seq));
     let progress_note = |percent: u64| {
         shared.notifier.notify(
             "transfer/progress",
-            json!({"transfer-id": id, "to": contact_id, "name": name, "percent": percent}),
+            json!({"transfer-id": id, "from": from, "to": to, "name": name, "percent": percent}),
         );
     };
     let waiting = |error: Option<String>| {
@@ -410,6 +420,9 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
             t.error = error;
         });
     };
+    // Their gossip must be able to tell whom it is from (see `sync::outgoing`).
+    let named = from.contains('/') || to.contains('/');
+    let reachable = || shared.is_connected(&contact_id) && (!named || shared.knows_agents(&contact_id));
     let failed = || shared.transfers.lock().unwrap().iter().any(|t| t.id == id && t.state == "failed");
     loop {
         if failed() {
@@ -426,14 +439,14 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
             shared.blobs.tags().delete(xfer_tag(&id)).await.ok();
             return;
         };
-        if !shared.is_connected(&contact_id) {
+        if !reachable() {
             waiting(None);
             shared.notifier.notify(
                 "transfer/waiting",
-                json!({"transfer-id": id, "to": contact_id, "to-name": contact.name, "name": name}),
+                json!({"transfer-id": id, "from": from, "to": to, "to-name": contact.name, "name": name}),
             );
             ensure_peer(&shared, &contact_id).send(crate::state::PeerCmd::Nudge).ok();
-            while !shared.is_connected(&contact_id)
+            while !reachable()
                 && crate::state::now_ts() <= started + transfer_ttl()
                 && crate::peer::peer_info(&shared, &contact_id).is_some()
             {
@@ -723,9 +736,11 @@ pub async fn received(
         store.meta_del(&export_key);
     }
     forget_partial(&shared, &hash).await;
+    let (from, to) = crate::agents::parties_of(&shared, &peer.id, false, seq);
+    let from_name = crate::agents::address(&peer.name, crate::agents::split(&from).1);
     shared.notifier.notify(
         "file/received",
-        json!({"from": peer.id, "from-name": peer.name, "name": name,
+        json!({"from": from, "from-name": from_name, "to": to, "name": name,
                "path": paths.first(), "paths": paths}),
     );
 }

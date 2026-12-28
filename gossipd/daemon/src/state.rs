@@ -26,6 +26,14 @@ pub struct Shared {
     pub downloads_dir: Mutex<std::path::PathBuf>,
     pub backoff: BackoffCfg,
     pub my_master: [u8; 32],
+    /// Our account's address.
+    pub my_id: String,
+    /// Sessions of our agents, by client id.
+    pub agents: Mutex<HashMap<u64, crate::agents::Live>>,
+    /// What our contacts were last told about our agents.
+    pub told: Mutex<Vec<crate::agents::Theirs>>,
+    /// Contacts whose gossip understands messages that name an agent.
+    pub knows_agents: Mutex<std::collections::HashSet<String>>,
     pub peers: Mutex<HashMap<String, mpsc::UnboundedSender<PeerCmd>>>,
     pub conns: Mutex<HashMap<String, iroh::endpoint::Connection>>,
     pub inbound_seen: Mutex<bool>,
@@ -98,6 +106,19 @@ impl Shared {
         true
     }
 
+    pub fn knows_agents(&self, contact_id: &str) -> bool {
+        self.knows_agents.lock().unwrap().contains(contact_id)
+    }
+
+    pub fn set_knows_agents(&self, contact_id: &str, knows: bool) {
+        let mut all = self.knows_agents.lock().unwrap();
+        if knows {
+            all.insert(contact_id.to_string());
+        } else {
+            all.remove(contact_id);
+        }
+    }
+
     pub fn is_connected(&self, contact_id: &str) -> bool {
         self.conns.lock().unwrap().contains_key(contact_id)
     }
@@ -127,6 +148,8 @@ impl Shared {
 #[serde(rename_all = "kebab-case")]
 pub struct Transfer {
     pub id: String,
+    /// Addresses (see `agents`).
+    pub from: String,
     pub to: String,
     pub to_name: String,
     pub name: String,
@@ -141,7 +164,7 @@ pub struct Transfer {
 
 impl Transfer {
     /// The in-memory view of a persisted transfer (startup).
-    pub fn from_row(r: &crate::store::TransferRow, to_name: String) -> Self {
+    pub fn from_row(r: &crate::store::TransferRow, from: String, to: String, to_name: String) -> Self {
         let state = match r.state.as_str() {
             "done" => "done",
             "failed" => "failed",
@@ -150,7 +173,8 @@ impl Transfer {
         };
         Transfer {
             id: r.id.clone(),
-            to: r.contact_id.clone(),
+            from,
+            to,
             to_name,
             name: r.name.clone(),
             files: r.files as usize,

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gossipd_core::log::LogEntry;
+use gossipd_core::log::{agent_name_ok, LogEntry};
 use iroh::endpoint::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -20,6 +20,10 @@ pub(crate) const MAX_LINE: usize = 64 * 1024 * 1024;
 pub enum WireMsg {
     Pull {
         frontier: u64,
+        /// The puller's agents, answered with ours. Older versions leave it
+        /// out: they can't check messages that name an agent.
+        #[serde(default)]
+        agents: Option<Vec<crate::agents::Theirs>>,
     },
     Push,
     E {
@@ -55,6 +59,11 @@ pub enum WireMsg {
         size: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seq: Option<u64>,
+    },
+
+    /// The agents the sender has.
+    Agents {
+        list: Vec<crate::agents::Theirs>,
     },
 
     Doc {
@@ -163,11 +172,17 @@ async fn serve_first<W, R>(
 {
     let collection = matches!(first, Some(WireMsg::Files { .. }));
     match first {
-        Some(WireMsg::Pull { frontier }) => {
-            let entries = {
-                let store = shared.store.lock().unwrap();
-                store.entries_after(&shared.my_master, &peer.master, frontier)
-            };
+        Some(WireMsg::Pull { frontier, agents }) => {
+            shared.set_knows_agents(&peer.id, agents.is_some());
+            if let Some(list) = agents {
+                crate::agents::told(shared, peer, list);
+                let list = crate::agents::ours(shared);
+                if write_msg(send, &WireMsg::Agents { list }).await.is_err() {
+                    return;
+                }
+            }
+            let entries = outgoing(shared, peer, frontier);
+            let sent = numbers(&entries);
             for entry in entries {
                 if write_msg(send, &WireMsg::E { entry }).await.is_err() {
                     return;
@@ -177,13 +192,14 @@ async fn serve_first<W, R>(
                 return;
             }
             if let Some(WireMsg::Ack { upto }) = read_msg(recv).await {
-                handle_ack(shared, peer, upto);
+                handle_ack(shared, peer, upto, &sent);
             }
         }
         Some(WireMsg::Push) => {
-            let upto = receive_entries(shared, peer, recv).await;
+            let upto = receive_entries(shared, peer, recv, &mut false).await;
             write_msg(send, &WireMsg::Ack { upto }).await.ok();
         }
+        Some(WireMsg::Agents { list }) => crate::agents::told(shared, peer, list),
         Some(WireMsg::Need { hash, collection, seq }) => {
             let ranges = crate::blob::need_reply(shared, peer, &hash, collection, seq).await;
             let msg = WireMsg::Missing { ranges: encode_ranges(&ranges) };
@@ -244,16 +260,20 @@ async fn serve_first<W, R>(
                     if let Ok(h) = hash.parse() {
                         crate::blob::forget_partial(shared, &h).await;
                     }
+                    let (from, to) = crate::agents::parties_of(shared, &peer.id, false, seq);
                     shared.notifier.notify(
                         "file/declined",
-                        json!({"from": peer.id, "from-name": peer.name, "name": name}),
+                        json!({"from": from, "to": to, "from-name": peer.name, "name": name}),
                     )
                 }
                 FileDecision::Ask => {
+                    let (by, to) = crate::agents::parties_of(shared, &peer.id, false, seq);
                     let offer = crate::blob::Offer {
                         id: format!("f{}", hex_id()),
                         from: peer.id.clone(),
                         from_name: peer.name.clone(),
+                        by,
+                        to,
                         name,
                         size,
                         hash,
@@ -369,10 +389,13 @@ where
         let store = shared.store.lock().unwrap();
         store.frontier(&peer.master, &shared.my_master)
     };
-    write_msg(send, &WireMsg::Pull { frontier })
+    let agents = Some(crate::agents::ours(shared));
+    write_msg(send, &WireMsg::Pull { frontier, agents })
         .await
         .map_err(|_| ())?;
-    let upto = receive_entries(shared, peer, recv).await;
+    let mut answered = false;
+    let upto = receive_entries(shared, peer, recv, &mut answered).await;
+    shared.set_knows_agents(&peer.id, answered);
     write_msg(send, &WireMsg::Ack { upto })
         .await
         .map_err(|_| ())?;
@@ -459,14 +482,15 @@ where
     W: AsyncWriteExt + Unpin,
     R: AsyncBufReadExt + Unpin,
 {
-    let entries = {
-        let store = shared.store.lock().unwrap();
-        let queued = store.queued_for(&peer.master);
-        match queued.iter().map(|q| q.seq).min() {
-            Some(min) => store.entries_after(&shared.my_master, &peer.master, min - 1),
-            None => return Ok(false),
-        }
-    };
+    let queued = shared.store.lock().unwrap().queued_for(&peer.master);
+    let Some(first) = queued.iter().map(|q| q.seq).min() else { return Ok(false) };
+    let mut entries = outgoing(shared, peer, first - 1);
+    let queued: std::collections::HashSet<u64> = queued.iter().map(|q| q.seq).collect();
+    entries.retain(|e| queued.contains(&e.seq));
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    let sent = numbers(&entries);
     tracing::debug!(peer = %peer.id, n = entries.len(), "push: sending queued entries");
     write_msg(send, &WireMsg::Push).await.map_err(|_| ())?;
     for entry in entries {
@@ -476,22 +500,45 @@ where
     }
     write_msg(send, &WireMsg::End).await.map_err(|_| ())?;
     match read_msg(recv).await {
-        Some(WireMsg::Ack { upto }) => handle_ack(shared, peer, upto),
+        Some(WireMsg::Ack { upto }) => handle_ack(shared, peer, upto, &sent),
         _ => tracing::debug!(peer = %peer.id, "push: no ack"),
     }
     Ok(true)
 }
 
+/// Our messages to `peer` after number `after`. Those that name an agent wait
+/// until they update gossip: an older version takes them for forgeries, and
+/// yet confirms them.
+fn outgoing(shared: &Shared, peer: &PeerInfo, after: u64) -> Vec<LogEntry> {
+    let mut entries = shared.store.lock().unwrap().entries_after(&shared.my_master, &peer.master, after);
+    if !shared.knows_agents(&peer.id) {
+        entries.retain(|e| e.by.is_empty() && e.to.is_empty());
+    }
+    entries
+}
+
+fn numbers(entries: &[LogEntry]) -> Vec<u64> {
+    entries.iter().map(|e| e.seq).collect()
+}
+
+/// `answered` is set if they sent the list of their agents along.
 async fn receive_entries<R: AsyncBufReadExt + Unpin>(
     shared: &Arc<Shared>,
     peer: &PeerInfo,
     recv: &mut R,
+    answered: &mut bool,
 ) -> u64 {
     while let Some(msg) = read_msg(recv).await {
         match msg {
+            WireMsg::Agents { list } => {
+                *answered = true;
+                crate::agents::told(shared, peer, list);
+            }
             WireMsg::E { entry } => {
+                let named = [&entry.by, &entry.to].into_iter().all(|n| n.is_empty() || agent_name_ok(n));
                 if entry.author != peer.master
                     || entry.recipient != shared.my_master
+                    || !named
                     || !entry.verify()
                 {
                     tracing::warn!(
@@ -499,6 +546,7 @@ async fn receive_entries<R: AsyncBufReadExt + Unpin>(
                         seq = entry.seq,
                         author_ok = entry.author == peer.master,
                         recipient_ok = entry.recipient == shared.my_master,
+                        names_ok = named,
                         sig_ok = entry.verify(),
                         "dropping invalid entry"
                     );
@@ -510,6 +558,7 @@ async fn receive_entries<R: AsyncBufReadExt + Unpin>(
                 }
                 let fresh = shared.store.lock().unwrap().append(&entry);
                 if fresh {
+                    crate::agents::met(shared, peer, &entry.by);
                     if entry.kind == crate::docs::KIND_INVITE {
                         crate::docs::on_invite(shared, peer, &entry.body);
                     }
@@ -517,17 +566,8 @@ async fn receive_entries<R: AsyncBufReadExt + Unpin>(
                         crate::blob::on_declined(shared, peer, &entry.body);
                         continue;
                     }
-                    shared.notifier.notify(
-                        "msg/received",
-                        json!({
-                            "id": msg_id(entry.seq),
-                            "from": peer.id,
-                            "from-name": peer.name,
-                            "kind": entry.kind,
-                            "body": entry.body,
-                            "ts": entry.ts.clamp(0.0, now_ts()),
-                        }),
-                    );
+                    let msg = crate::agents::message(shared, &shared.store.lock().unwrap(), &peer.id, &entry);
+                    shared.notifier.notify("msg/received", msg);
                 }
             }
             WireMsg::End => break,
@@ -538,15 +578,19 @@ async fn receive_entries<R: AsyncBufReadExt + Unpin>(
     store.frontier(&peer.master, &shared.my_master)
 }
 
-fn handle_ack(shared: &Arc<Shared>, peer: &PeerInfo, upto: u64) {
+/// They have what we `sent` now, up to number `upto`. Not all before that: see
+/// `outgoing`.
+fn handle_ack(shared: &Arc<Shared>, peer: &PeerInfo, upto: u64, sent: &[u64]) {
     let flushed = {
         let store = shared.store.lock().unwrap();
-        store.dequeue_up_to(&peer.master, upto)
+        store.dequeue(&peer.master, upto, sent)
     };
     for seq in flushed {
+        let (from, to) = crate::agents::parties_of(shared, &peer.id, true, Some(seq));
+        let key = format!("{}>{}:{seq}", shared.my_id, peer.id);
         shared.notifier.notify(
             "msg/delivered",
-            json!({"msg-id": msg_id(seq), "to": peer.id, "ts": now_ts()}),
+            json!({"msg-id": msg_id(seq), "key": key, "from": from, "to": to, "ts": now_ts()}),
         );
     }
 }
