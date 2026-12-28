@@ -17,7 +17,8 @@ pub struct Notification {
     pub params: Value,
 }
 
-type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>;
+/// Who waits for which reply; `None` once the daemon is gone.
+type Pending = Arc<Mutex<Option<HashMap<u64, Sender<Result<Value, String>>>>>>;
 
 pub struct Client {
     child: Option<Child>,
@@ -67,15 +68,16 @@ impl Client {
         control_file: &str,
         command: &[String],
     ) -> std::io::Result<(Self, Receiver<Notification>)> {
-        Self::connect_or_spawn_logging(control_file, command, Stdio::inherit())
+        Self::connect_or_spawn_logging(control_file, command, Stdio::inherit)
     }
 
     /// The same, with the log of a daemon we start going to `log`: a program
-    /// that draws on the whole terminal can't have it written there.
+    /// that draws on the whole terminal can't have it written there. Only called
+    /// if we do start one, as another may be writing to the same file.
     pub fn connect_or_spawn_logging(
         control_file: &str,
         command: &[String],
-        log: Stdio,
+        log: impl FnOnce() -> Stdio,
     ) -> std::io::Result<(Self, Receiver<Notification>)> {
         if let Ok(c) = Self::connect(control_file) {
             return Ok(c);
@@ -85,7 +87,7 @@ impl Client {
             .env("GOSSIPD_CONTROL", control_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(log)
+            .stderr(log())
             .spawn()?;
         // Up to 15s: a previous daemon for this profile may still be shutting
         // down, and ours waits for its lock before it listens.
@@ -126,7 +128,7 @@ impl Client {
         writer: Box<dyn Write + Send>,
         child: Option<Child>,
     ) -> (Self, Receiver<Notification>) {
-        let pending: Pending = Default::default();
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (ntx, nrx) = channel();
         let reader_pending = pending.clone();
         std::thread::spawn(move || reader_loop(reader, reader_pending, ntx));
@@ -153,7 +155,7 @@ impl Client {
     fn request_with(&self, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.lock().unwrap().as_mut().ok_or("daemon exited")?.insert(id, tx);
         let frame = encode_frame(
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
                 .to_string()
@@ -171,7 +173,7 @@ impl Client {
             Some(t) => {
                 let reply = rx.recv_timeout(t);
                 if reply.is_err() {
-                    self.pending.lock().unwrap().remove(&id);
+                    self.pending.lock().unwrap().as_mut().map(|p| p.remove(&id));
                 }
                 reply.map_err(|_| format!("no reply to {method} within {t:?}"))?
             }
@@ -286,7 +288,7 @@ fn reader_loop(mut reader: Box<dyn Read + Send>, pending: Pending, ntx: Sender<N
             };
             match dispatch(msg) {
                 Dispatch::Response(id, res) => {
-                    if let Some(tx) = pending.lock().unwrap().remove(&id) {
+                    if let Some(tx) = pending.lock().unwrap().as_mut().and_then(|p| p.remove(&id)) {
                         tx.send(res).ok();
                     }
                 }
@@ -297,7 +299,7 @@ fn reader_loop(mut reader: Box<dyn Read + Send>, pending: Pending, ntx: Sender<N
             }
         }
     }
-    for (_, tx) in pending.lock().unwrap().drain() {
+    for tx in pending.lock().unwrap().take().unwrap_or_default().into_values() {
         tx.send(Err("daemon exited".into())).ok();
     }
 }
@@ -305,6 +307,17 @@ fn reader_loop(mut reader: Box<dyn Read + Send>, pending: Pending, ntx: Sender<N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asking a daemon that has just gone must not wait forever.
+    #[test]
+    fn a_request_after_the_end_fails_at_once() {
+        let (client, notes) = Client::from_io(Box::new(std::io::empty()), Box::new(std::io::sink()), None);
+        assert!(notes.recv().is_err()); // the reader is done
+        let (tx, rx) = channel();
+        std::thread::spawn(move || tx.send(client.request("status", json!({}))));
+        let reply = rx.recv_timeout(Duration::from_secs(5)).expect("still waiting");
+        assert_eq!(reply, Err("daemon exited".to_string()));
+    }
 
     #[test]
     fn routes_response_result_error_and_notification() {

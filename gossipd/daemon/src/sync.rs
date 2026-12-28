@@ -525,7 +525,7 @@ async fn receive_entries<R: AsyncBufReadExt + Unpin>(
                             "from-name": peer.name,
                             "kind": entry.kind,
                             "body": entry.body,
-                            "ts": entry.ts,
+                            "ts": entry.ts.clamp(0.0, now_ts()),
                         }),
                     );
                 }

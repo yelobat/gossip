@@ -3,6 +3,8 @@ use std::path::Path;
 use gossipd_core::log::LogEntry;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::state::now_ts;
+
 pub struct Contact {
     pub id: String,
     pub master_pub: [u8; 32],
@@ -102,6 +104,7 @@ impl Store {
         )?;
 
         let _ = conn.execute("ALTER TABLE contacts ADD COLUMN onion TEXT", []);
+        let _ = conn.execute("ALTER TABLE log ADD COLUMN got REAL", []);
         Ok(Self { conn })
     }
 
@@ -195,11 +198,12 @@ impl Store {
             .ok();
     }
 
-    /// Forget finished (done/failed) transfers started before `finished_before`.
+    /// Forget transfers started before `finished_before` that are done. Failed
+    /// ones stay, as the history has to say so for as long as it is kept.
     pub fn transfer_prune(&self, finished_before: f64) -> usize {
         self.conn
             .execute(
-                "DELETE FROM transfers WHERE state IN ('done', 'failed') AND started < ?1",
+                "DELETE FROM transfers WHERE state = 'done' AND started < ?1",
                 params![finished_before],
             )
             .unwrap_or(0)
@@ -281,8 +285,8 @@ impl Store {
     pub fn append(&self, e: &LogEntry) -> bool {
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO log(author,recipient,seq,kind,body,ts,sig)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT OR IGNORE INTO log(author,recipient,seq,kind,body,ts,sig,got)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     e.author,
                     e.recipient,
@@ -290,7 +294,8 @@ impl Store {
                     e.kind,
                     e.body,
                     e.ts,
-                    e.sig
+                    e.sig,
+                    now_ts()
                 ],
             )
             .expect("log append")
@@ -337,9 +342,12 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT author,recipient,seq,kind,body,ts,sig FROM log
-                 WHERE (author=?1 AND recipient=?2) OR (author=?2 AND recipient=?1)
-                 ORDER BY ts DESC LIMIT ?3",
+                &format!(
+                    "SELECT author,recipient,seq,kind,body,{} AS shown,sig FROM log
+                     WHERE (author=?1 AND recipient=?2) OR (author=?2 AND recipient=?1)
+                     ORDER BY shown DESC, rowid DESC LIMIT ?3",
+                    shown_ts()
+                ),
             )
             .expect("history query");
         let mut entries: Vec<LogEntry> = stmt
@@ -356,10 +364,13 @@ impl Store {
         let newest = |author: &[u8; 32], recipient: &[u8; 32]| {
             self.conn
                 .query_row(
-                    "SELECT author,recipient,seq,kind,body,ts,sig FROM log
-                     WHERE author=?1 AND recipient=?2
-                       AND kind IN ('chat','file','file-declined','doc-invite')
-                     ORDER BY seq DESC LIMIT 1",
+                    &format!(
+                        "SELECT author,recipient,seq,kind,body,{},sig FROM log
+                         WHERE author=?1 AND recipient=?2
+                           AND kind IN ('chat','file','file-declined','doc-invite')
+                         ORDER BY seq DESC LIMIT 1",
+                        shown_ts()
+                    ),
                     params![author, recipient],
                     row_to_entry,
                 )
@@ -407,10 +418,13 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT author,recipient,seq,kind,body,ts,sig FROM log
-                 WHERE kind='file'
-                   AND ((author=?1 AND recipient=?2) OR (author=?2 AND recipient=?1))
-                 ORDER BY ts",
+                &format!(
+                    "SELECT author,recipient,seq,kind,body,{} AS shown,sig FROM log
+                     WHERE kind='file'
+                       AND ((author=?1 AND recipient=?2) OR (author=?2 AND recipient=?1))
+                     ORDER BY shown, rowid",
+                    shown_ts()
+                ),
             )
             .expect("files query");
         stmt.query_map(params![me, peer], row_to_entry)
@@ -590,6 +604,13 @@ fn read_key(contact_id: &str) -> String {
     format!("read:{contact_id}")
 }
 
+/// SQL for when a message was sent, as shown to the user. Its author dates it,
+/// so: no later than it arrived (for one from an older version, than now),
+/// and not before there were clocks.
+fn shown_ts() -> String {
+    format!("MAX(0.0, MIN(ts, COALESCE(got, {})))", now_ts())
+}
+
 fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<LogEntry> {
     Ok(LogEntry {
         author: r.get::<_, Vec<u8>>(0)?.try_into().unwrap_or([0; 32]),
@@ -677,12 +698,37 @@ mod tests {
     fn transfer_prune_drops_only_old_finished() {
         let s = store();
         s.transfer_insert(&row("a", "done", 10.0));
+        // The history still says that this one never arrived.
         s.transfer_insert(&row("b", "failed", 20.0));
         s.transfer_insert(&row("c", "waiting", 5.0));
         s.transfer_insert(&row("d", "done", 100.0));
-        assert_eq!(s.transfer_prune(50.0), 2);
-        let ids: Vec<_> = s.transfers().into_iter().map(|t| t.id).collect();
-        assert_eq!(ids, ["c", "d"]);
+        assert_eq!(s.transfer_prune(50.0), 1);
+        let mut ids: Vec<_> = s.transfers().into_iter().map(|t| t.id).collect();
+        ids.sort();
+        assert_eq!(ids, ["b", "c", "d"]);
+    }
+
+    /// Contacts date their messages themselves.
+    #[test]
+    fn nothing_is_shown_as_sent_later_than_it_arrived() {
+        let s = store();
+        let (me, k) = (MasterKey::from_bytes(&[1; 32]), MasterKey::from_bytes(&[2; 32]));
+        let (mine, theirs) = (me.public().to_bytes(), k.public().to_bytes());
+        for (seq, ts) in [(1, 1e300), (2, -1e300), (3, 1.7e9)] {
+            s.append(&LogEntry::sign(&k, mine, seq, "chat", &format!("m{seq}"), ts));
+        }
+        let now = now_ts();
+        let shown = s.history(&mine, &theirs, 10);
+        assert_eq!(shown.iter().map(|e| e.body.as_str()).collect::<Vec<_>>(), ["m2", "m3", "m1"]);
+        assert_eq!((shown[0].ts, shown[1].ts), (0.0, 1.7e9));
+        assert!((now - 60.0..=now + 1.0).contains(&shown[2].ts), "{}", shown[2].ts);
+        // It keeps the time it came, so later messages come after it.
+        s.append(&LogEntry::sign(&me, theirs, 1, "chat", "later", now_ts() + 0.5));
+        s.append(&LogEntry::sign(&k, mine, 4, "chat", "m4", 1e300));
+        assert_eq!(s.history(&mine, &theirs, 10).iter().map(|e| e.body.clone()).collect::<Vec<_>>(), ["m2", "m3", "m1", "later", "m4"]);
+        assert!(s.last_entry(&mine, &theirs).unwrap().ts <= now_ts());
+        // What we pass on is what they signed.
+        assert_eq!(s.entries_after(&theirs, &mine, 0)[0].ts, 1e300);
     }
 
     #[test]

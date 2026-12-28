@@ -1177,8 +1177,44 @@ fn unanswered_file_offers_expire() {
     std::fs::write(&f, vec![7u8; 400_000]).unwrap();
     a.request("blob/send", json!({"to": b_id, "path": f}));
     let offer = b.wait_notification(Duration::from_secs(30), |m, p| m == "file/incoming" && p["name"] == "f.bin");
+    b.wait_notification(Duration::from_secs(20), |m, p| m == "file/answered" && p["id"] == offer["id"] && p["accepted"] == false);
     wait_store_empty(&base.join("b"));
     b.request_err("file/respond", json!({"id": offer["id"], "accept": true}));
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Transfers are forgotten after a while, but not that one failed.
+#[test]
+fn a_declined_file_never_turns_into_a_delivered_one() {
+    let envs = [("GOSSIPD_TRANSFER_TTL_SECS", "4"), ("GOSSIPD_PRUNE_SECS", "1")];
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("stays-declined", &envs);
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    for name in ["no.bin", "yes.bin"] {
+        std::fs::write(base.join(name), name.repeat(1000)).unwrap();
+        a.request("blob/send", json!({"to": b_id, "path": base.join(name)}));
+        let o = b.wait_notification(Duration::from_secs(30), |m, p| m == "file/incoming" && p["name"] == name);
+        b.request("file/respond", json!({"id": o["id"], "accept": name == "yes.bin"}));
+    }
+    a.wait_notification(Duration::from_secs(20), |m, p| m == "transfer/failed" && p["name"] == "no.bin");
+    // Until the one that arrived has been forgotten.
+    let rows = || -> i64 {
+        rusqlite::Connection::open(base.join("a/gossip.db")).unwrap()
+            .query_row("SELECT COUNT(*) FROM transfers WHERE name = 'yes.bin'", [], |r| r.get(0)).unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rows() > 0 {
+        assert!(Instant::now() < deadline, "never pruned");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let history = a.request("msg/history", json!({"peer-id": b_id}));
+    let file = |name: &str| {
+        let m = history.as_array().unwrap().iter().find(|m| m["body"] == name && m["kind"] == "file").unwrap();
+        (m["delivered"].clone(), m["failed"].clone())
+    };
+    assert_eq!(file("no.bin"), (json!(false), json!("b declined it")));
+    assert_eq!(file("yes.bin"), (json!(true), Value::Null));
     a.shutdown();
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);
@@ -1575,7 +1611,12 @@ fn removing_a_contact_drops_what_was_waiting() {
     a.request("blob/send", json!({"to": b_id, "path": f}));
     let offer = b.wait_notification(Duration::from_secs(30), |m, _| m == "file/incoming");
     wait_transfer_state(&mut a, "f.bin", "done", 30);
+    let mut b2 = Daemon::attach(&base.join("b"));
+    b2.request("identity/get", json!({}));
     b.request("contact/remove", json!({"id": a_id}));
+    // Every client shows the offer and the contact until told otherwise.
+    b2.wait_notification(Duration::from_secs(10), |m, p| m == "contact/changed" && p["id"] == a_id.as_str());
+    b2.wait_notification(Duration::from_secs(10), |m, p| m == "file/answered" && p["id"] == offer["id"] && p["accepted"] == false);
     wait_store_empty(&base.join("b"));
     b.request_err("file/respond", json!({"id": offer["id"], "accept": true}));
     b.shutdown();

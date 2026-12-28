@@ -355,6 +355,7 @@ impl Daemon {
             store
                 .transfers()
                 .iter()
+                .filter(|r| r.state != "failed" || r.started > now_ts() - crate::blob::transfer_ttl())
                 .map(|r| {
                     let to = names.get(&r.contact_id).cloned().unwrap_or_default();
                     crate::state::Transfer::from_row(r, to)
@@ -508,6 +509,7 @@ impl Daemon {
         ensure_peer(&s.shared, &contact.id)
             .send(PeerCmd::Nudge)
             .ok();
+        self.notifier.notify("contact/changed", json!({"id": contact.id}));
         tracing::info!(id = %contact.id, name = %name, "contact added");
         let mut reply = json!({"id": contact.id, "name": name,
                                "online": s.shared.is_connected(&contact.id)});
@@ -557,6 +559,7 @@ impl Daemon {
                 crate::blob::drop_offer(&shared, &o.id).await;
             }
         });
+        self.notifier.notify("contact/changed", json!({"id": contact.id}));
         tracing::info!(id = %contact.id, name = %contact.name, "contact removed");
         Ok(json!({"id": contact.id, "name": contact.name}))
     }
@@ -764,10 +767,7 @@ impl Daemon {
             .iter()
             .map(|e| {
                 let mine = e.author == s.shared.my_master;
-                let failed = transfers
-                    .iter()
-                    .find(|t| mine && t.contact_id == contact.id && t.seq == e.seq && t.state == "failed")
-                    .map(|t| t.error.as_deref().unwrap_or("not sent"));
+                let failed = mine.then(|| failure(&contact, &transfers, e.seq)).flatten();
                 json!({
                     "id": msg_id(e.seq),
                     "from": if mine { my_id.clone() } else { contact.id.clone() },
@@ -1011,7 +1011,7 @@ impl Daemon {
                     let mine = e.author == s.shared.my_master;
                     json!({"body": crate::blob::declined_text(&e).unwrap_or_else(|| e.body.clone()),
                            "kind": e.kind, "ts": e.ts, "mine": mine,
-                           "delivered": !(mine && waiting.contains(&e.seq))})
+                           "delivered": !mine || !waiting.contains(&e.seq) && failure(c, &transfers, e.seq).is_none()})
                 });
                 let files = store.meta_get(&format!("filepol:{}", c.id)).unwrap_or_else(|| "default".into());
                 json!({"id": c.id, "name": c.name,
@@ -1168,9 +1168,15 @@ fn undelivered(
     let messages = queued.iter().filter(|q| q.recipient == c.master_pub).map(|q| q.seq);
     let files = transfers
         .iter()
-        .filter(|t| t.contact_id == c.id && crate::blob::unfinished(t))
+        .filter(|t| t.contact_id == c.id && t.state != "done" && t.state != "failed")
         .map(|t| t.seq);
     messages.chain(files).collect()
+}
+
+/// Why the file of our message `seq` to `c` will never arrive, if it won't.
+fn failure<'a>(c: &Contact, transfers: &'a [crate::store::TransferRow], seq: u64) -> Option<&'a str> {
+    let t = transfers.iter().find(|t| t.contact_id == c.id && t.seq == seq && t.state == "failed")?;
+    Some(t.error.as_deref().unwrap_or("not sent"))
 }
 
 fn file_policy_json(store: &Store) -> Value {
@@ -1193,5 +1199,23 @@ fn shellexpand_home(path: &str) -> String {
             Err(_) => path.to_string(),
         },
         None => path.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_still_being_read_has_not_arrived() {
+        let c = Contact { id: "c".into(), master_pub: [1; 32], name: "c".into(), endpoint_id: [0; 32], cert: vec![], addrs: vec![], onion: None };
+        let row = |seq: u64, state: &str| crate::store::TransferRow {
+            id: seq.to_string(), contact_id: "c".into(), name: "f".into(), files: 1, size: 1, hash: String::new(),
+            collection: false, seq, started: 0.0, state: state.into(), error: None,
+        };
+        let rows = [row(1, "preparing"), row(2, "waiting"), row(3, "sending"), row(4, "done"), row(5, "failed")];
+        let mut waiting: Vec<_> = undelivered(&c, &[], &rows).into_iter().collect();
+        waiting.sort();
+        assert_eq!(waiting, [1, 2, 3]);
     }
 }

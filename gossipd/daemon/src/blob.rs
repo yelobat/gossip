@@ -250,6 +250,10 @@ pub async fn keep_offer(shared: &Shared, offer: &Offer) -> Result<(), String> {
 pub async fn drop_offer(shared: &Shared, id: &str) {
     let key = offer_key(id);
     shared.store.lock().unwrap().meta_del(&key);
+    // Clients show it until told otherwise. An answer has said so already.
+    if !shared.answering.lock().unwrap().contains(id) {
+        shared.notifier.notify("file/answered", json!({"id": id, "accepted": false}));
+    }
     shared.blobs.tags().delete(&key).await.ok();
 }
 
@@ -379,7 +383,7 @@ pub fn pending_transfer_to(shared: &Shared, contact_id: &str) -> bool {
         .any(|t| t.contact_id == contact_id && unfinished(t))
 }
 
-pub fn unfinished(t: &TransferRow) -> bool {
+fn unfinished(t: &TransferRow) -> bool {
     t.state == "waiting" || t.state == "sending"
 }
 
