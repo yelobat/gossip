@@ -401,6 +401,25 @@ impl Store {
         self.shown(me, view, "", limit)
     }
 
+    /// The newest messages of all conversations here, the last to get here at
+    /// the end. Without those with people who were removed.
+    pub fn recent(&self, me: &[u8; 32], limit: u32) -> Vec<LogEntry> {
+        let known = "(SELECT master_pub FROM contacts UNION SELECT :me)";
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT author,recipient,seq,kind,body,{},sig,by_agent,for_agent FROM log
+                 WHERE author IN {known} AND recipient IN {known} AND kind IN ('chat','file','file-declined','doc-invite')
+                 ORDER BY rowid DESC LIMIT :limit",
+                shown_ts()
+            ))
+            .expect("recent query");
+        let rows = stmt.query_map(named_params! {":me": me, ":limit": limit}, row_to_entry).expect("recent rows");
+        let mut entries: Vec<LogEntry> = rows.filter_map(Result::ok).collect();
+        entries.reverse();
+        entries
+    }
+
     /// The files of `view`, oldest first.
     pub fn file_entries(&self, me: &[u8; 32], view: &View) -> Vec<LogEntry> {
         self.shown(me, view, "AND kind='file'", u32::MAX)
@@ -865,6 +884,20 @@ mod tests {
         assert_eq!(last(View::Agent("claude")).as_deref(), Some("claude to bot"));
         assert_eq!(last(View::Talk { ours: "", peer: sam, theirs: "" }).as_deref(), Some("sam to an agent I don't have"));
         assert_eq!(last(View::Talk { ours: "bot", peer: sam, theirs: "" }), None);
+        // Everything at once, for the owner, without people who were removed.
+        assert_eq!(s.recent(&mine, 50).len(), 3, "sam isn't a contact yet");
+        s.upsert_contact(&Contact {
+            id: "gsp1-sam".into(),
+            master_pub: sam,
+            name: "sam".into(),
+            endpoint_id: [0; 32],
+            cert: Vec::new(),
+            addrs: Vec::new(),
+            onion: None,
+        });
+        let recent = |n| s.recent(&mine, n).into_iter().map(|e| e.body).collect::<Vec<_>>();
+        assert_eq!(recent(3), ["do this", "done", "claude to bot"]);
+        assert_eq!(recent(50).len(), 10);
         // Only what is for the owner waits for the owner.
         assert_eq!(s.unread(&mine, "gsp1-sam/rev", &sam, "rev"), 1);
         assert_eq!(s.unread(&mine, "gsp1-me/claude", &mine, "claude"), 1);

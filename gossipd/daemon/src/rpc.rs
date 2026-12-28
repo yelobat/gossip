@@ -221,6 +221,7 @@ impl Daemon {
             "contact/remove" => self.remove_contact(params),
             "msg/send" => self.msg_send(params, origin.agent()),
             "msg/history" => self.msg_history(params, origin.agent()),
+            "msg/recent" => self.msg_recent(params),
             "msg/markRead" => self.mark_read(params),
             "config/setDownloadsDir" => self.set_downloads_dir(params),
             "config/setFilePolicy" => self.set_file_policy(params),
@@ -885,24 +886,15 @@ impl Daemon {
         let Some((view, _)) = agents::view(&s.shared, &store, me, peer_id) else {
             return Ok(json!([]));
         };
-        let (contacts, transfers, queued) = (store.contacts(), store.transfers(), store.queued());
-        let messages: Vec<Value> = store
-            .history(&s.shared.my_master, &view, limit)
-            .iter()
-            .map(|e| {
-                let mine = e.author == s.shared.my_master;
-                let other = if mine { e.recipient } else { e.author };
-                // None: said here, or with someone who has been removed since.
-                let contact = contacts.iter().find(|c| c.master_pub == other);
-                let failed = contact.filter(|_| mine).and_then(|c| failure(c, &transfers, e.seq));
-                let waits = mine && contact.is_some_and(|c| undelivered(c, &queued, &transfers).contains(&e.seq));
-                let mut msg = agents::message(&s.shared, &store, e);
-                msg["delivered"] = json!(failed.is_none() && !waits);
-                msg["failed"] = json!(failed);
-                msg
-            })
-            .collect();
-        Ok(json!(messages))
+        Ok(messages(&s.shared, &store, &store.history(&s.shared.my_master, &view, limit)))
+    }
+
+    /// The newest messages of all conversations, for the person.
+    fn msg_recent(&self, params: Value) -> Result<Value, (i64, String)> {
+        let s = self.session()?;
+        let limit = params["limit"].as_u64().unwrap_or(50).min(1000) as u32;
+        let store = s.shared.store.lock().unwrap();
+        Ok(messages(&s.shared, &store, &store.recent(&s.shared.my_master, limit)))
     }
 
     /// The user has seen everything this contact sent. Told to every client,
@@ -1336,6 +1328,24 @@ fn undelivered(
         .filter(|t| t.contact_id == c.id && t.state != "done" && t.state != "failed")
         .map(|t| t.seq);
     messages.chain(files).collect()
+}
+
+/// `entries` as clients get them, with what became of ours.
+fn messages(shared: &Shared, store: &Store, entries: &[LogEntry]) -> Value {
+    let (contacts, transfers, queued) = (store.contacts(), store.transfers(), store.queued());
+    let message = |e: &LogEntry| {
+        let mut msg = agents::message(shared, store, e);
+        let mine = e.author == shared.my_master;
+        let other = if mine { e.recipient } else { e.author };
+        // None: said here, or with someone who has been removed since.
+        let contact = contacts.iter().find(|c| c.master_pub == other);
+        let failed = contact.filter(|_| mine).and_then(|c| failure(c, &transfers, e.seq));
+        let waits = mine && contact.is_some_and(|c| undelivered(c, &queued, &transfers).contains(&e.seq));
+        msg["delivered"] = json!(failed.is_none() && !waits);
+        msg["failed"] = json!(failed);
+        msg
+    };
+    entries.iter().map(message).collect()
 }
 
 /// Why the file of our message `seq` to `c` will never arrive, if it won't.

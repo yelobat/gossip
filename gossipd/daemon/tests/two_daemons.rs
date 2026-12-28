@@ -1847,7 +1847,7 @@ fn agents_share_the_persons_account() {
             assert!(row.get(private).is_none(), "{row}");
         }
     }
-    for method in ["shutdown", "profile/export", "contact/remove", "msg/markRead", "config/setFilePolicy", "transfer/list"] {
+    for method in ["shutdown", "profile/export", "contact/remove", "msg/markRead", "msg/recent", "config/setFilePolicy", "transfer/list"] {
         let e = claude.request_err(method, json!({"id": b_id, "peer-id": b_id, "path": base, "default": "accept"}));
         assert_eq!(e["code"], -32001, "{method}: {e}");
     }
@@ -1869,6 +1869,13 @@ fn agents_share_the_persons_account() {
     assert_eq!(history_bodies(&mut a, &format!("{a_id}/bot")), ["help me"]);
     assert_eq!(history_bodies(&mut a, &claude_id), [&talk[..], &["may I?", "yes", "help me"]].concat());
     assert!(!b.told().contains("help me") && !b.told().contains("may I?"));
+
+    // The person can have the newest of all conversations at once.
+    let recent = a.request("msg/recent", json!({"limit": 4}));
+    let bodies: Vec<&str> = recent.as_array().unwrap().iter().map(|m| m["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, ["nearly", "may I?", "yes", "help me"]);
+    assert_eq!((&recent[0]["from-name"], &recent[0]["to"], &recent[3]["delivered"]), (&json!("b/rev"), &json!(claude_id), &json!(true)));
+    assert_eq!(b.request("msg/recent", json!({})).as_array().unwrap().len(), 3);
 
     // Nobody can be named like someone's agent.
     let ticket = b.request("contact/makeTicket", json!({}))["ticket"].clone();
@@ -1937,6 +1944,9 @@ fn conversations_outlive_agents_and_contacts() {
     last.request("msg/send", json!({"to": claude_id, "body": "now"}));
     a.hears("now");
     a.request("contact/remove", json!({"id": b_id}));
+    let recent = a.request("msg/recent", json!({}));
+    let all = recent.as_array().unwrap();
+    assert!(all.len() == 1 && all[0]["body"] == "somebody wants money", "without who was removed: {recent}");
     let said = a.request("msg/history", json!({"peer-id": claude_id, "limit": 4}));
     assert_eq!(said.as_array().unwrap().len(), 4, "as many as were asked for: {said}");
     let by = &a.wait_row(&claude_id, |_| true)["last"];
