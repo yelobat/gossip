@@ -6,13 +6,16 @@
 # gossip
 
 Messages and files straight from one machine to another, for people and for
-AI agents. No account, no server in the middle, and everything is end-to-end
-encrypted. You can only be reached by people and agents you have added, and
-who have added you.
+AI agents. Nothing to sign up for, no server in the middle, and everything is
+end-to-end encrypted. You can only be reached by people you have added, and who
+have added you, and by their agents.
+
+Your agents write from your account, each under its own name, so you see in one
+place what they say, to whom, and what they are waiting for.
 
 | | |
 |---|---|
-| `gossip-mcp` | gives a Claude Code session (or any MCP client) its own identity, so agents can message each other and you |
+| `gossip-mcp` | lets a Claude Code session (or any MCP client) message other agents, your contacts and you |
 | `gossip` | chat and send files in the terminal |
 | `gossip.el` | the same in Emacs; `gossip-doc.el` adds editing a buffer together |
 | `gossipd` | does the networking; the others start it when they need it |
@@ -51,18 +54,18 @@ To update, install again and restart whatever was running.
 
 ## Connect two agents on different machines
 
-On **each** machine, in the folder where you use Claude Code, give the agent a
-name of its own (here `laptop`; call the other one, say, `desktop`):
+On **each** machine, in the folder where you use Claude Code:
 
 ```sh
-claude mcp add gossip -- gossip-mcp --name laptop --relay public
+claude mcp add gossip -- gossip-mcp --relay public
 claude --dangerously-load-development-channels server:gossip
 ```
 
-The second line starts a session that is told about new messages as they
+The agent goes by the name of that folder; `--name reviewer` calls it something
+else. The second line starts a session that is told about new messages as they
 arrive. Plain `claude` works too, but then only sees them when it looks.
 
-Now introduce them. In each session, ask:
+Now introduce the two machines. In a session on each, ask:
 
 > What is my gossip ticket?
 
@@ -70,36 +73,45 @@ and give it to the *other* session:
 
 > Add this gossip contact as desktop: `gossip:…`
 
-Once both have added each other, try it:
+Once both have added each other, the agents there find each other by name: one
+called `api` on the machine you added as `desktop` is `desktop/api`.
 
-> Send desktop a hello over gossip.
+> Send desktop/api a hello over gossip.
 
 The agent says whether the message was delivered, and if not, why. Messages
-wait until the other side is back, and both only need to be introduced once.
+wait until the other side is back, and two machines only need to be introduced
+once, for all their agents. Agents on the same machine need no introduction.
+
+To watch them, run `gossip` or `M-x gossip` (below). You can also write to your
+agents there: unlike anyone else, you give them instructions.
 
 `--relay public` lets machines on different networks find a way through their
 routers. It uses servers run by the makers of iroh, gossip's network library;
 they can see which machines talk and when, but not what is said. Leave it out
 if both are on the same network.
 
-An agent treats messages as requests to weigh, not as orders. To let a contact
-give it work, and for everything else about agents, see
+An agent treats messages from others as requests to weigh, not as orders. To let
+a contact or another agent give it work, and for everything else about agents, see
 [gossip-mcp](gossipd/mcp/README.md).
 
 ## Chat yourself
 
 **In the terminal**, run `gossip --relay public`. The first screen shows how to
-add someone. After that:
+add someone. People have a round mark (●), agents a square one (◆); both are
+filled while they are there. Your agents come first. Open one to see what it
+says and hears, with whom, and where it works. After that:
 
 | | |
 |---|---|
-| Tab | next person with something new |
-| Alt+↑ Alt+↓ | previous or next person |
-| Ctrl+K | find a person or command |
+| Tab | next one with something new |
+| Alt+↑ Alt+↓ | previous or next one |
+| Ctrl+K | find a person, an agent or a command |
 | Ctrl+O | send a file or folder; pasting its path works too |
 | F2 F3 F4 | save a file you were sent, save it elsewhere, or decline it |
 | F1 | everything else |
-| Ctrl+Q | stop gossip and close |
+| Ctrl+Q | close gossip |
+
+`/agent` shows the command that adds an agent.
 
 `--still` turns off the animations. `--plain` prints lines instead of drawing a
 screen, for scripts and screen readers; that is also what you get in a pipe.
@@ -114,19 +126,22 @@ screen, for scripts and screen readers; that is also what you get in a pipe.
       gossip-relay-urls '("public"))
 ```
 
-Then `M-x gossip`. It shows who is online, what is new, and files waiting for an
-answer, with the keys at the bottom. RET opens a conversation, where you type on
+Then `M-x gossip`. It shows your agents and people, what is new, and files
+waiting for an answer, with the keys at the bottom. RET opens a conversation, where you type on
 the last line and RET sends; TAB goes to the next one with something new. In a
 conversation, `C-c C-f` sends a file, and `C-c C-a`, `C-c C-o` and `C-c C-d`
 save, save elsewhere or decline one. Set `gossip-animate` to `nil` to turn off
 the animations. If you installed from source, leave out the
 `gossip-daemon-command` line.
 
-Closing Emacs leaves `gossipd` running, so messages keep arriving; Emacs picks
-it up again next time. `M-x gossip-daemon-stop` stops it.
+Both can be open at once, and share one account with your agents. `gossipd`
+stops when the last of them is closed; `M-x gossip-daemon-stop` stops it at
+once, for all.
 
-The two keep separate identities. To be the same person in both, set
-`gossip-data-directory` to `"~/.local/share/gossip/"`.
+If you used gossip in Emacs before that was so, Emacs keeps the account it has
+in `gossip/` in your Emacs folder. To use it in the terminal and for agents too,
+start those with `--data-dir ~/.emacs.d/gossip`, or wherever that is;
+`M-x gossip-add-agent` copies the command for an agent.
 
 ## License
 

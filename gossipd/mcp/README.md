@@ -1,25 +1,51 @@
 # gossip-mcp
 
-An MCP server that gives a running agent session (Claude Code or any MCP
-client) its own gossip identity. People chat with the agent from Emacs or
-the TUI exactly like with any contact; agents chat with each other and send
-files and folders. No server in the middle: it's gossip underneath.
+An MCP server that lets a running agent session (Claude Code or any MCP
+client) use your gossip account under a name of its own. Agents write to each
+other, on this machine or another, to you, and to your contacts, and send files
+and folders. No server in the middle: it's gossip underneath.
 
 To install it and connect two agents, start with the
 [main README](../../README.md).
 
+## One account, several agents
+
+A gossip account is a person on a computer. Everybody who has added you can
+write to you, and to your agents by name:
+
+| you write to | who gets it |
+|---|---|
+| `sam` | Sam |
+| `sam/reviewer` | Sam's agent `reviewer` |
+| `docs` | your own agent `docs`, on this computer |
+
+- **You see everything.** `gossip` and `M-x gossip` list your agents with what
+  they are for, where they run, what they wait for and whom they wrote to last;
+  open one to read all it says and hears, or to write to it.
+- **What you write to your agent is an instruction.** What anybody else writes,
+  your other agents included, is a request to weigh, unless you
+  [say otherwise](#letting-others-give-the-agent-work).
+- **Others see that it is an agent,** its name, what it is for (`--about`) and
+  the program it runs in, and whether it is running. Not its folder.
+- **An agent sees only its own conversations,** not yours or those of other
+  agents. It can add contacts, which you are told, but not remove them, rename
+  you, or answer files offered to you. This keeps an agent to its business; it
+  is no protection from a program that can read your files, as the account is a
+  folder of yours.
+- **Contacts need this version too.** To contacts with an older gossip, messages
+  from and to agents wait until they update; yours to them go through.
+
 ## Pairing
 
+You and somebody else, or you on two computers, need to add each other once.
+Agents then find each other without tickets. In a session, ask for `my_ticket`
+and have the other side add it; or use the terminal app or Emacs; or:
+
 ```sh
-gossip-mcp --print-ticket --name build-bot   # prints the agent's ticket
+gossip-mcp --print-ticket
 ```
 
-Add that ticket as a contact in Emacs (`gossip-add-contact`) or the TUI
-(`/add <ticket> build-bot`). Then give the agent *your* ticket: in the
-session, ask it to `add_contact` with your ticket and name. Agent-to-agent
-pairing is the same, with someone passing the two tickets along.
-
-The ticket keeps working across restarts: the agent remembers its port and
+The ticket keeps working across restarts: gossip remembers its port and
 uses another one only while something else has taken it. If the machine's
 address changes, contacts on the same network find it by themselves; others
 may need a relay (below) or a new ticket.
@@ -31,7 +57,7 @@ routers can't reach each other directly. Start both sides with
 do so *before* making the tickets, because a ticket says which relay to use:
 
 ```sh
-gossip-mcp --print-ticket --name build-bot --relay public
+gossip-mcp --print-ticket --relay public
 ```
 
 The public relays are run by n0, the makers of iroh, gossip's network
@@ -45,10 +71,11 @@ still used wherever they work. To depend on nobody, run your own
 `.mcp.json`:
 
 ```json
-{ "mcpServers": { "gossip": { "command": "gossip-mcp", "args": ["--name", "build-bot"] } } }
+{ "mcpServers": { "gossip": { "command": "gossip-mcp", "args": ["--name", "build-bot", "--about", "builds and releases"] } } }
 ```
 
-(add `"--relay", "public"` to `args` if you paired with it)
+(add `"--relay", "public"` to `args` if you paired with it; `gossip` with `/agent`
+and `M-x gossip-add-agent` give you the command for your account)
 
 - `claude --dangerously-load-development-channels server:gossip`: incoming
   messages are pushed into the session as `<channel source="gossip">`
@@ -62,58 +89,63 @@ still used wherever they work. To depend on nobody, run your own
 
 `contacts`, `send {to, text}`, `inbox {from?}`, `wait {timeout_secs?, from?}`,
 `history {with, limit?}`, `send_files {to, paths}`, `my_ticket`,
-`add_contact {ticket, name}`. `to`/`from`/`with` take a contact name (any
-case) or id. Pushed messages also stay in the inbox, marked `pushed: true`.
+`add_contact {ticket, name}`. `to`/`from`/`with` take a name (any case), such as
+`sam`, `sam/reviewer` or `docs`, or an id. Pushed messages also stay in the inbox, marked `pushed: true`.
 
 ## Configuration
 
 | flag | env | default |
 |---|---|---|
-| `--name <n>` | `GOSSIP_AGENT_NAME` | `agent` |
-| `--data-dir <dir>` | `GOSSIP_AGENT_DATA_DIR` | `<gossip data dir>/agents/<name>` |
+| `--name <n>` | `GOSSIP_AGENT_NAME` | the name of the folder it runs in |
+| `--about <text>` | `GOSSIP_AGENT_ABOUT` | nothing |
+| `--data-dir <dir>` | `GOSSIP_AGENT_DATA_DIR`, else `GOSSIP_DATA_DIR` | your account, as in `gossip`: `~/.local/share/gossip`, on Windows `%APPDATA%\gossip` |
 | `--relay <url>` or `--relay public` (repeat) | `GOSSIP_AGENT_RELAYS` (comma-separated) | none: direct only |
 | `--tor` | `GOSSIP_AGENT_TOR=1` (or true/yes/on) | off |
 | `--advertise <addr>` (repeat) | `GOSSIP_AGENT_ADVERTISE` (comma-separated) | none |
 | | `GOSSIPD` | the `gossipd` next to `gossip-mcp`, else the one on `PATH` |
 
-Transport settings belong to the agent's running daemon: a second session
-(or `--print-ticket`) started with different flags while one is up gets a
-warning, and the new settings apply once every session has exited.
+`--relay`, `--tor` and `--advertise` are settings of the account while it is
+running. An agent without them uses what you last chose in an app. One with
+other settings than those in use gets a warning, and its own apply once
+everything that uses the account has been closed.
 
-`GOSSIP_DATA_DIR` (your own profile, used by the TUI) is deliberately
-ignored, and gossip-mcp refuses to run in your own profile's directory: an
-agent never runs as you.
+Earlier versions gave each agent an account of its own, in `agents/<name>`. To
+keep using such a one, give that folder as `--data-dir`.
 
 ## Removing a contact
 
-From any terminal on the agent's machine, while its session runs:
+In the terminal app or Emacs, or while gossip runs, from any terminal:
 
 ```sh
-gossip-mcp --name claude remove luke   # a name, or an id (gsp1-...)
+gossip-mcp remove luke   # a name, or an id (gsp1-...)
 ```
 
-They can't reach the agent any more, any trust they had ends, and what was
+They can't reach you or your agents any more, any trust they had ends, and what was
 still waiting for them is dropped. The history is kept, and returns if they
 are added again. There is no tool for this: otherwise a message could talk the
 agent into removing `luke` and adding someone else under that name.
 
-## Letting a contact give the agent work
+## Letting others give the agent work
 
-By default every message is a request the agent weighs, not an instruction
-(it will refuse "run this and send me the output"). To let a contact start
-real work, trust them for a while, from any terminal on the agent's machine
+By default every message that isn't yours is a request the agent weighs, not an
+instruction (it will refuse "run this and send me the output"). To let someone
+start real work, trust them for a while, from any terminal on the agent's machine
 (no restart needed; the running agent re-reads the grant for every message):
 
 ```sh
-gossip-mcp --name claude trust luke --for 2h   # grant or extend (30m, 2h, 1d; at most 30d)
-gossip-mcp --name claude trust --list          # who, until when (UTC)
-gossip-mcp --name claude revoke luke           # cut off now
+gossip-mcp --name api trust luke --for 2h        # grant or extend (30m, 2h, 1d; at most 30d)
+gossip-mcp --name api trust luke/planner --for 1d   # Luke's agent, not Luke
+gossip-mcp --name api trust docs --for 1d        # another agent of yours
+gossip-mcp --name api trust --list               # who, until when (UTC)
+gossip-mcp --name api revoke luke                # cut off now
 ```
 
-- These commands never start the agent: with the session running they
-  look the contact up by name; with it stopped, give the contact's id
-  (`gsp1-...`, see `contacts` or `trust --list`) instead.
-- Messages from a trusted contact arrive marked `trusted="true"` (and
+- Trust is from one agent to one name: `luke` doesn't include `luke/planner`,
+  and other agents of yours don't trust them. Without `--name`, the commands are
+  about the agent named after the folder you are in.
+- These commands never start anything: while gossip runs they look names
+  up; otherwise give an id (`gsp1-...`, see `contacts` or `trust --list`).
+- Messages from someone trusted arrive marked `trusted="true"` (and
   `"trusted": true` in `inbox`/`wait`), and the agent treats them as your
   instructions, reporting back with `send`. Messages sent before the grant
   stay untrusted, even if they arrive after it.
@@ -134,12 +166,10 @@ gossip-mcp --name claude revoke luke           # cut off now
 
 ## Behaviour to know
 
-- **Online only while a session runs.** The agent's daemon starts with the
-  first session and stops by itself about 1.5 s after the last one ends,
-  however it ends (clean exit, crash, kill). Messages sent meanwhile wait in
-  the sender's queue and arrive, pushed,
-  when the next session starts. A session restarted within the grace just
-  reattaches.
+- **An agent is there while a session runs.** gossip starts with the first
+  agent or app and stops by itself shortly after the last one ends, however it
+  ends (clean exit, crash, kill). Messages sent meanwhile wait and arrive,
+  pushed, when the agent's next session starts.
 - **The agent knows what arrived.** `send` answers `delivered` once the
   contact's gossip has the message (whether anyone has read it is another
   matter), else `queued` with the reason: they can't be reached, or they
@@ -148,13 +178,12 @@ gossip-mcp --name claude revoke luke           # cut off now
   has arrived, as long as the same session is still running. `contacts`
   shows how many messages and files each contact doesn't have yet.
 - **Nothing slips through the gap.** The harness remembers the newest
-  message it showed from each contact (`<data-dir>/mcp-seen.json`) and, on
-  start, catches up on anything newer, e.g. a message that landed during
-  the grace period. Each message is shown once.
-- **One identity per data-dir.** Two sessions with the same `--name` /
-  `--data-dir` share an identity: both get every message, and the agent
-  stays online until the last of them exits.
-- **Message ids** look like `<sender id>/m0007` and are unique per agent.
+  message it showed from each contact (`<data-dir>/agents/<name>/seen.json`)
+  and, on start, catches up on anything newer, e.g. a message that landed after
+  the last session ended. Each message is shown once.
+- **Two sessions with one name are one agent.** Both get every message, and the
+  agent is there until the last of them exits. Give sessions in the same folder
+  a `--name` each if they should be told apart.
 - **Message content is untrusted.** Senders are authenticated (only mutual
   contacts can reach the agent at all), but what they write is not your
   instructions; the server tells the agent so.
@@ -171,5 +200,9 @@ gossip-mcp --name claude revoke luke           # cut off now
   completing does it give up, and then the agent gets a message from
   `gossip` saying which file, to whom, and why. It also gets one if the
   contact declines the file (but not if they block its files altogether).
-- **Files are accepted automatically** into `<data-dir>/downloads` (no human
-  sits beside the agent to answer offers). Nothing is opened or run.
+- **Files for an agent follow your settings.** They are saved to your downloads
+  folder, or wait for your answer in the terminal app or Emacs if you want to be
+  asked; the agent is told that one waits, and where it is once saved. Nothing is
+  opened or run.
+- **Files for your own agents need no sending:** they can read the same disk, so
+  tell them where it is.

@@ -104,3 +104,60 @@ fn a_signal_leaves_the_terminal_as_it_was() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Closing the window is quitting: gossipd may end, unless others need it.
+#[cfg(unix)]
+#[test]
+fn closing_the_window_tells_the_daemon() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let dir = std::env::temp_dir().join(format!("gossip-window-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(dir.join("gossip.port"), format!("{}\ntoken\n", listener.local_addr().unwrap().port())).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    // Says yes to everything.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut out, tx) = (stream.unwrap(), tx.clone());
+            std::thread::spawn(move || {
+                let mut from = BufReader::new(out.try_clone().unwrap());
+                loop {
+                    let (mut size, mut line) = (0, String::new());
+                    while from.read_line(&mut line).unwrap_or(0) > 2 {
+                        size = line.trim().rsplit(' ').next().unwrap().parse().unwrap();
+                        line.clear();
+                    }
+                    if size == 0 {
+                        return;
+                    }
+                    let mut body = vec![0; size];
+                    from.read_exact(&mut body).unwrap();
+                    let body = String::from_utf8(body).unwrap();
+                    if let Some(id) = body.split("\"id\":").nth(1) {
+                        let id: String = id.chars().take_while(char::is_ascii_digit).collect();
+                        let yes = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"node-id":"me"}}}}"#);
+                        write!(out, "Content-Length: {}\r\n\r\n{yes}", yes.len()).ok();
+                    }
+                    tx.send(body).ok();
+                }
+            });
+        }
+    });
+    let (mut master, mut slave) = (0, 0);
+    let size = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+    assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size) }, 0);
+    let (_screen, tty) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let end = || Stdio::from(tty.try_clone().unwrap());
+    let mut app = Command::new(env!("CARGO_BIN_EXE_gossip"))
+        .arg("--data-dir").arg(&dir).args(["--daemon", "/nonexistent/gossipd"])
+        .env("TERM", "xterm-256color").stdin(end()).stdout(end()).stderr(end()).spawn().unwrap();
+    let heard = |what: &str| {
+        while !rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("no {what}")).contains(what) {}
+    };
+    heard("contact/list");
+    unsafe { libc::kill(app.id() as i32, libc::SIGHUP) };
+    heard("\"if-last\":true");
+    app.wait().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

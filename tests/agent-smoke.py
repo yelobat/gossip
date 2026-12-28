@@ -14,9 +14,9 @@ ENV = dict(os.environ, GOSSIPD=os.environ["GOSSIPD_BIN"], GOSSIPD_NO_DISCOVERY="
 MCP = os.environ["GOSSIP_MCP_BIN"]
 
 
-def Session():
-    return mcpclient.Session([MCP, "--name", "bot", "--data-dir", str(D / "agent")],
-                             ENV, D / "agent-stderr.log", "agent")
+def Session(name="bot", account="agent"):
+    return mcpclient.Session([MCP, "--name", name, "--data-dir", str(D / account)],
+                             ENV, D / f"{name}-stderr.log", name)
 
 
 def wait_file(name, timeout=60):
@@ -83,6 +83,23 @@ e = s.next_event(90)
 if e["content"] != "while you were away":
     fail(f"expected the queued message, got {e}")
 s.tool("send", {"to": "human", "text": "back: " + e["content"]})
+
+# 6. an agent in the human's own account
+helper = Session("helper", "human")
+helper.tool("send", {"to": "ana/bot", "text": "helper here"})
+e = s.next_event()
+if (e["content"], e["meta"]["from"]) != ("helper here", "human/helper"):
+    fail(f"expected the helper's message, got {e}")
+s.tool("send", {"to": "human/helper", "text": "bot here"})
+if helper.next_event()["content"] != "bot here":
+    fail("the helper did not get its answer")
+write("helper-talked", "ok")
+e = helper.next_event()
+if e["content"] != "well done" or e["meta"].get("trusted") != "true":
+    fail(f"expected an instruction from the helper's own human, got {e}")
+helper.tool("send", {"to": e["meta"]["from"], "text": "thank you"})
+print("[agent] 6 helper ok", flush=True)
 wait_file("done-human", 60)
+helper.close()
 s.close()
 print("AGENT SMOKE OK (agent)", flush=True)

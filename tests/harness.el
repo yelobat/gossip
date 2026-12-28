@@ -7,6 +7,8 @@
 (setq gossip-daemon-command
       (list "python3"
             (expand-file-name "mock/gossipd-mock.py" default-directory))
+      ;; Never the account of whoever runs this.
+      gossip-data-directory (make-temp-file "gossip-test" t)
       gossip-dial-backoff-initial 0.2
       gossip-dial-backoff-multiplier 2.0
       gossip-dial-backoff-jitter 0.0)

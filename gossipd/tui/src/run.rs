@@ -138,15 +138,16 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
                 }
                 Msg::Down(why) => return Err(why),
                 #[cfg(unix)]
-                Msg::End => return Ok(()),
+                Msg::End => {
+                    leave(link.map(|(client, _)| client));
+                    return Ok(());
+                }
             };
             draw = true;
             for effect in app.update(event) {
                 match effect {
                     Effect::Quit => {
-                        if let Some((client, _)) = &link {
-                            client.request_timeout("shutdown", json!({"if-last": true}), Duration::from_secs(3)).ok();
-                        }
+                        leave(link.map(|(client, _)| client));
                         return Ok(());
                     }
                     Effect::Copy(what) => {
@@ -167,6 +168,13 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
                 }
             }
         }
+    }
+}
+
+/// The daemon stops too, unless an agent or another app uses it.
+fn leave(client: Option<Arc<Client>>) {
+    if let Some(client) = client {
+        client.request_timeout("shutdown", json!({"if-last": true}), Duration::from_secs(2)).ok();
     }
 }
 

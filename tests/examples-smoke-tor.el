@@ -15,6 +15,8 @@
         (error "timed out waiting for %s" what))
       (accept-process-output nil 0.2))))
 
+;; Never the account of whoever runs this.
+(setq gossip-data-directory (make-temp-file "gossip-tor" t))
 (setq gossip-daemon-command
       (list "python3" (expand-file-name "mock/gossipd-mock.py")))
 (add-hook 'gossip-delivery-functions (lambda (d) (push d smoke-deliveries)))

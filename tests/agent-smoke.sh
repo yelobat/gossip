@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# A human in Emacs (gossip.el + real gossipd) talks to an agent (gossip-mcp,
-# driven like Claude Code would by tests/agent-smoke.py): chat both ways,
-# unicode, a file each way, and a message sent while the agent is offline.
+# A human in Emacs (gossip.el + real gossipd) talks to Ana's agent "bot"
+# (gossip-mcp, driven like Claude Code would by tests/agent-smoke.py): chat
+# both ways, unicode, a file each way, a message sent while the agent is
+# offline, and what an agent in the human's own account says and hears.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cargo build -q -j 2 --manifest-path gossipd/Cargo.toml -p gossipd -p gossip-mcp
-export GOSSIPD_BIN="$PWD/gossipd/target/debug/gossipd"
-export GOSSIP_MCP_BIN="$PWD/gossipd/target/debug/gossip-mcp"
+BUILT="${CARGO_TARGET_DIR:-$PWD/gossipd/target}/debug"
+export GOSSIPD_BIN="$BUILT/gossipd"
+export GOSSIP_MCP_BIN="$BUILT/gossip-mcp"
 export GOSSIP_DIR="$(mktemp -d)"
-trap 'rm -rf "$GOSSIP_DIR"' EXIT
+trap 'kill "${AGENT:-}" 2>/dev/null || :; rm -rf "$GOSSIP_DIR"' EXIT
 
 head -c 300000 /dev/urandom > "$GOSSIP_DIR/agent-out.bin"
 mkdir -p "$GOSSIP_DIR/human-out/deep"

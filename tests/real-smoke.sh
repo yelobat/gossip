@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cargo build -q --manifest-path gossipd/Cargo.toml
-export GOSSIPD_BIN="$PWD/gossipd/target/debug/gossipd"
+export GOSSIPD_BIN="${CARGO_TARGET_DIR:-$PWD/gossipd/target}/debug/gossipd"
 export GOSSIP_DIR="$(mktemp -d)"
 trap 'rm -rf "$GOSSIP_DIR"' EXIT
 
