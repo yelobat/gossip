@@ -219,6 +219,13 @@ impl Store {
             .expect("transfer update");
     }
 
+    /// Paused, it goes on, and gets its whole time again.
+    pub fn transfer_resume(&self, id: &str, now: f64) {
+        self.conn
+            .execute("UPDATE transfers SET state = 'waiting', started = ?2 WHERE id = ?1", params![id, now])
+            .expect("transfer update");
+    }
+
     pub fn transfers(&self) -> Vec<TransferRow> {
         let mut stmt = self
             .conn
@@ -302,6 +309,7 @@ impl Store {
         self.conn.execute("DELETE FROM contacts WHERE id=?1", params![c.id]).expect("contact delete");
         self.conn.execute("DELETE FROM queue WHERE recipient=?1", params![c.master_pub]).expect("queue delete");
         self.meta_del(&format!("filepol:{}", c.id));
+        self.meta_del(&crate::state::unpack_key(&c.id));
         self.meta_del(&read_key(&c.id));
         self.meta_del(&format!("agents:{}", c.id));
     }
@@ -399,7 +407,8 @@ impl Store {
 
     /// The newest messages of `view`, oldest first.
     pub fn history(&self, me: &[u8; 32], view: &View, limit: u32) -> Vec<LogEntry> {
-        self.shown(me, view, "", limit)
+        // What became of a file belongs to the file: see `rpc::file_recent`.
+        self.shown(me, view, "AND kind NOT IN ('file-unpacked','file-stopped')", limit)
     }
 
     /// The agent `e` is for did not get it: see `groups`.
@@ -416,12 +425,21 @@ impl Store {
     /// The newest messages of all conversations here, the last to get here at
     /// the end. Without those with people who were removed.
     pub fn recent(&self, me: &[u8; 32], limit: u32) -> Vec<LogEntry> {
+        self.newest(me, "('chat','file','file-declined','doc-invite')", limit)
+    }
+
+    /// The same for files only.
+    pub fn recent_files(&self, me: &[u8; 32], limit: u32) -> Vec<LogEntry> {
+        self.newest(me, "('file')", limit)
+    }
+
+    fn newest(&self, me: &[u8; 32], kinds: &str, limit: u32) -> Vec<LogEntry> {
         let known = "(SELECT master_pub FROM contacts UNION SELECT :me)";
         let mut stmt = self
             .conn
             .prepare(&format!(
                 "SELECT author,recipient,seq,kind,body,{},sig,by_agent,for_agent FROM log
-                 WHERE author IN {known} AND recipient IN {known} AND kind IN ('chat','file','file-declined','doc-invite')
+                 WHERE author IN {known} AND recipient IN {known} AND kind IN {kinds}
                  ORDER BY rowid DESC LIMIT :limit",
                 shown_ts()
             ))
@@ -551,6 +569,16 @@ impl Store {
         };
         let [said, heard] = View::Agent(name).halves();
         (count(said), count(heard))
+    }
+
+    pub fn entry(&self, author: &[u8; 32], recipient: &[u8; 32], seq: u64) -> Option<LogEntry> {
+        self.conn
+            .query_row(
+                "SELECT author,recipient,seq,kind,body,ts,sig,by_agent,for_agent FROM log WHERE author=?1 AND recipient=?2 AND seq=?3",
+                params![author, recipient, seq as i64],
+                row_to_entry,
+            )
+            .ok()
     }
 
     /// Which agents wrote and should get a message ("" for the person).

@@ -18,11 +18,14 @@ iroh-mainline-address-lookup = "0.6"
 iroh-mdns-address-lookup = "0.6"
 iroh-blobs = { version = "0.105", features = ["fs-store"] }
 futures-lite = "2"
+flate2 = "1.1"
+ignore = "0.4"
+tar = { version = "0.4.46", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 arti-client = { version = "0.45", default-features = false, features = ["tokio", "rustls", "onion-service-client", "onion-service-service"] }
-tokio-util = { version = "0.7", features = ["compat"] }
+tokio-util = { version = "0.7", features = ["compat", "io-util"] }
 futures = "0.3"
 tor-hsservice = "0.45"
 tor-cell = "0.45"

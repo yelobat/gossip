@@ -177,27 +177,14 @@ impl Daemon {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.send_frame(&json!({
-            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
-        }));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let msg = self
-                .rx
-                .recv_timeout(remaining)
-                .unwrap_or_else(|_| panic!("no response to {method}"));
-            if msg["id"] == json!(id) {
-                assert!(msg["error"].is_null(), "{method} failed: {}", msg["error"]);
-                return msg["result"].clone();
-            }
-            self.stash.push(msg);
-        }
+        self.ask(method, params).unwrap_or_else(|e| panic!("{method} failed: {e}"))
     }
 
     fn request_err(&mut self, method: &str, params: Value) -> Value {
+        self.ask(method, params).expect_err(method)
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Result<Value, Value> {
         self.next_id += 1;
         let id = self.next_id;
         self.send_frame(&json!({
@@ -211,8 +198,7 @@ impl Daemon {
                 .recv_timeout(remaining)
                 .unwrap_or_else(|_| panic!("no response to {method}"));
             if msg["id"] == json!(id) {
-                assert!(!msg["error"].is_null(), "{method} unexpectedly succeeded");
-                return msg["error"].clone();
+                return if msg["error"].is_null() { Ok(msg["result"].clone()) } else { Err(msg["error"].clone()) };
             }
             self.stash.push(msg);
         }
@@ -1316,6 +1302,421 @@ fn declining_a_file_tells_its_sender() {
     a.shutdown();
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A folder with a program, a link and an empty folder, and what git ignores.
+fn release(at: &std::path::Path) -> std::path::PathBuf {
+    let dir = at.join("release");
+    for d in ["bin", "empty", "target"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    for (f, text) in [("bin/start", "#!/bin/sh\n"), ("notes", "n"), ("target/big", "bbbbbbbbbb"), (".gitignore", "target/\n")] {
+        std::fs::write(dir.join(f), text).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        std::fs::set_permissions(dir.join("bin/start"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("bin/start", dir.join("run")).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn a_folder_goes_as_a_package_and_comes_out_as_it_was() {
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("package", &[]);
+    let (dir, a_id) = (release(&base), a.node_id());
+    let links = cfg!(unix) as u64;
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+
+    let seen = a.request("file/look", json!({"path": dir}));
+    assert_eq!((&seen["name"], &seen["files"], &seen["kept"]["files"]), (&json!("release"), &json!(4 + links), &json!(3 + links)));
+    assert_eq!(seen["size"].as_u64().unwrap() - seen["kept"]["size"].as_u64().unwrap(), 10);
+    let send = |a: &mut Daemon| {
+        let p = a.request("file/pack", json!({"path": dir, "ignored": true}));
+        assert_eq!(p["files"], 3 + links);
+        a.request("blob/send", json!({"to": b_id, "path": p["path"]}))["transfer-id"].clone()
+    };
+    let there = |a: &mut Daemon, id: &Value| {
+        let list = a.request("transfer/list", json!({}));
+        list.as_array().unwrap().iter().find(|t| t["id"] == *id).unwrap()["there"].clone()
+    };
+    let whole = |at: std::path::PathBuf| {
+        assert_eq!(std::fs::read_to_string(at.join("bin/start")).unwrap(), "#!/bin/sh\n");
+        assert!(at.join("empty").is_dir() && !at.join("target").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(at.join("bin/start").metadata().unwrap().permissions().mode() & 0o100, 0);
+            assert_eq!(std::fs::read_link(at.join("run")).unwrap().to_str(), Some("bin/start"));
+        }
+    };
+
+    // Asked first, with what is inside.
+    let first = send(&mut a);
+    let offer = b.wait_notification(Duration::from_secs(30), |m, _| m == "file/incoming");
+    assert_eq!((&offer["name"], &offer["package"]), (&json!("release.tar.gz"), &json!(true)));
+    let inside = b.request("file/inside", json!({"id": offer["id"]}));
+    assert_eq!((&inside["files"], &inside["links"], &inside["top"]), (&json!(3 + links), &json!(links), &json!("release")), "{inside}");
+    assert_eq!(a.request("file/inside", json!({"id": first}))["files"], 3 + links);
+    assert_eq!(downloads(&base.join("b")), Vec::<String>::new());
+    b.request("file/respond", json!({"id": offer["id"], "accept": true, "unpack": true}));
+    let got = b.wait_notification(Duration::from_secs(30), |m, _| m == "file/received");
+    assert_eq!((&got["unpacked"], &got["left-out"]), (&json!(true), &json!([])));
+    assert_eq!(downloads(&base.join("b")), ["release"]);
+    whole(base.join("b/downloads/release"));
+    a.wait_notification(Duration::from_secs(30), |m, p| m == "transfer/update" && p["id"] == first && p["there"] == "unpacked");
+
+    // Without asking, once that is on for this device; still not for others.
+    b.request("contact/setUnpack", json!({"id": format!("{a_id}/bot"), "on": true}));
+    assert_eq!(contact(&mut b, &a_id)["unpacks"], true);
+    let second = send(&mut a);
+    b.wait_notification(Duration::from_secs(30), |m, p| m == "file/received" && p["unpacked"] == true);
+    assert_eq!(downloads(&base.join("b")), ["release", "release (1)"]);
+    whole(base.join("b/downloads/release (1)"));
+    a.wait_notification(Duration::from_secs(30), |m, p| m == "transfer/update" && p["id"] == second && p["there"] == "unpacked");
+    // It is for packages: anything else is asked about as before.
+    std::fs::write(base.join("plain.txt"), "x").unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": base.join("plain.txt")}));
+    let plain = b.wait_notification(Duration::from_secs(30), |m, _| m == "file/incoming");
+    assert_eq!((&plain["name"], &plain["package"]), (&json!("plain.txt"), &json!(false)));
+    assert!(b.request_err("file/inside", json!({"id": plain["id"]}))["message"].as_str().unwrap().contains("not a package"));
+
+    // One that can't be unpacked is saved as it came, and the reason is said.
+    std::fs::write(base.join("odd.tar.gz"), "not a package at all").unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": base.join("odd.tar.gz")}));
+    let odd = b.wait_notification(Duration::from_secs(30), |m, p| m == "file/received" && p["name"] == "odd.tar.gz");
+    assert_eq!(odd["unpacked"], false);
+    assert_eq!(downloads(&base.join("b")), ["odd.tar.gz", "release", "release (1)"]);
+    b.wait_notification(Duration::from_secs(5), |m, p| m == "log" && p["message"].as_str().unwrap().contains("odd.tar.gz"));
+
+    // Whoever may not send files at all may not have them unpacked either.
+    b.request("config/setContactFilePolicy", json!({"id": a_id, "policy": "reject"}));
+    send(&mut a);
+    b.wait_notification(Duration::from_secs(30), |m, _| m == "file/declined");
+    assert_eq!(downloads(&base.join("b")).len(), 3);
+
+    // The sender still knows after a restart; and none of it is in the conversation.
+    a.shutdown();
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    assert_eq!(there(&mut a, &first), "unpacked");
+    let mut kinds = Vec::new();
+    wait_until(|| {
+        let said = a.request("msg/history", json!({"peer-id": b_id, "limit": 100}));
+        kinds = said.as_array().unwrap().iter().map(|m| m["kind"].as_str().unwrap().to_string()).collect();
+        contact(&mut a, &b_id)["undelivered"] == 0
+    });
+    // Nor is it told that the last one was turned away.
+    assert_eq!(kinds, ["file"; 5]);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn packing_says_what_is_wrong_and_is_not_for_agents() {
+    let base = std::env::temp_dir().join(format!("gossipd-packing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut a = Daemon::spawn(&base.join("a"), 0);
+    let dir = release(&base);
+    let says = |d: &mut Daemon, method: &str, params: Value| d.request_err(method, params)["message"].as_str().unwrap().to_string();
+    assert!(says(&mut a, "file/pack", json!({"path": base.join("nowhere")})).contains("cannot read"));
+    assert!(says(&mut a, "file/pack", json!({"path": dir.join("notes")})).contains("not a folder"));
+    assert!(says(&mut a, "file/inside", json!({"id": "f123"})).contains("f123"));
+    // Twice at once: neither gets in the way of the other.
+    let paths: Vec<Value> = (0..2).map(|_| a.request("file/pack", json!({"path": dir}))["path"].clone()).collect();
+    assert_ne!(paths[0], paths[1]);
+    let mut bot = Daemon::agent(&base.join("a"), "bot", json!({}));
+    for method in ["file/look", "file/pack", "file/inside", "contact/setUnpack"] {
+        assert!(says(&mut bot, method, json!({"path": dir, "id": "x"})).contains("up to the person"), "{method}");
+    }
+    drop(bot);
+    a.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// What `file/recent` says about `name`.
+fn recent_file(d: &mut Daemon, name: &str) -> Value {
+    let list = d.request("file/recent", json!({}));
+    list.as_array().unwrap().iter().find(|f| f["body"] == name).cloned().unwrap_or_default()
+}
+
+/// Send `name` with `size` bytes that are never the same twice, and wait until
+/// some of it has gone.
+fn send_big(a: &mut Daemon, base: &std::path::Path, to: &str, name: &str, size: usize) -> (Value, Vec<u8>) {
+    let mut n = size as u64;
+    let bytes: Vec<u8> = std::iter::repeat_with(|| {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (n >> 40) as u8
+    })
+    .take(size)
+    .collect();
+    std::fs::write(base.join(name), &bytes).unwrap();
+    let id = a.request("blob/send", json!({"to": to, "path": base.join(name)}))["transfer-id"].clone();
+    a.wait_notification(Duration::from_secs(30), |m, p| m == "transfer/progress" && p["name"] == name);
+    (id, bytes)
+}
+
+#[test]
+fn a_transfer_pauses_over_a_restart_and_goes_on() {
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("pause", &[]);
+    a.wait_row(&b_id, |r| r["online"] == true);
+    let size = 96 << 20;
+    let (id, bytes) = send_big(&mut a, &base, &b_id, "big.bin", size);
+    let coming = b.wait_notification(Duration::from_secs(30), |m, p| m == "transfer/arriving" && p["so-far"].as_u64() > Some(0));
+    assert_eq!((&coming["body"], &coming["from-name"], &coming["size"]), (&json!("big.bin"), &json!("a"), &json!(size)), "{coming}");
+    a.request("transfer/pause", json!({"id": id}));
+    let part = b.wait_notification(Duration::from_secs(10), |m, p| m == "transfer/arriving" && p["state"] == "waiting");
+    let had = part["so-far"].as_u64().unwrap();
+    assert!(had > 0 && had < size as u64, "{part}");
+    assert_eq!((&recent_file(&mut b, "big.bin")["state"], &recent_file(&mut b, "big.bin")["so-far"]), (&json!("waiting"), &json!(had)));
+
+    a.shutdown();
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    a.wait_row(&b_id, |r| r["online"] == true);
+    std::thread::sleep(Duration::from_secs(3)); // it would have gone on by now
+    assert_eq!(recent_file(&mut a, "big.bin")["state"], "paused");
+    assert_eq!(downloads(&base.join("b")), Vec::<String>::new());
+    b.told();
+    b.stash.clear();
+
+    a.request("transfer/resume", json!({"id": id}));
+    // Only the rest goes, and the sender knows that some is there.
+    let next = a.wait_notification(Duration::from_secs(30), |m, p| m == "transfer/update" && p["state"] == "sending" && p["sent"].as_u64() > Some(0));
+    assert!(next["sent"].as_u64().unwrap() >= had, "what had arrived was sent again: {next}, before {had}");
+    b.wait_notification(Duration::from_secs(60), |m, _| m == "file/received");
+    assert!(std::fs::read(base.join("b/downloads/big.bin")).unwrap() == bytes);
+    wait_transfer_state(&mut a, "big.bin", "done", 30);
+    for (method, says) in [("transfer/pause", "has arrived"), ("transfer/stop", "has arrived"), ("transfer/resume", "is not paused")] {
+        let e = a.request_err(method, json!({"id": id}))["message"].as_str().unwrap().to_string();
+        assert!(e.contains(says), "{method}: {e}");
+    }
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_stopped_transfer_is_over_for_both() {
+    let (base, mut a, mut b, b_id, pa, pb) = resume_pair("stop", &[]);
+    a.wait_row(&b_id, |r| r["online"] == true);
+    let (id, _) = send_big(&mut a, &base, &b_id, "big.bin", 96 << 20);
+    a.request("transfer/pause", json!({"id": id})); // stopping one that is paused works, too
+    a.request("transfer/stop", json!({"id": id}));
+    b.wait_notification(Duration::from_secs(10), |m, p| m == "transfer/arriving" && p["state"] == "stopped");
+    assert_eq!(recent_file(&mut b, "big.bin")["state"], "stopped");
+    let over = |a: &mut Daemon, name: &str| {
+        let f = recent_file(a, name);
+        assert_eq!((&f["state"], &f["error"]), (&json!("failed"), &json!("stopped")), "{f}");
+    };
+    over(&mut a, "big.bin");
+    // Neither side keeps its part.
+    wait_store_empty(&base.join("a"));
+    wait_store_empty(&base.join("b"));
+
+    // One that waits for somebody who is away.
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    std::fs::write(base.join("late.txt"), "late").unwrap();
+    let id = a.request("blob/send", json!({"to": b_id, "path": base.join("late.txt")}))["transfer-id"].clone();
+    a.request("transfer/stop", json!({"id": id}));
+    a.request_err("transfer/resume", json!({"id": id}));
+    assert_eq!(contact(&mut a, &b_id)["undelivered"].as_u64().unwrap() > 0, true, "the message itself still goes");
+    a.shutdown();
+    let mut a = Daemon::spawn(&base.join("a"), pa);
+    over(&mut a, "late.txt");
+    let mut b = Daemon::spawn(&base.join("b"), pb);
+    b.wait_notification(Duration::from_secs(60), |m, p| m == "transfer/arriving" && p["state"] == "stopped");
+    assert_eq!(downloads(&base.join("b")), Vec::<String>::new());
+    let mut bot = Daemon::agent(&base.join("a"), "bot", json!({}));
+    for method in ["transfer/pause", "transfer/resume", "transfer/stop", "file/recent"] {
+        assert!(bot.request_err(method, json!({"id": id}))["message"].as_str().unwrap().contains("up to the person"), "{method}");
+    }
+    drop(bot);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn every_file_is_listed_with_what_became_of_it() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("recent", &[]);
+    let a_id = a.node_id();
+    a.wait_row(&b_id, |r| r["online"] == true);
+    for name in ["kept.txt", "asked.txt", "declined.txt", "refused.txt", "back.txt"] {
+        std::fs::write(base.join(name), name).unwrap();
+    }
+    let arrives = |d: &mut Daemon, how: &str, name: &str| d.wait_notification(Duration::from_secs(30), |m, p| m == how && p["name"] == name);
+    a.request("blob/send", json!({"to": b_id, "path": base.join("kept.txt")}));
+    arrives(&mut b, "file/received", "kept.txt");
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    for name in ["asked.txt", "declined.txt"] {
+        a.request("blob/send", json!({"to": b_id, "path": base.join(name)}));
+        let offer = arrives(&mut b, "file/incoming", name);
+        assert_eq!(recent_file(&mut b, name)["offer-id"], offer["id"]);
+        if name == "declined.txt" {
+            b.request("file/respond", json!({"id": offer["id"], "accept": false}));
+        }
+    }
+    b.request("config/setFilePolicy", json!({"default": "reject"}));
+    a.request("blob/send", json!({"to": b_id, "path": base.join("refused.txt")}));
+    arrives(&mut b, "file/declined", "refused.txt");
+    b.request("blob/send", json!({"to": a_id, "path": base.join("back.txt")}));
+    arrives(&mut a, "file/received", "back.txt");
+    a.wait_notification(Duration::from_secs(30), |m, p| m == "transfer/failed" && p["name"] == "declined.txt");
+
+    let of = |d: &mut Daemon, name: &str| {
+        wait_until(|| !["sending", "waiting"].contains(&recent_file(d, name)["state"].as_str().unwrap()));
+        let f = recent_file(d, name);
+        (f["state"].as_str().unwrap().to_string(), f["size"].as_u64().unwrap_or(0))
+    };
+    let is = |state: &str, name: &str| (state.to_string(), name.len() as u64);
+    for (name, here, there) in [
+        ("kept.txt", "done", "here"),
+        ("asked.txt", "done", "asked"),
+        ("declined.txt", "failed", "declined"),
+        ("back.txt", "here", "done"),
+    ] {
+        assert_eq!(of(&mut a, name), is(here, name), "{name} for a");
+        assert_eq!(of(&mut b, name).0, there, "{name} for b");
+    }
+    assert_eq!(of(&mut b, "refused.txt").0, "declined");
+    assert_eq!(recent_file(&mut a, "declined.txt")["error"], "b declined it");
+    let kept = recent_file(&mut b, "kept.txt");
+    assert_eq!(kept["paths"], json!([base.join("b/downloads/kept.txt")]));
+    assert_eq!((&kept["from"], &kept["from-name"]), (&json!(a_id), &json!("a")));
+    // The newest last, like messages.
+    let names: Vec<Value> = a.request("file/recent", json!({"limit": 2})).as_array().unwrap().iter().map(|f| f["body"].clone()).collect();
+    assert_eq!(names, ["refused.txt", "back.txt"]);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The name is theirs. Whatever is saved gets one that can't be mistaken for
+/// two, or for a place of its own.
+#[test]
+#[cfg(unix)]
+fn a_name_with_line_breaks_is_one_file_and_what_is_left_out_is_said() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("names", &[]);
+    let a_id = a.node_id();
+    a.wait_row(&b_id, |r| r["online"] == true);
+    let dir = release(&base);
+    std::os::unix::fs::symlink("/etc", dir.join("out")).unwrap();
+    let package = a.request("file/pack", json!({"path": dir}))["path"].as_str().unwrap().to_string();
+    let odd = base.join("x\nDocuments.tar.gz");
+    std::fs::copy(&package, &odd).unwrap();
+    std::fs::write(base.join("a\nb.txt"), "ab").unwrap();
+    b.request("contact/setUnpack", json!({"id": a_id, "on": true}));
+    a.request("blob/send", json!({"to": b_id, "path": odd}));
+    let got = b.wait_notification(Duration::from_secs(30), |m, _| m == "file/received");
+    assert_eq!(got["left-out"].as_array().unwrap().len(), 1, "{got}");
+    a.request("blob/send", json!({"to": b_id, "path": base.join("a\nb.txt")}));
+    b.wait_notification(Duration::from_secs(30), |m, _| m == "file/received");
+    assert_eq!(downloads(&base.join("b")), ["a_b.txt", "x_Documents"]);
+    // It can be read later, too.
+    let f = recent_file(&mut b, "x\nDocuments.tar.gz");
+    assert!(f["left-out"][0].as_str().unwrap().starts_with("release/out: "), "{f}");
+
+    // Whoever wants to be asked again is asked again.
+    b.request("config/setContactFilePolicy", json!({"id": a_id, "policy": "ask"}));
+    assert_eq!(contact(&mut b, &a_id)["unpacks"], false);
+    // A package that was saved can still be looked into.
+    let inside = b.request("file/inside", json!({"path": package}));
+    assert_eq!(inside["top"], "release");
+    assert!(b.request_err("file/inside", json!({"path": base.join("nowhere.tar.gz")}))["message"].as_str().unwrap().contains("nowhere.tar.gz"));
+    // Where gossip made a package is nobody's business.
+    a.request("blob/send", json!({"to": b_id, "path": package}));
+    b.wait_notification(Duration::from_secs(30), |m, _| m == "file/incoming");
+    assert_eq!(recent_file(&mut a, "release.tar.gz")["paths"], Value::Null);
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// After a week, here four seconds, and a restart.
+#[test]
+fn old_files_that_never_arrived_do_not_say_that_they_did() {
+    let envs = [("GOSSIPD_TRANSFER_TTL_SECS", "4"), ("GOSSIPD_PRUNE_SECS", "1")];
+    let (base, mut a, mut b, b_id, pa, _) = resume_pair("old", &envs);
+    a.wait_row(&b_id, |r| r["online"] == true);
+    b.request("config/setFilePolicy", json!({"default": "ask"}));
+    std::fs::write(base.join("unanswered.txt"), "x").unwrap();
+    a.request("blob/send", json!({"to": b_id, "path": base.join("unanswered.txt")}));
+    b.wait_notification(Duration::from_secs(30), |m, _| m == "file/incoming");
+    b.wait_notification(Duration::from_secs(20), |m, p| m == "transfer/arriving" && p["state"] == "missing");
+    assert_eq!(recent_file(&mut b, "unanswered.txt")["state"], "missing");
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    std::fs::write(base.join("stopped.txt"), "x").unwrap();
+    let id = a.request("blob/send", json!({"to": b_id, "path": base.join("stopped.txt")}))["transfer-id"].clone();
+    a.request("transfer/stop", json!({"id": id}));
+    std::thread::sleep(Duration::from_secs(5));
+    a.shutdown();
+    let mut a = Daemon::spawn_env(&base.join("a"), pa, json!({}), &envs);
+    let f = recent_file(&mut a, "stopped.txt");
+    assert_eq!((&f["state"], &f["error"], &f["size"]), (&json!("failed"), &json!("stopped"), &json!(1)), "{f}");
+    a.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn removing_a_contact_ends_what_is_paused_for_them() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("gone", &[("GOSSIPD_GC_SECS", "1")]);
+    b.shutdown();
+    wait_offline(&mut a, &b_id);
+    std::fs::write(base.join("big.bin"), vec![7u8; 300_000]).unwrap();
+    let id = a.request("blob/send", json!({"to": b_id, "path": base.join("big.bin")}))["transfer-id"].clone();
+    a.request("transfer/pause", json!({"id": id}));
+    assert!(store_files(&base.join("a")) > 0);
+    a.request("contact/remove", json!({"id": b_id}));
+    let end = a.wait_notification(Duration::from_secs(10), |m, _| m == "transfer/failed");
+    assert_eq!(end["error"], "contact was removed");
+    wait_store_empty(&base.join("a"));
+    a.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Whenever it comes, a stop leaves both of the same opinion, or finds that
+/// it is too late.
+#[test]
+fn a_stop_in_the_middle_never_leaves_it_half_way() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("race", &[]);
+    a.wait_row(&b_id, |r| r["online"] == true);
+    let mut ends = Vec::new();
+    for (i, wait) in [0u64, 10, 40, 100, 200, 400].into_iter().enumerate() {
+        let name = format!("race{i}.bin");
+        std::fs::write(base.join(&name), vec![i as u8 + 1; 24 << 20]).unwrap();
+        let id = a.request("blob/send", json!({"to": b_id, "path": base.join(&name)}))["transfer-id"].clone();
+        std::thread::sleep(Duration::from_millis(wait));
+        // It may still be copied, which can't be stopped yet.
+        let mut done = String::new();
+        wait_until(|| {
+            let refused = a.ask("transfer/stop", json!({"id": id})).err();
+            done = refused.map_or("stopped".into(), |e| e["message"].as_str().unwrap().to_string());
+            !done.contains("still being copied")
+        });
+        let over = ["stopped", "here"];
+        wait_until(|| over.contains(&recent_file(&mut b, &name)["state"].as_str().unwrap_or("")));
+        let (here, there) = (recent_file(&mut a, &name)["state"].clone(), recent_file(&mut b, &name)["state"].clone());
+        match done.as_str() {
+            "stopped" => assert_eq!(here, "failed", "{name}"),
+            _ => assert_eq!((here, there.clone()), (json!("done"), json!("here")), "{name}: {done}"),
+        }
+        ends.push(there);
+    }
+    eprintln!("{ends:?}");
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn wait_until(mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "it never happens");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Declined while the sender still waits to hear that it arrived: that settles

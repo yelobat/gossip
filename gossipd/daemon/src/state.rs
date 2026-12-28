@@ -28,6 +28,7 @@ pub struct Shared {
     pub my_master: [u8; 32],
     /// Our account's address.
     pub my_id: String,
+    pub keys: std::sync::Arc<crate::keys::Keys>,
     /// Sessions of our agents, by client id.
     pub agents: Mutex<HashMap<u64, crate::agents::Live>>,
     /// What our contacts were last told about our agents.
@@ -57,6 +58,10 @@ pub struct Shared {
     /// instead of saving the file twice.
     pub announcing: Mutex<std::collections::HashSet<(String, u64)>>,
     pub transfers: Mutex<Vec<Transfer>>,
+    /// What delivers them, by their ids.
+    pub running: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// Files on their way to us, by contact and the number of their message.
+    pub arriving: Mutex<HashMap<(String, u64), Arriving>>,
     /// Links (by stable id) with a push running; the flag asks it to run
     /// once more.
     pub pushing: Mutex<HashMap<usize, bool>>,
@@ -77,6 +82,34 @@ impl Shared {
             iroh_blobs::HashAndFormat::raw(hash)
         };
         self.blobs.tags().temp_tag(content).await.ok()
+    }
+
+    /// Sign and queue a log entry for `contact`; it waits for them if they
+    /// are away. Also returns whether they are connected.
+    /// `by` is the agent of ours that wrote it and `to` the one of theirs that
+    /// it is for, if any.
+    pub fn queue_entry(self: &std::sync::Arc<Self>, contact: &crate::store::Contact, kind: &str, body: &str, by: &str, to: &str) -> Result<(gossipd_core::log::LogEntry, bool), (i64, String)> {
+        let entry = {
+            let store = self.store.lock().unwrap();
+            let seq = store.next_seq(&self.my_master, &contact.master_pub);
+            let entry = gossipd_core::log::LogEntry::sign_as(&self.keys.master, contact.master_pub, seq, kind, body, now_ts(), by, to);
+            // The peer drops any wire line over MAX_LINE, and a queued entry it
+            // can never read would block everything after it to that contact.
+            let wire = crate::sync::WireMsg::E { entry: entry.clone() };
+            let size = serde_json::to_vec(&wire).map_or(usize::MAX, |v| v.len() + 1);
+            if size > crate::sync::MAX_LINE {
+                return Err((
+                    -32602,
+                    format!("message too large ({size} bytes encoded, limit {}); send it as a file", crate::sync::MAX_LINE),
+                ));
+            }
+            store.append(&entry);
+            store.enqueue(&contact.master_pub, seq);
+            entry
+        };
+        let online = self.is_connected(&contact.id);
+        crate::peer::ensure_peer(self, &contact.id).send(PeerCmd::Push).ok();
+        Ok((entry, online))
     }
 
     pub fn transfer_start(&self, t: Transfer) {
@@ -127,6 +160,11 @@ impl Shared {
         self.conns.lock().unwrap().get(contact_id).cloned()
     }
 
+    /// Whether packages from them are unpacked without asking.
+    pub fn unpacks(&self, peer_id: &str) -> bool {
+        self.store.lock().unwrap().meta_get(&unpack_key(peer_id)).is_some()
+    }
+
     pub fn file_decision(&self, peer_id: &str) -> FileDecision {
         let store = self.store.lock().unwrap();
         let per = store.meta_get(&format!("filepol:{peer_id}"));
@@ -144,6 +182,19 @@ impl Shared {
     }
 }
 
+pub fn unpack_key(peer_id: &str) -> String {
+    format!("unpack:{peer_id}")
+}
+
+/// A file on its way to us.
+#[derive(Clone)]
+pub struct Arriving {
+    pub hash: iroh_blobs::Hash,
+    /// 0 if their gossip didn't say.
+    pub size: u64,
+    pub so_far: u64,
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Transfer {
@@ -159,6 +210,9 @@ pub struct Transfer {
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// "unpacked", if they said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub there: Option<&'static str>,
     pub started: f64,
 }
 
@@ -169,6 +223,7 @@ impl Transfer {
             "done" => "done",
             "failed" => "failed",
             "preparing" => "preparing",
+            "paused" => "paused",
             _ => "waiting",
         };
         Transfer {
@@ -182,6 +237,7 @@ impl Transfer {
             sent: if state == "done" { r.size } else { 0 },
             state,
             error: r.error.clone(),
+            there: None,
             started: r.started,
         }
     }

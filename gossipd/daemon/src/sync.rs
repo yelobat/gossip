@@ -36,6 +36,9 @@ pub enum WireMsg {
         hash: String,
         collection: bool,
         seq: u64,
+        /// Older versions don't say.
+        #[serde(default)]
+        size: u64,
     },
     /// Receiver → sender: the missing pieces (`encode_ranges`).
     Missing {
@@ -200,8 +203,11 @@ async fn serve_first<W, R>(
             write_msg(send, &WireMsg::Ack { upto }).await.ok();
         }
         Some(WireMsg::Agents { list }) => crate::agents::told(shared, peer, list),
-        Some(WireMsg::Need { hash, collection, seq }) => {
+        Some(WireMsg::Need { hash, collection, seq, size }) => {
             let ranges = crate::blob::need_reply(shared, peer, &hash, collection, seq).await;
+            if !ranges.is_empty() {
+                crate::blob::expect(shared, peer, &hash, seq, size);
+            }
             let msg = WireMsg::Missing { ranges: encode_ranges(&ranges) };
             if write_msg(send, &msg).await.is_ok() {
                 write_msg(send, &WireMsg::End).await.ok();
@@ -242,32 +248,10 @@ async fn serve_first<W, R>(
             if !crate::blob::wait_complete(shared, &hash, collection).await {
                 return;
             }
-            match shared.file_decision(&peer.id) {
-                FileDecision::Accept => {
-                    crate::blob::received(
-                        shared.clone(),
-                        peer.clone(),
-                        hash,
-                        name,
-                        collection,
-                        None,
-                        seq,
-                        pin,
-                    )
-                    .await
-                }
-                FileDecision::Reject => {
-                    if let Ok(h) = hash.parse() {
-                        crate::blob::forget_partial(shared, &h).await;
-                    }
-                    let (from, to) = crate::agents::parties_of(shared, &peer.id, false, seq);
-                    shared.notifier.notify(
-                        "file/declined",
-                        json!({"from": from, "to": to, "from-name": peer.name, "name": name,
-                               "held": crate::groups::apart(&shared.store.lock().unwrap(), &shared.my_id, &from, &to)}),
-                    )
-                }
-                FileDecision::Ask => {
+            let decision = shared.file_decision(&peer.id);
+            let unpack = crate::pack::is_package(&name, collection) && shared.unpacks(&peer.id);
+            match decision {
+                FileDecision::Ask if !unpack => {
                     let (by, to) = crate::agents::parties_of(shared, &peer.id, false, seq);
                     let offer = crate::blob::Offer {
                         id: format!("f{}", hex_id()),
@@ -287,7 +271,34 @@ async fn serve_first<W, R>(
                         tracing::warn!("cannot keep an offered file: {e}");
                         return;
                     }
+                    shared.arriving.lock().unwrap().remove(&(peer.id.clone(), seq.unwrap_or(0)));
                     shared.notifier.notify("file/incoming", offer.note(shared));
+                }
+                FileDecision::Accept | FileDecision::Ask => {
+                    crate::blob::received(
+                        shared.clone(),
+                        peer.clone(),
+                        hash,
+                        name,
+                        collection,
+                        None,
+                        seq,
+                        unpack,
+                        pin,
+                    )
+                    .await
+                }
+                FileDecision::Reject => {
+                    if let Ok(h) = hash.parse() {
+                        crate::blob::forget_partial(shared, &h).await;
+                    }
+                    crate::blob::over(shared, &peer.id, seq, "declined");
+                    let (from, to) = crate::agents::parties_of(shared, &peer.id, false, seq);
+                    shared.notifier.notify(
+                        "file/declined",
+                        json!({"from": from, "to": to, "from-name": peer.name, "name": name,
+                               "held": crate::groups::apart(&shared.store.lock().unwrap(), &shared.my_id, &from, &to)}),
+                    )
                 }
             }
             write_msg(send, &WireMsg::End).await.ok();
@@ -307,10 +318,11 @@ pub async fn ask_missing(
     hash: &str,
     collection: bool,
     seq: u64,
+    size: u64,
 ) -> Option<iroh_blobs::protocol::ChunkRangesSeq> {
     let conn = shared.live_connection(&peer.id)?;
     let (mut send, recv) = conn.open_bi().await.ok()?;
-    let msg = WireMsg::Need { hash: hash.to_string(), collection, seq };
+    let msg = WireMsg::Need { hash: hash.to_string(), collection, seq, size };
     write_msg(&mut send, &msg).await.ok()?;
     send.finish().ok();
     let mut recv = BufReader::new(recv);
@@ -574,6 +586,14 @@ async fn receive_entries<R: AsyncBufReadExt + Unpin>(
                     }
                     if entry.kind == crate::blob::KIND_DECLINED {
                         crate::blob::on_declined(shared, peer, &entry.body);
+                        continue;
+                    }
+                    if entry.kind == crate::blob::KIND_UNPACKED {
+                        crate::blob::on_unpacked(shared, peer, &entry.body);
+                        continue;
+                    }
+                    if entry.kind == crate::blob::KIND_STOPPED {
+                        crate::blob::on_stopped(shared, peer, &entry.body);
                         continue;
                     }
                     let msg = {

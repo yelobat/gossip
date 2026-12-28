@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn agents_may_not_act_as_the_person() {
-        for method in ["group/list", "group/set", "look/set", "msg/recent", "msg/markRead", "contact/remove", "file/respond", "file/list", "transfer/list", "shutdown",
+        for method in ["group/list", "group/set", "look/set", "msg/recent", "msg/markRead", "contact/remove", "file/respond", "file/list", "file/recent", "transfer/list", "transfer/pause", "transfer/resume", "transfer/stop", "shutdown",
                        "profile/export", "profile/import", "identity/setName", "config/setDownloadsDir",
                        "config/setFilePolicy", "config/setContactFilePolicy", "peer/disconnect", "doc/list", "made/up"] {
             assert!(!may(method), "{method}");

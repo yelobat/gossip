@@ -5,6 +5,7 @@ mod groups;
 mod keys;
 mod listen;
 mod net;
+mod pack;
 mod peer;
 mod rpc;
 mod state;
@@ -130,4 +131,6 @@ async fn main() {
     }
     tracing::info!("all clients gone, exiting");
     daemon.close().await;
+    // A folder that is still being packed would hold us up.
+    std::process::exit(0);
 }

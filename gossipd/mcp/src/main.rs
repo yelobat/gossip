@@ -361,11 +361,15 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                     .map(|f| std::path::Path::new(f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into()))
                     .collect();
                 let trusted = watch.trusted(&from_id, now());
+                let left = match p["left-out"].as_array().map_or(0, |l| l.len()) {
+                    0 => String::new(),
+                    n => format!(" (unpacked, but {n} of what is in it could not be)"),
+                };
                 let e = Entry {
                     msg_id: None,
                     from,
                     from_id,
-                    text: format!("sent you files: {}", names.join(", ")),
+                    text: format!("sent you files: {}{left}", names.join(", ")),
                     ts: now(),
                     files,
                     pushed: true,

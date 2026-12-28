@@ -7,7 +7,7 @@ use futures_lite::StreamExt;
 use iroh_blobs::api::remote::PushProgressItem;
 use iroh_blobs::api::TempTag;
 use iroh_blobs::format::collection::Collection;
-use iroh_blobs::protocol::{ChunkRangesSeq, PushRequest};
+use iroh_blobs::protocol::{ChunkRanges, ChunkRangesSeq, PushRequest};
 use iroh_blobs::{Hash, HashAndFormat};
 use serde_json::json;
 
@@ -180,7 +180,159 @@ fn give_up(shared: &Shared, transfer_id: &str, contact_id: &str, name: &str, seq
 }
 
 pub fn spawn_transfer(shared: Arc<Shared>, row: TransferRow) {
-    tokio::spawn(run_transfer(shared, row));
+    let id = row.id.clone();
+    let task = tokio::spawn(run_transfer(shared.clone(), row));
+    let mut running = shared.running.lock().unwrap();
+    running.retain(|_, t| !t.is_finished());
+    running.insert(id, task);
+}
+
+/// End what delivers one of our transfers, as a crash would: the receiver
+/// keeps what it has. An error if there is nothing left to end.
+async fn halt(shared: &Shared, id: &str) -> Result<TransferRow, String> {
+    let task = shared.running.lock().unwrap().remove(id);
+    if let Some(task) = task {
+        task.abort();
+        task.await.ok();
+    }
+    // Only now: it may have arrived, or been declined, just before.
+    let row = shared.store.lock().unwrap().transfers().into_iter().find(|t| t.id == id);
+    let row = row.ok_or(format!("no transfer {id}"))?;
+    match row.state.as_str() {
+        "waiting" | "sending" | "paused" => Ok(row),
+        "preparing" => Err(format!("{} is still being copied; try again in a moment", row.name)),
+        "done" => Err(format!("{} has arrived", row.name)),
+        _ => Err(format!("{} was not sent", row.name)),
+    }
+}
+
+pub async fn pause(shared: &Shared, id: &str) -> Result<(), String> {
+    halt(shared, id).await?;
+    shared.transfer_update(id, |t| (t.state, t.error) = ("paused", None));
+    Ok(())
+}
+
+pub fn go_on(shared: &Arc<Shared>, id: &str) -> Result<(), String> {
+    let now = crate::state::now_ts();
+    let mut row = {
+        let store = shared.store.lock().unwrap();
+        let row = store.transfers().into_iter().find(|t| t.id == id).ok_or(format!("no transfer {id}"))?;
+        if row.state != "paused" {
+            return Err(format!("{} is not paused", row.name));
+        }
+        store.transfer_resume(id, now);
+        row
+    };
+    row.started = now;
+    shared.transfer_update(id, |t| (t.state, t.started) = ("waiting", now));
+    spawn_transfer(shared.clone(), row);
+    Ok(())
+}
+
+pub async fn stop(shared: &Arc<Shared>, id: &str) -> Result<(), String> {
+    let t = halt(shared, id).await?;
+    give_up(shared, id, &t.contact_id, &t.name, t.seq, "stopped");
+    tell_stopped(shared, &t.contact_id, t.seq);
+    Ok(())
+}
+
+/// A contact is removed: what is paused for them has no task that would find
+/// out.
+pub fn give_up_paused(shared: &Shared, contact_id: &str) {
+    let rows = shared.store.lock().unwrap().transfers();
+    for t in rows.iter().filter(|t| t.contact_id == contact_id && t.state == "paused") {
+        give_up(shared, &t.id, contact_id, &t.name, t.seq, REMOVED);
+    }
+}
+
+const REMOVED: &str = "contact was removed";
+
+/// Tells a file's receiver that the rest of it won't come.
+pub const KIND_STOPPED: &str = "file-stopped";
+
+fn tell_stopped(shared: &Arc<Shared>, contact_id: &str, seq: u64) {
+    let (from, to) = crate::agents::parties_of(shared, contact_id, true, Some(seq));
+    let Some(contact) = shared.store.lock().unwrap().contact(contact_id) else { return };
+    // Not its name: they may never have been told.
+    let body = json!({"seq": seq}).to_string();
+    shared.queue_entry(&contact, KIND_STOPPED, &body, crate::agents::split(&from).1, crate::agents::split(&to).1).ok();
+}
+
+pub fn on_stopped(shared: &Arc<Shared>, peer: &PeerInfo, body: &str) {
+    let Some(seq) = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|b| b["seq"].as_u64()) else { return };
+    let part = shared.arriving.lock().unwrap().get(&(peer.id.clone(), seq)).map(|a| a.hash);
+    over(shared, &peer.id, Some(seq), "stopped");
+    // What is here of it may be somebody else's, or for another one that is
+    // the same.
+    let owned = |h: &Hash| shared.store.lock().unwrap().meta_get(&partial_key(h)).is_some_and(|v| owns(&v, &peer.id));
+    let shares = |h: &Hash| shared.arriving.lock().unwrap().values().any(|a| a.hash == *h);
+    if let Some(hash) = part.filter(|h| owned(h) && !shares(h)) {
+        let shared = shared.clone();
+        tokio::spawn(async move { forget_partial(&shared, &hash).await });
+    }
+}
+
+pub fn over_key(peer_id: &str, seq: u64) -> String {
+    file_key("over", peer_id, &seq.to_string())
+}
+
+/// A file of theirs will not be saved here, for `why`: "declined", "stopped"
+/// or "missing", if nobody answered or it couldn't be.
+pub fn over(shared: &Shared, peer_id: &str, seq: Option<u64>, why: &str) {
+    let Some(seq) = seq else { return };
+    shared.store.lock().unwrap().meta_set(&over_key(peer_id, seq), why);
+    say_arriving(shared, peer_id, seq, why);
+    shared.arriving.lock().unwrap().remove(&(peer_id.to_string(), seq));
+}
+
+/// Most files a contact can have on their way to us that we keep an eye on.
+const MOST_ARRIVING: usize = 100;
+
+/// `peer` is about to send us this.
+pub fn expect(shared: &Shared, peer: &PeerInfo, hash: &str, seq: u64, size: u64) {
+    if matches!(shared.file_decision(&peer.id), crate::state::FileDecision::Reject) {
+        return;
+    }
+    let Ok(hash) = hash.parse::<Hash>() else { return };
+    let mut all = shared.arriving.lock().unwrap();
+    let key = (peer.id.clone(), seq);
+    if all.contains_key(&key) || all.keys().filter(|k| k.0 == peer.id).count() < MOST_ARRIVING {
+        all.entry(key).or_insert(crate::state::Arriving { hash, size, so_far: 0 });
+    }
+}
+
+/// Tell the apps how far a file on its way to us is.
+fn say_arriving(shared: &Shared, peer_id: &str, seq: u64, state: &str) {
+    let part = shared.arriving.lock().unwrap().get(&(peer_id.to_string(), seq)).cloned();
+    let mut note = {
+        let store = shared.store.lock().unwrap();
+        // Its message may still be on its way.
+        let Some(contact) = store.contact(peer_id) else { return };
+        let Some(entry) = store.entry(&contact.master_pub, &shared.my_master, seq) else { return };
+        crate::agents::message(shared, &store, &entry)
+    };
+    note["state"] = json!(state);
+    if let Some(part) = part {
+        (note["size"], note["so-far"]) = (json!(part.size), json!(part.so_far));
+    }
+    shared.notifier.notify("transfer/arriving", note);
+}
+
+/// See how much of `content` is here, and say so for each file that is it.
+async fn look_at_arriving(shared: &Shared, peer_id: &str, content: HashAndFormat, state: &str) {
+    let here = shared.blobs.remote().local(content).await.map_or(0, |i| i.local_bytes());
+    let numbers: Vec<u64> = {
+        let mut all = shared.arriving.lock().unwrap();
+        let its = all.iter_mut().filter(|((peer, _), a)| peer == peer_id && a.hash == content.hash);
+        its.map(|((_, seq), a)| {
+            a.so_far = if a.size > 0 { here.min(a.size) } else { here };
+            *seq
+        })
+        .collect()
+    };
+    for seq in numbers {
+        say_arriving(shared, peer_id, seq, state);
+    }
 }
 
 /// A file its sender was told arrived, waiting for the user to accept or
@@ -212,7 +364,8 @@ impl Offer {
         let name = crate::agents::address(&self.from_name, crate::agents::split(from).1);
         json!({"id": self.id, "from": from, "from-name": name, "to": self.to,
                "name": self.name, "size": self.size,
-               "held": crate::groups::apart(&shared.store.lock().unwrap(), &shared.my_id, from, &self.to)})
+               "held": crate::groups::apart(&shared.store.lock().unwrap(), &shared.my_id, from, &self.to),
+               "package": crate::pack::is_package(&self.name, self.collection)})
     }
 }
 
@@ -234,6 +387,84 @@ pub fn on_declined(shared: &Shared, peer: &PeerInfo, body: &str) {
     if let Some(t) = rows.iter().find(|t| t.contact_id == peer.id && Some(t.seq) == seq && t.state != "failed") {
         give_up(shared, &t.id, &peer.id, &t.name, t.seq, &format!("{} declined it", peer.name));
     }
+}
+
+/// Tells a package's sender that it was unpacked. Not part of the
+/// conversation: it only says so beside the transfer.
+pub const KIND_UNPACKED: &str = "file-unpacked";
+
+pub fn unpacked_key(transfer_id: &str) -> String {
+    format!("unpacked:{transfer_id}")
+}
+
+pub fn on_unpacked(shared: &Shared, peer: &PeerInfo, body: &str) {
+    let seq = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|b| b["seq"].as_u64());
+    let rows = shared.store.lock().unwrap().transfers();
+    if let Some(t) = rows.iter().find(|t| t.contact_id == peer.id && Some(t.seq) == seq) {
+        shared.store.lock().unwrap().meta_set(&unpacked_key(&t.id), "yes");
+        shared.transfer_update(&t.id, |t| t.there = Some("unpacked"));
+    }
+}
+
+/// Run what reads and writes files for a while where that holds nobody up.
+pub async fn blocking<T: serde::Serialize + Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<serde_json::Value, String> {
+    let done = tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())??;
+    serde_json::to_value(done).map_err(|e| e.to_string())
+}
+
+pub fn packages_dir(shared: &Shared) -> PathBuf {
+    shared.data_dir.join("packages")
+}
+
+/// Pack a folder. Each package has a folder of its own, so it can be called
+/// what the folder is called; `prune_once` removes them.
+pub async fn package(shared: &Arc<Shared>, dir: PathBuf, ignored: bool) -> Result<serde_json::Value, String> {
+    let into = packages_dir(shared).join(crate::sync::hex_id());
+    let notifier = shared.notifier.clone();
+    let made = into.clone();
+    let done = blocking(move || {
+        std::fs::create_dir_all(&into).map_err(|e| format!("cannot create {}: {e}", into.display()))?;
+        let (mut read, mut told) = (0, std::time::Instant::now());
+        crate::pack::pack(&dir, &into, ignored, |n| {
+            read += n;
+            if told.elapsed() > Duration::from_millis(250) {
+                told = std::time::Instant::now();
+                notifier.notify("file/packing", json!({"path": dir, "read": read}));
+            }
+        })
+    })
+    .await;
+    if done.is_err() {
+        std::fs::remove_dir_all(made).ok();
+    }
+    done
+}
+
+/// What is inside a package that was offered to us, or that we are sending.
+pub async fn inside(shared: &Arc<Shared>, id: &str) -> Result<serde_json::Value, String> {
+    let (name, hash, collection) = {
+        let store = shared.store.lock().unwrap();
+        let offer = offers(&store).into_iter().find(|o| o.id == id).map(|o| (o.name, o.hash, o.collection));
+        let sent = || store.transfers().into_iter().find(|t| t.id == id).map(|t| (t.name, t.hash, t.collection));
+        offer.or_else(sent).ok_or(format!("no file {id}"))?
+    };
+    if !crate::pack::is_package(&name, collection) {
+        return Err(format!("{name} is not a package"));
+    }
+    let hash: Hash = hash.parse().map_err(|_| format!("{name} is not here yet"))?;
+    let blobs = shared.blobs.clone();
+    blocking(move || crate::pack::look(tokio_util::io::SyncIoBridge::new(blobs.blobs().reader(hash)), &crate::pack::LIMITS)).await
+}
+
+/// The same for a package on the disk.
+pub async fn inside_file(path: PathBuf) -> Result<serde_json::Value, String> {
+    blocking(move || {
+        let file = std::fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        crate::pack::look(std::io::BufReader::new(file), &crate::pack::LIMITS)
+    })
+    .await
 }
 
 /// Tag name and meta key of an offer.
@@ -340,7 +571,7 @@ async fn reprepare(shared: Arc<Shared>, row: TransferRow) {
         Err(e) => return fail(&format!("interrupted while preparing: {e}")),
     };
     if let Ok(row) = prepare(&shared, &row.contact_id, &out, &row.id, row.seq, row.started).await {
-        run_transfer(shared, row).await;
+        spawn_transfer(shared, row);
     }
 }
 
@@ -369,7 +600,27 @@ async fn prune_once(shared: &Shared) {
     };
     for o in stale {
         tracing::info!(offer = %o.id, "dropping a file offer nobody answered");
+        over(shared, &o.from, o.seq, "missing");
         drop_offer(shared, &o.id).await;
+    }
+    // Each was copied when it was sent; until then a day is plenty.
+    let copying: Vec<String> = {
+        let store = shared.store.lock().unwrap();
+        let rows = store.transfers();
+        for (key, _) in store.meta_with_prefix(&unpacked_key("")) {
+            if !rows.iter().any(|t| unpacked_key(&t.id) == key) {
+                store.meta_del(&key);
+            }
+        }
+        let rows = rows.iter().filter(|t| t.state == "preparing");
+        rows.filter_map(|t| store.meta_get(&file_key("sent", &t.contact_id, &t.seq.to_string()))).collect()
+    };
+    let needed = |at: &Path| copying.iter().flat_map(|p| p.lines()).any(|p| Path::new(p).starts_with(at));
+    for e in std::fs::read_dir(packages_dir(shared)).into_iter().flatten().flatten() {
+        let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > Duration::from_secs(86400)) && !needed(&e.path()) {
+            std::fs::remove_dir_all(e.path()).ok();
+        }
     }
     // In-memory list: includes transfers still being prepared (tag set,
     // row not yet written), so a new send is never swept.
@@ -447,11 +698,12 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
         if crate::state::now_ts() > started + transfer_ttl() {
             let days = (transfer_ttl() / 86400.0).round().max(1.0);
             give_up(&shared, &id, &contact_id, &name, seq, &format!("gave up after {days} days"));
+            tell_stopped(&shared, &contact_id, seq);
             shared.blobs.tags().delete(xfer_tag(&id)).await.ok();
             return;
         }
         let Some(contact) = shared.store.lock().unwrap().contact(&contact_id) else {
-            give_up(&shared, &id, &contact_id, &name, seq, "contact was removed");
+            give_up(&shared, &id, &contact_id, &name, seq, REMOVED);
             shared.blobs.tags().delete(xfer_tag(&id)).await.ok();
             return;
         };
@@ -471,7 +723,7 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
             continue;
         }
         let peer = PeerInfo { id: contact.id.clone(), name: contact.name.clone(), master: contact.master_pub };
-        let Some(ranges) = crate::sync::ask_missing(&shared, &peer, &row.hash, collection, seq).await
+        let Some(ranges) = crate::sync::ask_missing(&shared, &peer, &row.hash, collection, seq, size).await
         else {
             waiting(Some(format!("couldn't ask {} what's missing yet", contact.name)));
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -501,13 +753,17 @@ async fn run_transfer(shared: Arc<Shared>, row: TransferRow) {
                 t.state = "sending";
                 t.error = None;
             });
+            // Only what is missing goes, which is not all of it after a pause;
+            // but it is for a folder (see `collection_need`).
+            let there = if collection { 0 } else { size - bytes_of(&ranges[0], size) };
             let mut progress =
                 shared.blobs.remote().execute_push(conn.clone(), PushRequest::new(hash, ranges)).stream();
-            let mut last_percent = 0u64;
+            let mut last_percent = there * 100 / total;
             let mut pushed = false;
             while let Some(item) = progress.next().await {
                 match item {
                     PushProgressItem::Progress(bytes) => {
+                        let bytes = there + bytes;
                         let percent = (bytes * 100 / total).min(99);
                         if percent > last_percent {
                             last_percent = percent;
@@ -572,6 +828,13 @@ fn on_disk(name: &str, windows: bool) -> String {
         }
     }
     name
+}
+
+/// How many bytes `ranges` are of a file that is `size` large. The last of
+/// them may have no end.
+fn bytes_of(ranges: &ChunkRanges, size: u64) -> u64 {
+    let at: Vec<u64> = ranges.boundaries().iter().map(|c| (c.0 * 1024).min(size)).collect();
+    at.chunks(2).map(|r| r.get(1).unwrap_or(&size) - r[0]).sum()
 }
 
 pub fn claim(dir: &Path, name: &str, as_dir: bool) -> std::io::Result<PathBuf> {
@@ -657,6 +920,7 @@ pub async fn received(
     collection: bool,
     dir: Option<PathBuf>,
     seq: Option<u64>,
+    unpack: bool,
     _pin: Option<TempTag>,
 ) {
     let warn = |msg: String| {
@@ -670,6 +934,7 @@ pub async fn received(
     let dir = dir.unwrap_or_else(|| shared.downloads_dir.lock().unwrap().clone());
     if let Err(e) = std::fs::create_dir_all(&dir) {
         forget_partial(&shared, &hash).await;
+        over(&shared, &peer.id, seq, "missing");
         return warn(format!("cannot create {}: {e}", dir.display()));
     }
     // What we create below, recorded as we go: if we crash mid-save, startup
@@ -677,6 +942,24 @@ pub async fn received(
     // leaves one clean copy, not a truncated one beside it.
     let export_key = format!("exporting:{}", recv_key(&peer.id, seq, &name));
 
+    if unpack && crate::pack::is_package(&name, collection) {
+        match unpack_into(&shared, &dir, &name, hash, &export_key).await {
+            Ok((folder, left_out)) => {
+                saved(&shared, &peer, &name, seq, &export_key, &hash, vec![folder], Some(left_out)).await;
+                let contact = shared.store.lock().unwrap().contact(&peer.id);
+                if let (Some(contact), Some(seq)) = (contact, seq) {
+                    let body = json!({"seq": seq}).to_string();
+                    // From whom the file was for, to whom sent it.
+                    let (from, to) = crate::agents::parties_of(&shared, &peer.id, false, Some(seq));
+                    let (by, agent) = (crate::agents::split(&to).1, crate::agents::split(&from).1);
+                    shared.queue_entry(&contact, KIND_UNPACKED, &body, by, agent).ok();
+                }
+                return;
+            }
+            // Then as it came: nothing is lost.
+            Err(e) => warn(format!("{name} from {}: {e}. It is saved as it came", peer.name)),
+        }
+    }
 
     let items: Vec<(String, Hash)> = if collection {
         match Collection::load(hash, &shared.blobs).await {
@@ -689,6 +972,7 @@ pub async fn received(
             }
             Err(e) => {
                 forget_partial(&shared, &hash).await;
+                over(&shared, &peer.id, seq, "missing");
                 return warn(format!("bad collection from {}: {e}", peer.name));
             }
         }
@@ -759,24 +1043,57 @@ pub async fn received(
     if order.is_empty() {
         shared.store.lock().unwrap().meta_del(&export_key);
         forget_partial(&shared, &hash).await;
+        over(&shared, &peer.id, seq, "missing");
         return warn(format!("nothing from {} ({name}) could be saved", peer.name));
     }
     if failed > 0 {
         warn(format!("{failed} of {} files from {} ({name}) could not be saved", items.len(), peer.name));
     }
-    let paths: Vec<String> = order.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    saved(&shared, &peer, &name, seq, &export_key, &hash, order, None).await;
+}
+
+/// Unpack `hash` into a new folder in `dir`: that folder, and what was left out.
+async fn unpack_into(shared: &Arc<Shared>, dir: &Path, name: &str, hash: Hash, export_key: &str) -> Result<(PathBuf, Vec<String>), String> {
+    // `file_name`: the name is theirs, and may be a path.
+    let folder = Path::new(name).file_name().and_then(|n| crate::pack::folder_of(n.to_str()?)).ok_or("it has no name")?;
+    let into = claim(dir, folder, true).map_err(|e| format!("cannot create {folder}: {e}"))?;
+    shared.store.lock().unwrap().meta_set(export_key, &half_saves(std::slice::from_ref(&into)));
+    let (blobs, at) = (shared.blobs.clone(), into.clone());
+    let open = move || Ok(tokio_util::io::SyncIoBridge::new(blobs.blobs().reader(hash)));
+    let done = tokio::task::spawn_blocking(move || crate::pack::unpack(open, &at, &crate::pack::LIMITS)).await;
+    Ok((into, done.map_err(|e| e.to_string())??))
+}
+
+/// Record where a file was saved, and tell. `left_out` if it was unpacked.
+#[allow(clippy::too_many_arguments)]
+async fn saved(
+    shared: &Shared,
+    peer: &PeerInfo,
+    name: &str,
+    seq: Option<u64>,
+    export_key: &str,
+    hash: &Hash,
+    paths: Vec<PathBuf>,
+    left_out: Option<Vec<String>>,
+) {
+    let paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     {
         let store = shared.store.lock().unwrap();
-        store.meta_set(&recv_key(&peer.id, seq, &name), &paths.join("\n"));
-        store.meta_del(&export_key);
+        store.meta_set(&recv_key(&peer.id, seq, name), &paths.join("\n"));
+        if let Some(left) = left_out.as_ref().filter(|l| !l.is_empty()) {
+            store.meta_set(&left_key(&peer.id, seq, name), &json!(left).to_string());
+        }
+        store.meta_del(export_key);
     }
-    forget_partial(&shared, &hash).await;
-    let (from, to) = crate::agents::parties_of(&shared, &peer.id, false, seq);
+    shared.arriving.lock().unwrap().remove(&(peer.id.clone(), seq.unwrap_or(0)));
+    forget_partial(shared, hash).await;
+    let (from, to) = crate::agents::parties_of(shared, &peer.id, false, seq);
     let from_name = crate::agents::address(&peer.name, crate::agents::split(&from).1);
     shared.notifier.notify(
         "file/received",
         json!({"from": from, "from-name": from_name, "to": to, "name": name,
                "path": paths.first(), "paths": paths,
+               "unpacked": left_out.is_some(), "left-out": left_out.unwrap_or_default(),
                "held": crate::groups::apart(&shared.store.lock().unwrap(), &shared.my_id, &from, &to)}),
     );
 }
@@ -828,10 +1145,26 @@ pub fn spawn_push_pins(
             let shared2 = shared.clone();
             tokio::spawn(async move {
                 use iroh_blobs::provider::events::RequestUpdate;
+                // iroh-blobs says nothing about how far a push is.
+                let watching = pusher.clone().map(|pusher| {
+                    let shared = shared2.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            let start = std::time::Instant::now();
+                            look_at_arriving(&shared, &pusher, content, "arriving").await;
+                            // Looking at a folder of many files takes a while.
+                            tokio::time::sleep(Duration::from_millis(250).max(start.elapsed() * 10)).await;
+                        }
+                    })
+                });
                 // The update stream closes when the request ends, either way.
                 let mut completed = false;
                 while let Ok(Some(u)) = updates.recv().await {
                     completed |= matches!(u, RequestUpdate::Completed(_));
+                }
+                if let Some(w) = watching {
+                    w.abort();
+                    w.await.ok();
                 }
                 shared2.pushes.lock().unwrap().end(push_id);
                 {
@@ -844,6 +1177,7 @@ pub fn spawn_push_pins(
                     }
                 }
                 if let Some(pusher) = pusher {
+                    look_at_arriving(&shared2, &pusher, content, if completed { "arriving" } else { "waiting" }).await;
                     if completed {
                         let mut d = shared2.delivered.lock().unwrap();
                         d.retain(|_, t| t.elapsed() < Duration::from_secs(3600));
@@ -895,7 +1229,6 @@ pub fn answer_need(
 /// ponytail: interrupted folders resend their files; per-file ownership
 /// would need tracking iroh-blobs doesn't expose.
 pub fn collection_need(missing: ChunkRangesSeq) -> ChunkRangesSeq {
-    use iroh_blobs::protocol::ChunkRanges;
     let root = missing.iter_infinite().next().cloned().unwrap_or_else(ChunkRanges::all);
     ChunkRangesSeq::from_ranges_infinite([root, ChunkRanges::all()])
 }
@@ -1051,7 +1384,7 @@ async fn keep_partial(shared: &Shared, pusher: &str, hash: Hash, content: HashAn
         let owned = store
             .meta_with_prefix("partial:")
             .iter()
-            .filter(|(_, v)| v.contains(&format!("\"peer\":\"{pusher}\"")))
+            .filter(|(_, v)| owns(v, pusher))
             .count();
         if owned >= MAX_PARTIALS_PER_PEER || store.meta_get(&key).is_some() {
             return false;
@@ -1065,6 +1398,11 @@ async fn keep_partial(shared: &Shared, pusher: &str, hash: Hash, content: HashAn
     true
 }
 
+/// Whether the partial with this record came from `peer`.
+fn owns(record: &str, peer: &str) -> bool {
+    record.contains(&format!("\"peer\":\"{peer}\""))
+}
+
 /// Drop our record and pin of a partial (saved, declined, or expired).
 pub async fn forget_partial(shared: &Shared, hash: &Hash) {
     let key = partial_key(hash);
@@ -1074,6 +1412,11 @@ pub async fn forget_partial(shared: &Shared, hash: &Hash) {
 
 pub fn file_key(dir: &str, peer_id: &str, tail: &str) -> String {
     format!("file:{dir}:{peer_id}:{tail}")
+}
+
+/// What a package had that was not unpacked, and why, as a JSON list.
+pub fn left_key(peer_id: &str, seq: Option<u64>, name: &str) -> String {
+    format!("left:{}", recv_key(peer_id, seq, name))
 }
 
 pub fn recv_key(peer_id: &str, seq: Option<u64>, name: &str) -> String {

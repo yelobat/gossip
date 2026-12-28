@@ -56,32 +56,8 @@ pub struct Session {
 }
 
 impl Session {
-    /// Sign and queue a log entry for `contact`; it waits for them if they
-    /// are away. Also returns whether they are connected.
-    /// `by` is the agent of ours that wrote it and `to` the one of theirs that
-    /// it is for, if any.
     fn queue_entry(&self, contact: &Contact, kind: &str, body: &str, by: &str, to: &str) -> Result<(LogEntry, bool), (i64, String)> {
-        let entry = {
-            let store = self.shared.store.lock().unwrap();
-            let seq = store.next_seq(&self.shared.my_master, &contact.master_pub);
-            let entry = LogEntry::sign_as(&self.keys.master, contact.master_pub, seq, kind, body, now_ts(), by, to);
-            // The peer drops any wire line over MAX_LINE, and a queued entry it
-            // can never read would block everything after it to that contact.
-            let wire = crate::sync::WireMsg::E { entry: entry.clone() };
-            let size = serde_json::to_vec(&wire).map_or(usize::MAX, |v| v.len() + 1);
-            if size > crate::sync::MAX_LINE {
-                return Err((
-                    -32602,
-                    format!("message too large ({size} bytes encoded, limit {}); send it as a file", crate::sync::MAX_LINE),
-                ));
-            }
-            store.append(&entry);
-            store.enqueue(&contact.master_pub, seq);
-            entry
-        };
-        let online = self.shared.is_connected(&contact.id);
-        ensure_peer(&self.shared, &contact.id).send(PeerCmd::Push).ok();
-        Ok((entry, online))
+        self.shared.queue_entry(contact, kind, body, by, to)
     }
 
     /// Between the person and their agents nothing leaves this computer.
@@ -175,10 +151,11 @@ impl Daemon {
             }
             return;
         }
-        // These two answer later, from their own task.
+        // These answer later, from their own task.
         let started = match method.as_str() {
             "blob/send" => Some(self.blob_send(params.clone(), id.clone(), origin.clone())),
             "contact/makeTicket" => Some(self.make_ticket(id.clone(), origin.clone())),
+            "file/look" | "file/pack" | "file/inside" => Some(self.package(&method, params.clone(), id.clone(), origin.clone())),
             _ => None,
         };
         if let Some(started) = started {
@@ -254,8 +231,20 @@ impl Daemon {
             "config/setDownloadsDir" => self.set_downloads_dir(params),
             "config/setFilePolicy" => self.set_file_policy(params),
             "config/setContactFilePolicy" => self.set_contact_file_policy(params),
+            "contact/setUnpack" => self.set_unpack(params),
             "file/respond" => self.file_respond(params),
             "file/list" => self.file_list(params),
+            "file/recent" => self.file_recent(params),
+            "transfer/pause" | "transfer/resume" | "transfer/stop" => {
+                let shared = &self.session()?.shared;
+                let id = params["id"].as_str().unwrap_or("");
+                let done = match method {
+                    "transfer/pause" => crate::blob::pause(shared, id).await,
+                    "transfer/resume" => crate::blob::go_on(shared, id),
+                    _ => crate::blob::stop(shared, id).await,
+                };
+                done.map(|()| json!({"ok": true})).map_err(|e| (-32602, e))
+            }
             "transfer/list" => Ok(json!(*self.session()?.shared.transfers.lock().unwrap())),
             "profile/export" => self.profile_export(params),
             "profile/import" => self.profile_import(params),
@@ -361,6 +350,7 @@ impl Daemon {
         #[cfg(unix)]
         std::fs::set_permissions(&data_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).ok();
         let keys = Keys::load_or_create(&data_dir)
+            .map(Arc::new)
             .map_err(|e| (-32603, format!("cannot load identity: {e}")))?;
         let store =
             Store::open(&data_dir).map_err(|e| (-32603, format!("cannot open database: {e}")))?;
@@ -473,6 +463,7 @@ impl Daemon {
             backoff: self.backoff.clone(),
             my_master: keys.master.public().to_bytes(),
             my_id: node_id(&keys.master.public()),
+            keys: keys.clone(),
             agents: Mutex::new(Default::default()),
             told: Mutex::new(Default::default()),
             knows_agents: Mutex::new(Default::default()),
@@ -487,6 +478,8 @@ impl Daemon {
             landing: Mutex::new(Default::default()),
             blob_conns: Mutex::new(Default::default()),
             transfers: Mutex::new(Vec::new()),
+            running: Mutex::new(Default::default()),
+            arriving: Mutex::new(Default::default()),
             pushing: Mutex::new(Default::default()),
             tor: Mutex::new(None),
             docs: Mutex::new(Default::default()),
@@ -497,7 +490,9 @@ impl Daemon {
         for r in rows.iter().filter(|r| r.state != "failed" || r.started > now_ts() - crate::blob::transfer_ttl()) {
             let (from, to) = agents::parties_of(&shared, &r.contact_id, true, Some(r.seq));
             let to_name = agents::name_of(&shared, &shared.store.lock().unwrap(), &to);
-            shared.transfers.lock().unwrap().push(crate::state::Transfer::from_row(r, from, to, to_name));
+            let mut t = crate::state::Transfer::from_row(r, from, to, to_name);
+            t.there = shared.store.lock().unwrap().meta_get(&crate::blob::unpacked_key(&r.id)).map(|_| "unpacked");
+            shared.transfers.lock().unwrap().push(t);
         }
         crate::blob::spawn_push_pins(shared.clone(), push_rx);
         net::spawn_accept_loop(shared.clone());
@@ -529,7 +524,7 @@ impl Daemon {
         if listed {
             agents::joined(&shared, origin.id(), agent, &params);
         }
-        self.session = Some(Session { keys: Arc::new(keys), shared });
+        self.session = Some(Session { keys, shared });
         tracing::info!(node = %self.node_id(), backoff = ?self.backoff,
                        transport = ?self.transport, "init");
         if agent.is_empty() {
@@ -675,6 +670,7 @@ impl Daemon {
         if account == shared.my_id && !agent.is_empty() {
             return self.remove_agent(id, agent);
         }
+        crate::blob::give_up_paused(shared, id);
         let (contact, offers) = {
             let store = shared.store.lock().unwrap();
             let contact = store.contact(id).ok_or((-32602, format!("unknown contact {id}")))?;
@@ -795,12 +791,60 @@ impl Daemon {
         if !matches!(policy, "accept" | "reject" | "ask" | "default") {
             return Err((-32602, "policy must be accept, reject, ask, or default".into()));
         }
-        s.shared
-            .store
-            .lock()
-            .unwrap()
-            .meta_set(&format!("filepol:{id}"), policy);
+        {
+            let store = s.shared.store.lock().unwrap();
+            store.meta_set(&format!("filepol:{id}"), policy);
+            // Whoever wants to be asked about each means packages, too.
+            if policy == "ask" {
+                store.meta_del(&crate::state::unpack_key(id));
+            }
+        }
         Ok(json!({"id": id, "policy": policy}))
+    }
+
+    /// Whether packages from a contact are unpacked without asking. Off until
+    /// the person turns it on.
+    fn set_unpack(&self, params: Value) -> Result<Value, (i64, String)> {
+        let s = self.session()?;
+        // Whichever of their agents sends them.
+        let id = split(params["id"].as_str().unwrap_or("")).0;
+        let on = params["on"].as_bool().ok_or((-32602, "contact/setUnpack needs on".to_string()))?;
+        {
+            let store = s.shared.store.lock().unwrap();
+            store.contact(id).ok_or((-32602, format!("unknown contact {id}")))?;
+            match on {
+                true => store.meta_set(&crate::state::unpack_key(id), "yes"),
+                false => store.meta_del(&crate::state::unpack_key(id)),
+            }
+        }
+        self.notifier.notify("contact/changed", json!({"id": id}));
+        Ok(json!({"id": id, "on": on}))
+    }
+
+    /// What a folder holds, a package made of one, and what is inside one.
+    fn package(&self, method: &str, params: Value, id: Value, origin: crate::ClientHandle) -> Result<(), (i64, String)> {
+        let s = self.session()?;
+        let shared = s.shared.clone();
+        let path = std::path::PathBuf::from(shellexpand_home(params["path"].as_str().unwrap_or("")));
+        let ignored = params["ignored"].as_bool().unwrap_or(false);
+        let method = method.to_string();
+        if method != "file/inside" && path.as_os_str().is_empty() {
+            return Err((-32602, format!("{method} needs path")));
+        }
+        tokio::spawn(async move {
+            let done = match method.as_str() {
+                "file/inside" if !path.as_os_str().is_empty() => crate::blob::inside_file(path).await,
+                "file/inside" => crate::blob::inside(&shared, params["id"].as_str().unwrap_or("")).await,
+                "file/pack" => crate::blob::package(&shared, path, ignored).await,
+                _ => crate::blob::blocking(move || crate::pack::about(&path)).await,
+            };
+            match done {
+                _ if id.is_null() => {}
+                Ok(v) => origin.respond(&id, v),
+                Err(e) => origin.respond_error(&id, -32602, e),
+            }
+        });
+        Ok(())
     }
 
     fn file_respond(&self, params: Value) -> Result<Value, (i64, String)> {
@@ -809,6 +853,7 @@ impl Daemon {
             .as_str()
             .ok_or((-32602, "file/respond needs id".to_string()))?;
         let accept = params["accept"].as_bool().unwrap_or(false);
+        let unpack = params["unpack"].as_bool().unwrap_or(false);
         // Optional `dir`: save this one transfer somewhere other than downloads.
         let dir = params["dir"]
             .as_str()
@@ -826,6 +871,7 @@ impl Daemon {
         };
         s.shared.notifier.notify("file/answered", json!({"id": id, "accepted": accept}));
         if !accept {
+            crate::blob::over(&s.shared, &o.from, o.seq, "declined");
             s.shared.notifier.notify("file/declined", o.note(&s.shared));
             // Someone we block isn't told: to them the file simply arrived.
             let blocked = matches!(s.shared.file_decision(&o.from), crate::state::FileDecision::Reject);
@@ -840,7 +886,7 @@ impl Daemon {
         tokio::spawn(async move {
             let peer = crate::peer::peer_info(&shared, &o.from).filter(|_| accept);
             if let Some(peer) = peer {
-                crate::blob::received(shared.clone(), peer, o.hash, o.name, o.collection, dir, o.seq, None).await;
+                crate::blob::received(shared.clone(), peer, o.hash, o.name, o.collection, dir, o.seq, unpack, None).await;
             } else if let Ok(h) = o.hash.parse() {
                 crate::blob::forget_partial(&shared, &h).await;
             }
@@ -849,6 +895,76 @@ impl Daemon {
             shared.answering.lock().unwrap().remove(&o.id);
         });
         Ok(json!({"id": id, "accepted": accept}))
+    }
+
+    /// The newest files between everybody here, as messages with what became
+    /// of each: `state`, how much of it is there (`so-far` of `size`), where.
+    fn file_recent(&self, params: Value) -> Result<Value, (i64, String)> {
+        let shared = &self.session()?.shared;
+        let limit = params["limit"].as_u64().unwrap_or(50).min(1000) as u32;
+        let transfers = shared.transfers.lock().unwrap().clone();
+        let arriving = shared.arriving.lock().unwrap().clone();
+        let mut files: Vec<Value> = {
+            let store = shared.store.lock().unwrap();
+            let (contacts, rows, offers) = (store.contacts(), store.transfers(), crate::blob::offers(&store));
+            let entries = store.recent_files(&shared.my_master, limit);
+            entries.iter().map(|e| {
+                let mut f = agents::message(shared, &store, e);
+                let mine = e.author == shared.my_master;
+                let other = if mine { e.recipient } else { e.author };
+                f["mine"] = json!(mine);
+                f["package"] = json!(crate::pack::is_package(&e.body, false));
+                f["state"] = json!(if mine { "done" } else { "coming" });
+                let Some(contact) = contacts.iter().find(|c| c.master_pub == other) else { return f };
+                let row = rows.iter().find(|t| mine && t.contact_id == contact.id && t.seq == e.seq);
+                if let Some(r) = row {
+                    (f["transfer-id"], f["state"]) = (json!(r.id), json!(r.state));
+                    (f["size"], f["files"], f["error"]) = (json!(r.size), json!(r.files), json!(r.error));
+                    // An old one that failed is nowhere else any more.
+                    if let Some(t) = transfers.iter().find(|t| t.id == r.id) {
+                        (f["state"], f["so-far"], f["error"], f["there"]) = (json!(t.state), json!(t.sent), json!(t.error), json!(t.there));
+                    }
+                }
+                let key = if mine {
+                    crate::blob::file_key("sent", &contact.id, &e.seq.to_string())
+                } else {
+                    crate::blob::recv_key(&contact.id, Some(e.seq), &e.body)
+                };
+                let paths = store.meta_get(&key);
+                // Packages we made are ours to remove, not a place to look at.
+                let made = |p: &&str| mine && std::path::Path::new(p).starts_with(crate::blob::packages_dir(shared));
+                if let Some(paths) = paths.as_ref().filter(|p| !p.lines().any(|p| made(&p))) {
+                    f["paths"] = paths.lines().collect();
+                }
+                if mine {
+                    return f;
+                }
+                if paths.is_some() {
+                    f["state"] = json!("here");
+                    let left = store.meta_get(&crate::blob::left_key(&contact.id, Some(e.seq), &e.body));
+                    f["left-out"] = left.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or(json!([]));
+                } else if let Some(o) = offers.iter().find(|o| o.from == contact.id && o.seq == Some(e.seq)) {
+                    (f["state"], f["offer-id"], f["size"]) = (json!("asked"), json!(o.id), json!(o.size));
+                } else if let Some(over) = store.meta_get(&crate::blob::over_key(&contact.id, e.seq)) {
+                    f["state"] = json!(over);
+                } else if let Some(a) = arriving.get(&(contact.id.clone(), e.seq)) {
+                    let state = if shared.landing.lock().unwrap().contains_key(&a.hash) { "arriving" } else { "waiting" };
+                    (f["state"], f["size"], f["so-far"]) = (json!(state), json!(a.size), json!(a.so_far));
+                } else if e.ts < now_ts() - crate::blob::transfer_ttl() {
+                    // Nobody tries any longer.
+                    f["state"] = json!("missing");
+                }
+                f
+            }).collect()
+        };
+        // The disk only now, without holding anybody up.
+        for f in files.iter_mut().filter(|f| f["state"] == "here") {
+            let meta = f["paths"][0].as_str().and_then(|p| std::fs::metadata(p).ok());
+            f["gone"] = json!(meta.is_none());
+            f["unpacked"] = json!(f["package"] == true && meta.as_ref().is_some_and(|m| m.is_dir()));
+            f["size"] = json!(meta.filter(|m| m.is_file()).map(|m| m.len()));
+        }
+        Ok(json!(files))
     }
 
     fn file_list(&self, params: Value) -> Result<Value, (i64, String)> {
@@ -1026,6 +1142,7 @@ impl Daemon {
                 sent: 0,
                 state: "preparing",
                 error: None,
+                there: None,
                 started: ts,
             });
             // Durable before we answer: a client may quit right after this.
@@ -1169,6 +1286,9 @@ impl Daemon {
                 if !a.name.is_empty() {
                     row["about"] = json!(a.about);
                     row["program"] = json!(a.program);
+                }
+                if me.is_empty() && a.name.is_empty() {
+                    row["unpacks"] = json!(store.meta_get(&crate::state::unpack_key(&c.id)).is_some());
                 }
                 if me.is_empty() {
                     let view = View::Talk { ours: "", peer: c.master_pub, theirs: &a.name };
