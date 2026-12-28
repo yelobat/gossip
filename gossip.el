@@ -16,7 +16,9 @@
 ;;
 ;;; Commentary:
 ;;
-;; # Overview
+;; `M-x gossip' shows your contacts, what is new and files waiting for an
+;; answer.  This file talks to the daemon, gossipd, and holds the commands;
+;; gossip-ui.el draws the screens, and gossip-doc.el edits buffers together.
 ;;
 ;;; Code:
 
@@ -98,9 +100,19 @@ when, but not what is said."
   '((t :inherit font-lock-function-name-face :weight bold))
   "Face for peer names in chat buffers.")
 
-(defface gossip-system-face
-  '((t :inherit shadow :slant italic))
-  "Face for system lines in chat buffers.")
+(declare-function gossip-ui--answered "gossip-ui")
+(declare-function gossip-ui--arrived "gossip-ui")
+(declare-function gossip-ui--delivered "gossip-ui")
+(declare-function gossip-ui--draw-home-if-any "gossip-ui")
+(declare-function gossip-ui--line "gossip-ui")
+(declare-function gossip-ui--offered "gossip-ui")
+(declare-function gossip-ui--refresh "gossip-ui")
+(declare-function gossip-ui--reload "gossip-ui")
+(declare-function gossip-ui--said "gossip-ui")
+(declare-function gossip-ui--shown-chat-p "gossip-ui")
+(declare-function gossip-ui--started "gossip-ui")
+(declare-function gossip-ui--stopped "gossip-ui")
+(declare-function gossip-ui--transfer-updated "gossip-ui")
 
 (defvar gossip--connection nil
   "Connection to gossipd, or nil.")
@@ -140,6 +152,7 @@ when, but not what is said."
   "Handle daemon shutdown."
   (setq gossip--connection nil
         gossip--node-id nil)
+  (gossip-ui--stopped)
   (message "gossip: daemon stopped"))
 
 (defun gossip--control-file ()
@@ -231,6 +244,7 @@ terminal or Bevy client can attach to the same identity."
                                        :jitter gossip-dial-backoff-jitter
                                        :max-attempts gossip-dial-backoff-max-attempts)))))
       (setq gossip--node-id (plist-get reply :node-id))
+      (gossip-ui--started)
       (message "gossip: up as %s" gossip--node-id))))
 
 (defun gossip-daemon-stop ()
@@ -288,6 +302,7 @@ terminal or Bevy client can attach to the same identity."
                   (append (list :ticket ticket)
                           (and name (not (string-empty-p name))
                                (list :name name))))))
+    (gossip-ui--refresh)
     (message "gossip: added %s (%s)%s"
              (plist-get contact :name) (plist-get contact :id)
              (gossip--warning contact))
@@ -325,50 +340,42 @@ terminal or Bevy client can attach to the same identity."
   "Handle the built-in daemon notification METHOD with PARAMS."
   (pcase method
     ('msg/received (gossip--handle-incoming params))
-    ('msg/sent (gossip--handle-sent params))
-    ('file/incoming (run-at-time 0 nil #'gossip--prompt-file params))
-    ('file/declined (gossip--handle-file-declined params))
-    ('file/received (gossip--handle-file-received params))
+    ('msg/sent
+     (gossip-ui--arrived (plist-get params :to) params)
+     (gossip-ui--refresh)
+     (when (equal (plist-get params :kind) "file")
+       (gossip--files-refresh-for (plist-get params :to))))
     ('msg/delivered
      (run-hook-with-args 'gossip-delivery-functions params)
-     (gossip--chat-system (plist-get params :to)
-                          (format "delivered ✓%s (%s)"
-                                  (if-let* ((path (plist-get params :path)))
-                                      (format " via %s" path)
-                                    "")
-                                  (plist-get params :msg-id))))
+     (gossip-ui--delivered (plist-get params :to) (plist-get params :msg-id))
+     (gossip-ui--refresh))
+    ('msg/read (gossip-ui--refresh))
+    ('file/incoming (gossip-ui--offered params))
+    ('file/answered (gossip-ui--answered (plist-get params :id)))
+    ('file/declined
+     (message "gossip: declined file %s from %s"
+              (gossip-ui--line (plist-get params :name))
+              (gossip-ui--line (plist-get params :from-name))))
+    ('file/received (gossip--handle-file-received params))
     ('tor/status
      (run-hook-with-args 'gossip-tor-status-functions params)
      (message "gossip: tor %s (%d%%)"
               (plist-get params :state) (plist-get params :percent)))
     ('peer/presence
      (run-hook-with-args 'gossip-presence-functions params)
-     (gossip--chat-system (plist-get params :peer-id)
-                          (if (eq (plist-get params :online) t)
-                              (format "peer is online%s"
-                                      (if-let* ((path (plist-get params :path)))
-                                          (format " via %s" path)
-                                        ""))
-                            "peer went offline")))
+     (gossip-ui--refresh))
     ('queue/update
      (run-hook-with-args 'gossip-queue-functions params)
-     (gossip--chat-system (plist-get params :to)
-                          (format "queued - attempt %d failed, retrying in %.1fs"
-                                  (plist-get params :attempts)
-                                  (plist-get params :delay-seconds))))
-    ('transfer/progress
-     (message "gossip: sending %s %d%%"
-              (plist-get params :name) (plist-get params :percent)))
-    ('transfer/waiting
-     (gossip--chat-system (plist-get params :to)
-                          (format "%s will send when they come online"
-                                  (plist-get params :name))))
+     (gossip-ui--refresh))
+    ;; transfer/update says the same, and more.
+    ((or 'transfer/progress 'transfer/waiting))
     ('transfer/update (gossip--transfer-updated params))
     ('transfer/failed
-     (let ((text (format "could not send %s: %s"
-                         (plist-get params :name) (plist-get params :error))))
-       (gossip--chat-system (plist-get params :to) text)
-       (message "gossip: %s" text)))
+     (gossip-ui--reload (plist-get params :to))
+     (gossip-ui--refresh)
+     (message "gossip: could not send %s: %s"
+              (gossip-ui--line (plist-get params :name))
+              (gossip-ui--line (plist-get params :error))))
     ('log
      (message "gossipd[%s]: %s"
               (plist-get params :level) (plist-get params :message)))
@@ -380,83 +387,18 @@ terminal or Bevy client can attach to the same identity."
   (let* ((kind (or (plist-get msg :kind) "chat"))
          (handler (gethash kind gossip--kind-handlers)))
     (cond
-     ((member kind '("chat" "file"))
-      (gossip--chat-render-incoming msg))
+     ((member kind '("chat" "file" "file-declined" "doc-invite"))
+      (gossip-ui--arrived (plist-get msg :from) msg)
+      (gossip-ui--refresh)
+      (unless (gossip-ui--shown-chat-p (plist-get msg :from))
+        (message "gossip: %s: %s" (gossip-ui--line (plist-get msg :from-name))
+                 (gossip-ui--said kind (plist-get msg :body)))))
      (handler (funcall handler msg))
      (t (message "gossip: message of unregistered kind %S from %s"
                  kind (plist-get msg :from-name))))))
 
-(defun gossip--handle-sent (msg)
-  "Render an outgoing MSG (from any client on this identity) into its buffer."
-  (let* ((peer-id (plist-get msg :to))
-         (peer-name (or (plist-get msg :to-name) peer-id))
-         (buffer (gossip--chat-buffer peer-id peer-name)))
-    (gossip--chat-append buffer "you" (gossip--chat-body msg)
-                         'gossip-self-face (plist-get msg :ts))
-    (when (equal (plist-get msg :kind) "file")
-      (gossip--files-refresh-for peer-id))))
-
 (defvar-local gossip--chat-peer-id nil)
 (defvar-local gossip--chat-peer-name nil)
-
-(defvar gossip-chat-mode-map
-  (let ((map (make-sparse-keymap)))
-    (set-keymap-parent map special-mode-map)
-    (define-key map (kbd "RET") #'gossip-chat-send)
-    (define-key map (kbd "g") #'gossip-chat-refresh)
-    (define-key map (kbd "F") #'gossip-files)
-    map)
-  "Keymap for `gossip-chat-mode'.")
-
-(define-derived-mode gossip-chat-mode special-mode "Gossip-Chat"
-  "Major mode for gossip.el chat buffers."
-  (setq-local truncate-lines nil))
-
-(defun gossip--chat-buffer (peer-id peer-name)
-  "Return (creating if needed) the chat buffer for PEER-ID / PEER-NAME."
-  (or (let ((buffer (gethash peer-id gossip--chat-buffers)))
-        (and (buffer-live-p buffer) buffer))
-      (let ((buffer (get-buffer-create (format "*gossip: %s*" peer-name))))
-        (with-current-buffer buffer
-          (gossip-chat-mode)
-          (setq gossip--chat-peer-id peer-id
-                gossip--chat-peer-name peer-name))
-        (puthash peer-id buffer gossip--chat-buffers)
-        buffer)))
-
-(defun gossip--chat-append (buffer sender body face &optional ts)
-  "Append a chat line from SENDER with BODY to BUFFER using FACE."
-  (with-current-buffer buffer
-    (let ((inhibit-read-only t)
-          (at-end (eobp)))
-      (save-excursion
-        (goto-char (point-max))
-        (insert (format-time-string "[%H:%M] " ts)
-                (propertize (format "%s: " sender) 'face face)
-                body "\n"))
-      (when at-end (goto-char (point-max))))))
-
-(defun gossip--chat-system (peer-id text)
-  "Append system TEXT to PEER-ID's chat buffer, if it exists."
-  (when peer-id
-    (when-let* ((buffer (gethash peer-id gossip--chat-buffers)))
-      (when (buffer-live-p buffer)
-        (with-current-buffer buffer
-          (let ((inhibit-read-only t))
-            (save-excursion
-              (goto-char (point-max))
-              (insert (propertize (concat "· " text) 'face 'gossip-system-face)
-                      "\n"))))))))
-
-(defun gossip--chat-render-incoming (msg)
-  "Render incoming chat MSG into the right buffer."
-  (let* ((peer-id (plist-get msg :from))
-         (peer-name (or (plist-get msg :from-name) peer-id))
-         (buffer (gossip--chat-buffer peer-id peer-name)))
-    (gossip--chat-append buffer peer-name (gossip--chat-body msg)
-                         'gossip-peer-face (plist-get msg :ts))
-    (unless (get-buffer-window buffer)
-      (message "gossip: %s: %s" peer-name (plist-get msg :body)))))
 
 (defun gossip--read-contact ()
   "Prompt for a contact and return its plist."
@@ -469,59 +411,6 @@ terminal or Bevy client can attach to the same identity."
                         contacts))
          (choice (completing-read "Contact: " names nil t)))
     (nth (cl-position choice names :test #'equal) contacts)))
-
-;;;###autoload
-(defun gossip-chat (contact)
-  "Open a chat buffer with CONTACT (prompted interactively)."
-  (interactive (list (gossip--read-contact)))
-  (let* ((peer-id (plist-get contact :id))
-         (buffer (gossip--chat-buffer peer-id (plist-get contact :name))))
-    (gossip-chat-refresh buffer)
-    (pop-to-buffer buffer)))
-
-(defun gossip-chat-refresh (&optional buffer)
-  "Reload history into BUFFER (or the current chat buffer)."
-  (interactive)
-  (with-current-buffer (or buffer (current-buffer))
-    (unless (derived-mode-p 'gossip-chat-mode)
-      (user-error "Not a gossip chat buffer"))
-    (let ((history (gossip--request 'msg/history
-                                    (list :peer-id gossip--chat-peer-id
-                                          :limit 100)))
-          (inhibit-read-only t))
-      (erase-buffer)
-      (seq-do (lambda (msg)
-                (let ((mine (equal (plist-get msg :from) gossip--node-id)))
-                  (gossip--chat-append
-                   (current-buffer)
-                   (if mine "you" (or (plist-get msg :from-name)
-                                      gossip--chat-peer-name))
-                   (gossip--chat-body msg)
-                   (if mine 'gossip-self-face 'gossip-peer-face)
-                   (plist-get msg :ts))))
-              history))))
-
-(defun gossip--chat-body (msg)
-  "Return the display text for chat MSG, labelling file transfers."
-  (if (equal (plist-get msg :kind) "file")
-      (format "[file] %s" (plist-get msg :body))
-    (plist-get msg :body)))
-
-(defun gossip-chat-send (text)
-  "Prompt for TEXT and send it to the current chat buffer's peer."
-  (interactive (list (read-string
-                      (format "To %s: " gossip--chat-peer-name))))
-  (unless (derived-mode-p 'gossip-chat-mode)
-    (user-error "Not a gossip chat buffer"))
-  (let ((peer-id gossip--chat-peer-id))
-    (gossip-send peer-id text
-                 :on-result
-                 (lambda (reply)
-                   (when (equal (plist-get reply :status) "queued")
-                     (gossip--chat-system
-                      peer-id
-                      (format "peer unreachable - %s queued, backoff engaged"
-                              (plist-get reply :msg-id))))))))
 
 ;;;###autoload
 (defun gossip-send-region (start end)
@@ -649,10 +538,11 @@ inside the notification handler that called this."
 
 (defun gossip--handle-file-received (params)
   "Announce a file saved to disk (PARAMS) and refresh its files buffer."
-  (let ((text (format "saved %s to %s" (plist-get params :name)
-                      (abbreviate-file-name (or (plist-get params :path) "?")))))
-    (gossip--chat-system (plist-get params :from) text)
-    (message "gossip: %s from %s" text (plist-get params :from-name)))
+  (gossip-ui--reload (plist-get params :from))
+  (message "gossip: saved %s to %s from %s"
+           (gossip-ui--line (plist-get params :name))
+           (abbreviate-file-name (or (plist-get params :path) "?"))
+           (gossip-ui--line (plist-get params :from-name)))
   (gossip--files-refresh-for (plist-get params :from)))
 
 ;;; Outgoing transfers
@@ -663,7 +553,9 @@ inside the notification handler that called this."
 (defun gossip--transfer-updated (transfer)
   "Store TRANSFER and redraw the transfers buffer if it is open.
 Safe inside the notification handler: it never asks the daemon anything."
-  (puthash (plist-get transfer :id) transfer gossip--transfers)
+  (let ((old (gethash (plist-get transfer :id) gossip--transfers)))
+    (puthash (plist-get transfer :id) (gossip-ui--transfer-updated old transfer) gossip--transfers))
+  (gossip-ui--draw-home-if-any)
   (when-let* ((buffer (get-buffer "*gossip transfers*")))
     (with-current-buffer buffer
       (gossip--transfers-entries)
@@ -746,33 +638,6 @@ The buffer updates live as transfers move; \\<gossip-transfers-mode-map>\\[gossi
     (gossip-transfers-mode)
     (gossip-transfers-refresh)
     (pop-to-buffer (current-buffer))))
-
-(defun gossip--handle-file-declined (params)
-  "Note in PARAMS's chat buffer that an offered file was declined."
-  (let ((name (plist-get params :name)))
-    (gossip--chat-system (plist-get params :from) (format "declined file %s" name))
-    (message "gossip: declined file %s from %s" name (plist-get params :from-name))))
-
-(defun gossip--prompt-file (params)
-  "Ask whether to accept the offered file described by PARAMS.
-Answering `other folder' saves just this transfer somewhere else."
-  (let* ((choice (car (read-multiple-choice
-                       (format "gossip: %s offers %s (%s)"
-                               (plist-get params :from-name)
-                               (plist-get params :name)
-                               (file-size-human-readable (or (plist-get params :size) 0)))
-                       '((?y "yes" "save to the downloads folder")
-                         (?o "other folder" "choose where to save it")
-                         (?n "no" "decline it")))))
-         (dir (and (eq choice ?o)
-                   (expand-file-name (read-directory-name "Save to: "))))
-         (accept (not (eq choice ?n))))
-    (gossip--request 'file/respond
-                     (append (list :id (plist-get params :id)
-                                   :accept (if accept t :json-false))
-                             (and dir (list :dir dir))))
-    (message "gossip: %s %s"
-             (if accept "accepted" "declined") (plist-get params :name))))
 
 ;;;###autoload
 (defun gossip-file-policy ()
@@ -860,6 +725,7 @@ Your history with them is kept, and shows again if you add them back."
   (when (yes-or-no-p (format "Remove %s (%s)? "
                              (plist-get contact :name) (plist-get contact :id)))
     (gossip--request 'contact/remove (list :id (plist-get contact :id)))
+    (gossip-ui--refresh)
     (message "gossip: removed %s" (plist-get contact :name))))
 
 (defun gossip-net-check ()
@@ -934,10 +800,13 @@ Your history with them is kept, and shows again if you add them back."
     ("l" "list with presence" gossip-list-contacts)
     ("F" "browse files exchanged" gossip-files)
     ("T" "outgoing transfers" gossip-transfers)]
-   ["Send"
-    ("c" "chat buffer" gossip-chat)
+   ["Talk"
+    ("h" "home" gossip)
+    ("c" "chat" gossip-chat)
     ("r" "send region" gossip-send-region)
     ("f" "send file or folder" gossip-send-file)]])
 
 (provide 'gossip)
+;; After `provide', as it needs this file in turn.
+(require 'gossip-ui)
 ;;; gossip.el ends here
