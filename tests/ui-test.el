@@ -521,9 +521,31 @@
     (let (said)
       (cl-letf (((symbol-function 'message) (lambda (f &rest args) (push (apply #'format f args) said))))
         (ut-note 'contact/changed :id "zoe" :name "zoe" :added-by "claude")
+        (ut-note 'contact/changed :id "yan" :name "yan" :added-by "")
         (let ((gossip-data-directory "/x y/gossip")) (gossip-add-agent)))
       (should (member "gossip: claude added zoe to your contacts" said))
+      (should-not (seq-some (lambda (s) (string-search "yan" s)) said))
       (should (string-match-p "\\`claude mcp add gossip -- .*gossip-mcp.* --data-dir .*/x\\\\ y/gossip\\'" (current-kill 0))))))
+
+(ert-deftest ut-what-waits-for-an-update-says-so ()
+  "A contact with an older gossip gets what people write, but not agents."
+  (ut-with
+    (ut-people (append '(:outdated t) (ut-person "sam")) (ut-agent "me/claude"))
+    (ut-open "me/claude" (ut-said "a1" "me/claude" "sam" "hello sam" :delivered :json-false))
+    (ut-sees "hello sam  ”“ waits until sam updates gossip")
+    (should-not (text-property-any (point-min) (point-max) 'gossip-turn t))
+    (ut-open "sam" (ut-said "a2" "me" "sam" "from me" :delivered :json-false))
+    (ut-sees "from me  ”“ sending")))
+
+(ert-deftest ut-starting-says-what-has-to-wait ()
+  (let (said gossip--connection gossip--node-id)
+    (cl-letf (((symbol-function 'gossip--make-connection) (lambda () 'fake))
+              ((symbol-function 'gossip--live-p) (lambda () nil))
+              ((symbol-function 'gossip-ui--started) #'ignore)
+              ((symbol-function 'jsonrpc-request) (lambda (&rest _) '(:node-id "me" :warning "Relays are off.")))
+              ((symbol-function 'message) (lambda (f &rest args) (push (apply #'format f args) said))))
+      (gossip-daemon-start))
+    (should (equal said '("gossip: up as me.  Relays are off.")))))
 
 (ert-deftest ut-faces-move-only-while-there-is-something-to-say ()
   (ut-with

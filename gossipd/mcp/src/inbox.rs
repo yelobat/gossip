@@ -39,7 +39,8 @@ pub struct Entry {
     pub pushed: bool,
     /// From a contact the local user has authorised to give work.
     pub trusted: bool,
-    /// For notes from gossip itself: `transfer_failed`, `trust_ended`.
+    /// For notes from gossip itself (`transfer_failed`, `trust_ended`), and
+    /// about a contact's file (`file_offered`).
     pub kind: Option<String>,
 }
 
@@ -53,10 +54,12 @@ impl Entry {
         if !self.files.is_empty() {
             v["files"] = json!(self.files);
         }
-        if self.kind.is_none() {
-            v["trusted"] = json!(self.trusted);
-        } else {
+        if self.kind.is_some() {
             v["kind"] = json!(self.kind);
+        }
+        // Not said of what gossip itself has to say.
+        if self.kind.is_none() || !self.from_id.is_empty() {
+            v["trusted"] = json!(self.trusted);
         }
         v
     }

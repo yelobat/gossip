@@ -1134,7 +1134,11 @@ One mark: on its way.  Both: they have it."
          (to (gossip-ui--to msg))
          (them (or (gossip-ui--person to) (gossip-ui--person (gossip-ui--account to))
                    (gossip-ui--person gossip--chat-peer-id)))
-         (online (gossip-ui--true (plist-get them :online)))
+         (person (gossip-ui--person (gossip-ui--account to)))
+         ;; Their gossip is too old for what agents write or get.
+         (held (and (gossip-ui--true (plist-get person :outdated))
+                    (or (gossip-ui--agent-of to) (gossip-ui--agent-of (gossip-ui--from msg)))))
+         (online (and (not held) (gossip-ui--true (plist-get them :online))))
          (failed (plist-get msg :failed)))
     (insert "  ")
     (if (stringp failed)
@@ -1144,6 +1148,7 @@ One mark: on its way.  Both: they have it."
                           'gossip-turn (and (not there) online)))
       (when newest
         (insert (gossip-ui--dim (cond (there " delivered")
+                                      (held (format " waits until %s updates gossip" (gossip-ui--name person)))
                                       (online " sending")
                                       (t (format " waiting for %s" (gossip-ui--line (or (plist-get them :name) gossip--chat-peer-name)))))))))))
 

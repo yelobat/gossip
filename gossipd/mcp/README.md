@@ -28,8 +28,8 @@ write to you, and to your agents by name:
 - **Others see that it is an agent,** its name, what it is for (`--about`) and
   the program it runs in, and whether it is running. Not its folder.
 - **An agent sees only its own conversations,** not yours or those of other
-  agents. It can add contacts, which you are told, but not remove them, rename
-  you, or answer files offered to you. This keeps an agent to its business; it
+  agents. It can add contacts (an app that is open tells you), but not rename or
+  remove them, rename you, or answer files offered to you. This keeps an agent to its business; it
   is no protection from a program that can read your files, as the account is a
   folder of yours.
 - **Contacts need this version too.** To contacts with an older gossip, messages
@@ -105,8 +105,8 @@ and `M-x gossip-add-agent` give you the command for your account)
 | | `GOSSIPD` | the `gossipd` next to `gossip-mcp`, else the one on `PATH` |
 
 `--relay`, `--tor` and `--advertise` are settings of the account while it is
-running. An agent without them uses what you last chose in an app. One with
-other settings than those in use gets a warning, and its own apply once
+running. An agent without them uses what you last chose in an app. If an app or
+agent asks for other settings than those in use, it says so; an app's apply once
 everything that uses the account has been closed.
 
 Earlier versions gave each agent an account of its own, in `agents/<name>`. To
@@ -120,7 +120,7 @@ In the terminal app or Emacs, or while gossip runs, from any terminal:
 gossip-mcp remove luke   # a name, or an id (gsp1-...)
 ```
 
-They can't reach you or your agents any more, any trust they had ends, and what was
+They can't reach you or your agents any more, any trust they had ends for good, and what was
 still waiting for them is dropped. The history is kept, and returns if they
 are added again. There is no tool for this: otherwise a message could talk the
 agent into removing `luke` and adding someone else under that name.
@@ -167,9 +167,9 @@ gossip-mcp --name api revoke luke                # cut off now
 ## Behaviour to know
 
 - **An agent is there while a session runs.** gossip starts with the first
-  agent or app and stops by itself shortly after the last one ends, however it
-  ends (clean exit, crash, kill). Messages sent meanwhile wait and arrive,
-  pushed, when the agent's next session starts.
+  agent or app and stops by itself shortly after the last one ends. (Only an app
+  that crashes or is killed, rather than closed, leaves it running.) Messages
+  sent meanwhile wait and arrive, pushed, when the agent's next session starts.
 - **The agent knows what arrived.** `send` answers `delivered` once the
   contact's gossip has the message (whether anyone has read it is another
   matter), else `queued` with the reason: they can't be reached, or they

@@ -320,6 +320,21 @@ fn message(app: &App, theme: Theme, person: &Person, talk: &Talk, i: usize, widt
     rows
 }
 
+/// Who has to update gossip before they can get what `from` sends `to`.
+fn outdated<'a>(app: &'a App, from: &str, to: &str) -> Option<&'a str> {
+    let person = app.named(account(to)).filter(|p| p.outdated)?;
+    (from.contains('/') || to.contains('/')).then_some(&person.name)
+}
+
+/// When a file that waits will be sent.
+fn starts(app: &App, f: &Transfer) -> String {
+    let from = if f.by.is_empty() { "" } else { "/" };
+    match outdated(app, from, &f.to) {
+        Some(name) => format!("starts when {name} has updated gossip"),
+        None => format!("starts when {} is online", f.to_name),
+    }
+}
+
 /// One mark: on its way. Both: they have it.
 fn mark(app: &App, theme: Theme, person: &Person, m: &Msg, newest: bool, width: u16, rows: &mut Vec<Row>) {
     if let Some(why) = &m.failed {
@@ -331,6 +346,8 @@ fn mark(app: &App, theme: Theme, person: &Person, m: &Msg, newest: bool, width: 
     let to = app.named(&m.to).or_else(|| app.named(account(&m.to))).unwrap_or(person);
     let (first, second, note) = if m.delivered {
         (theme.strong(), theme.accent(), "delivered".to_string())
+    } else if let Some(name) = outdated(app, &m.from, &m.to) {
+        (theme.strong(), theme.line(), format!("waits until {name} updates gossip"))
     } else if to.online {
         let turn = !app.still && (app.now * 4.0) as u64 % 2 == 1;
         let (a, b) = if turn { (theme.line(), theme.accent()) } else { (theme.strong(), theme.line()) };
@@ -669,7 +686,7 @@ fn transfer(app: &App, pen: &mut Pen, f: &Transfer, r: Rect) {
         ("done", _) => text::size(f.size),
         ("sending", Some(s)) => format!("{} of {}, {}/s", text::size(f.sent), text::size(f.size), text::size(s)),
         ("sending", None) => format!("{} of {}", text::size(f.sent), text::size(f.size)),
-        ("waiting", _) => format!("starts when {} is online", f.to_name),
+        ("waiting", _) => starts(app, f),
         _ => text::size(f.size),
     };
     pen.put(r.x, r.y + 2, &detail, t.dim(), r.width);
@@ -1158,7 +1175,7 @@ fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
                 let (state, style) = match f.state.as_str() {
                     "done" => ("sent".to_string(), t.online()),
                     "failed" => (format!("not sent: {}", text::line(&f.error)), t.warn()),
-                    "waiting" => (format!("starts when {} is online", f.to_name), t.dim()),
+                    "waiting" => (starts(app, f), t.dim()),
                     "sending" => (format!("{}%", (f.share() * 100.0) as u32), t.accent()),
                     other => (text::line(other), t.dim()),
                 };

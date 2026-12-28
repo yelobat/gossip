@@ -107,13 +107,20 @@ impl Client {
         }
         #[cfg(windows)]
         keep_our_pipes();
-        let mut child = Command::new(&command[0])
+        let mut start = Command::new(&command[0]);
+        start
             .args(&command[1..])
             .env("GOSSIPD_CONTROL", control_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(log())
-            .spawn()?;
+            .stderr(log());
+        // Not in our terminal: closing that, or Ctrl+C there, would end it for
+        // every agent and app that uses it.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut start, 0);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut start, 0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = start.spawn()?;
         // Up to 15s: a previous daemon for this profile may still be shutting
         // down, and ours waits for its lock before it listens.
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -362,6 +369,25 @@ mod tests {
         std::thread::spawn(move || tx.send(client.request("status", json!({}))));
         let reply = rx.recv_timeout(Duration::from_secs(5)).expect("still waiting");
         assert_eq!(reply, Err("daemon exited".to_string()));
+    }
+
+    /// Closing the terminal we run in, or Ctrl+C there, ends whatever is in
+    /// its foreground group. Others may be using the daemon.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_daemon_we_start_is_not_part_of_our_terminal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gossip-client-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon = dir.join("gossipd");
+        std::fs::write(&daemon, "#!/bin/sh\ncat /proc/$$/stat > \"$GOSSIPD_CONTROL.stat\"\nexit 1\n").unwrap();
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let control = dir.join("gossip.port").display().to_string();
+        assert!(Client::connect_or_spawn(&control, &[daemon.display().to_string()]).is_err());
+        let group = |stat: &str| stat.rsplit(") ").next().unwrap().split(' ').nth(2).unwrap().to_string();
+        let theirs = group(&std::fs::read_to_string(control + ".stat").unwrap());
+        assert_ne!(theirs, group(&std::fs::read_to_string("/proc/self/stat").unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

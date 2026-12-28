@@ -38,6 +38,15 @@ impl TransportCfg {
     pub fn uses_relays(&self) -> bool {
         self.allow_relays && !self.relay_urls.is_empty()
     }
+
+    /// Whether contacts can reach us the same way with both.
+    fn same(&self, other: &Self) -> bool {
+        let what = |t: &Self| {
+            let relays = t.uses_relays().then(|| t.relay_urls.clone());
+            (relays, t.tor.enabled, t.advertised_addrs.clone())
+        };
+        what(self) == what(other)
+    }
 }
 
 pub struct Session {
@@ -274,9 +283,15 @@ impl Daemon {
         if agent.is_empty() {
             crate::listen::stay();
         }
+        // Somebody only looks something up, in the name of an agent that may
+        // never run.
+        let listed = !agent.is_empty() && params["unlisted"] != true;
+        let transport = serde_json::from_value::<TransportCfg>(params["transport"].clone()).ok();
         if let Some(s) = &self.session {
-            if !agent.is_empty() {
+            if listed {
                 agents::joined(&s.shared, origin.id(), agent, &params);
+            }
+            if !agent.is_empty() {
                 return Ok(self.identity(origin));
             }
             let offers = crate::blob::offers(&s.shared.store.lock().unwrap());
@@ -289,12 +304,22 @@ impl Daemon {
                     .unwrap()
                     .meta_set("display_name", name);
             }
-            return Ok(self.identity(origin));
+            let mut me = self.identity(origin);
+            if let Some(t) = transport {
+                let kept = serde_json::to_string(&t).unwrap_or_default();
+                s.shared.store.lock().unwrap().meta_set("transport", &kept);
+                if !t.same(&self.transport) {
+                    me["warning"] = json!(
+                        "gossip is already running for an agent or another app, with other network settings \
+                         (relays, Tor). Yours apply once all of them have been closed."
+                    );
+                }
+            }
+            return Ok(me);
         }
         if let Ok(backoff) = serde_json::from_value(params["backoff"].clone()) {
             self.backoff = backoff;
         }
-        let transport = serde_json::from_value::<TransportCfg>(params["transport"].clone()).ok();
 
         let data_dir = std::path::PathBuf::from(
             params["data-dir"]
@@ -338,7 +363,7 @@ impl Daemon {
             }
         }
 
-        let downloads_dir = match params["downloads-dir"].as_str().filter(|s| !s.is_empty()) {
+        let downloads_dir = match params["downloads-dir"].as_str().filter(|s| !s.is_empty() && agent.is_empty()) {
             Some(path) => {
                 let path = shellexpand_home(path);
                 store.meta_set("downloads_dir", &path);
@@ -472,7 +497,7 @@ impl Daemon {
             ensure_peer(&shared, &contact.id);
         }
 
-        if !agent.is_empty() {
+        if listed {
             agents::joined(&shared, origin.id(), agent, &params);
         }
         self.session = Some(Session { keys: Arc::new(keys), shared });
@@ -562,8 +587,13 @@ impl Daemon {
         if name.contains('/') {
             return Err((-32602, "a contact's name can't have a / in it: that is how their agents are named".into()));
         }
+        let id = node_id(&master);
+        // What the person calls them is not for an agent to change.
+        let known = s.shared.store.lock().unwrap().contact(&id);
+        let is_new = known.is_none();
+        let name = known.filter(|_| !by.is_empty()).map_or(name, |c| c.name);
         let contact = Contact {
-            id: node_id(&master),
+            id,
             master_pub: ticket.master_pub,
             name: name.clone(),
             endpoint_id: ticket.cert.subkey,
@@ -574,6 +604,9 @@ impl Daemon {
         {
             let store = s.shared.store.lock().unwrap();
             store.upsert_contact(&contact);
+            if is_new {
+                store.meta_set(&format!("added:{}", contact.id), &now_ts().to_string());
+            }
             store.start_read_mark(&s.shared.my_master, &contact);
         }
 
@@ -659,20 +692,20 @@ impl Daemon {
         let kind = params["kind"].as_str().filter(|_| by.is_empty()).unwrap_or("chat");
         let body = params["body"].as_str().unwrap_or("");
         let (account, agent) = split(to);
-        let (id, entry, status) = if account == s.shared.my_id {
+        let (entry, status) = if account == s.shared.my_id {
             if agent == by {
                 return Err((-32602, "that is you".into()));
             }
             if !agent.is_empty() && !s.shared.store.lock().unwrap().has_agent(agent) {
                 return Err((-32602, format!("you have no agent {agent:?}")));
             }
-            (account.to_string(), s.local_entry(kind, body, by, agent), "delivered")
+            (s.local_entry(kind, body, by, agent), "delivered")
         } else {
             let (contact, agent) = s.recipient(to)?;
             let (entry, online) = s.queue_entry(&contact, kind, body, by, agent)?;
-            (contact.id, entry, if online { "sent" } else { "queued" })
+            (entry, if online { "sent" } else { "queued" })
         };
-        let msg = agents::message(&s.shared, &s.shared.store.lock().unwrap(), &id, &entry);
+        let msg = agents::message(&s.shared, &s.shared.store.lock().unwrap(), &entry);
         self.notifier.notify("msg/sent", msg.clone());
         if status == "delivered" {
             self.notifier.notify("msg/received", msg);
@@ -725,6 +758,8 @@ impl Daemon {
             .as_str()
             .filter(|i| !i.is_empty())
             .ok_or((-32602, "setContactFilePolicy needs id".to_string()))?;
+        // Whichever of their agents sends them.
+        let id = split(id).0;
         let policy = params["policy"].as_str().unwrap_or("");
         if !matches!(policy, "accept" | "reject" | "ask" | "default") {
             return Err((-32602, "policy must be accept, reject, ask, or default".into()));
@@ -814,7 +849,7 @@ impl Daemon {
                     let paths = found
                         .map(|v| v.split('\n').map(str::to_string).collect())
                         .unwrap_or_default();
-                    Some((agents::message(&s.shared, &store, &contact.id, &e), mine, paths))
+                    Some((agents::message(&s.shared, &store, &e), mine, paths))
                 })
                 .collect()
         };
@@ -854,21 +889,17 @@ impl Daemon {
         let messages: Vec<Value> = store
             .history(&s.shared.my_master, &view, limit)
             .iter()
-            .filter_map(|e| {
+            .map(|e| {
                 let mine = e.author == s.shared.my_master;
                 let other = if mine { e.recipient } else { e.author };
+                // None: said here, or with someone who has been removed since.
                 let contact = contacts.iter().find(|c| c.master_pub == other);
-                // An agent's talk with a contact who has been removed since.
-                if contact.is_none() && other != s.shared.my_master {
-                    return None;
-                }
                 let failed = contact.filter(|_| mine).and_then(|c| failure(c, &transfers, e.seq));
                 let waits = mine && contact.is_some_and(|c| undelivered(c, &queued, &transfers).contains(&e.seq));
-                let id = contact.map_or(&s.shared.my_id, |c| &c.id);
-                let mut msg = agents::message(&s.shared, &store, id, e);
+                let mut msg = agents::message(&s.shared, &store, e);
                 msg["delivered"] = json!(failed.is_none() && !waits);
                 msg["failed"] = json!(failed);
-                Some(msg)
+                msg
             })
             .collect();
         Ok(json!(messages))
@@ -958,8 +989,9 @@ impl Daemon {
                     state: "preparing".into(),
                     error: None,
                 });
-                (agents::message(&shared, &store, &contact.id, &entry), seq, ts)
+                (agents::message(&shared, &store, &entry), seq, ts)
             };
+            let named = !by.is_empty() || !agent.is_empty();
             ensure_peer(&shared, &contact.id).send(PeerCmd::Push).ok();
             shared.notifier.notify("msg/sent", msg);
             let online = shared.is_connected(&contact.id);
@@ -982,7 +1014,7 @@ impl Daemon {
                     reply(Ok(json!({
                         "transfer-id": transfer_id,
                         "name": name,
-                        "status": if online { "sending" } else { "waiting" },
+                        "status": if online && (!named || shared.knows_agents(&contact.id)) { "sending" } else { "waiting" },
                     })));
                     crate::blob::spawn_transfer(shared, row);
                 }
@@ -1086,16 +1118,11 @@ impl Daemon {
         let live: Vec<agents::Live> = shared.agents.lock().unwrap().values().cloned().collect();
         let store = shared.store.lock().unwrap();
         let (queued, transfers) = (store.queued(), store.transfers());
-        let last = |view: &View, c: Option<&Contact>| {
+        let last = |view: &View| {
             store.last_entry(&shared.my_master, view).map(|e| {
                 let mine = e.author == shared.my_master;
-                // An agent's last word may have gone to anyone.
-                let c = c.map(|c| c.id.clone()).or_else(|| {
-                    store.contact_by_master(if mine { &e.recipient } else { &e.author }).map(|c| c.id)
-                });
-                let c = c.and_then(|id| store.contact(&id));
-                let msg = agents::message(shared, &store, c.as_ref().map_or(&shared.my_id, |c| &c.id), &e);
-                let waits = mine && c.is_some_and(|c| {
+                let msg = agents::message(shared, &store, &e);
+                let waits = mine && store.contact_by_master(&e.recipient).is_some_and(|c| {
                     undelivered(&c, &queued, &transfers).contains(&e.seq) || failure(&c, &transfers, e.seq).is_some()
                 });
                 json!({"body": msg["body"], "kind": e.kind, "ts": e.ts, "mine": mine && e.by.is_empty(),
@@ -1107,6 +1134,8 @@ impl Daemon {
         for c in &store.contacts() {
             let (theirs, waiting) = (agents::theirs(&store, &c.id), undelivered(c, &queued, &transfers));
             let connected = shared.is_connected(&c.id);
+            // Null for those from before this was kept.
+            let added: Option<f64> = store.meta_get(&format!("added:{}", c.id)).and_then(|t| t.parse().ok());
             let person = agents::Theirs { online: true, ..Default::default() };
             for a in std::iter::once(&person).chain(&theirs) {
                 let id = address(&c.id, &a.name);
@@ -1116,7 +1145,7 @@ impl Daemon {
                 let mut row = json!({"id": id, "name": address(&c.name, &a.name), "online": connected && a.online,
                                      "kind": if a.name.is_empty() { "person" } else { "agent" },
                                      "undelivered": waits.count(), "turned-away": turned_away.contains(&c.id),
-                                     "outdated": connected && !shared.knows_agents(&c.id)});
+                                     "outdated": connected && !shared.knows_agents(&c.id), "added": added});
                 if !a.name.is_empty() {
                     row["about"] = json!(a.about);
                     row["program"] = json!(a.program);
@@ -1125,7 +1154,7 @@ impl Daemon {
                     let view = View::Talk { ours: "", peer: c.master_pub, theirs: &a.name };
                     row["path"] = json!(shared.live_connection(&c.id).map(|conn| net::path_kind(&conn)));
                     row["unread"] = json!(store.unread(&shared.my_master, &id, &c.master_pub, &a.name));
-                    row["last"] = json!(last(&view, Some(c)));
+                    row["last"] = json!(last(&view));
                     row["files"] = json!(store.meta_get(&format!("filepol:{}", c.id)).unwrap_or_else(|| "default".into()));
                 }
                 rows.push(row);
@@ -1147,7 +1176,7 @@ impl Daemon {
                 row["sent"] = json!(sent);
                 row["received"] = json!(received);
                 row["unread"] = json!(store.unread(&shared.my_master, &id, &shared.my_master, &a.name));
-                row["last"] = json!(last(&View::Agent(&a.name), None));
+                row["last"] = json!(last(&View::Agent(&a.name)));
             }
             rows.push(row);
         }

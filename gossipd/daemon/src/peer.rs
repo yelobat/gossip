@@ -161,9 +161,7 @@ async fn run(shared: Arc<Shared>, contact_id: String, mut rx: mpsc::UnboundedRec
 
                     Some(DialOutcome::Tor) => {
                         attempts = 0;
-                        if has_messages(&shared, &contact_id)
-                            || crate::blob::pending_transfer_to(&shared, &contact_id)
-                        {
+                        if has_work(&shared, &contact_id) {
                             let delay = shared.backoff.delay_seconds(0, jitter_roll());
                             next_dial = Some(Instant::now() + Duration::from_secs_f64(delay));
                         }
@@ -253,8 +251,18 @@ fn is_unknown_peer(conn: &Connection) -> bool {
     matches!(conn.close_reason(), Some(ConnectionError::ApplicationClosed(c)) if &c.reason[..] == net::UNKNOWN_PEER)
 }
 
-fn has_messages(shared: &Arc<Shared>, contact_id: &str) -> bool {
-    !queued_rows(shared, contact_id).1.is_empty()
+/// Whether anything waits for them that they can take: see `sync::outgoing`.
+fn has_work(shared: &Arc<Shared>, contact_id: &str) -> bool {
+    let knows_agents = shared.knows_agents(contact_id);
+    let store = shared.store.lock().unwrap();
+    let Some(c) = store.contact(contact_id) else { return false };
+    let mut waiting: Vec<u64> = store.queued_for(&c.master_pub).iter().map(|q| q.seq).collect();
+    let files = store.transfers().into_iter().filter(|t| t.contact_id == contact_id && crate::blob::unfinished(t));
+    waiting.extend(files.map(|t| t.seq));
+    waiting.iter().any(|seq| {
+        let labels = store.labels(&shared.my_master, &c.master_pub, *seq).unwrap_or_default();
+        knows_agents || labels == Default::default()
+    })
 }
 
 fn queued_rows(shared: &Arc<Shared>, contact_id: &str) -> ((String, [u8; 32]), Vec<u64>) {

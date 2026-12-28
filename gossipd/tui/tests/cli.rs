@@ -105,18 +105,13 @@ fn a_signal_leaves_the_terminal_as_it_was() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Closing the window is quitting: gossipd may end, unless others need it.
+/// A daemon that says yes to everything, and what it is asked.
 #[cfg(unix)]
-#[test]
-fn closing_the_window_tells_the_daemon() {
+fn agreeable_daemon(dir: &std::path::Path) -> std::sync::mpsc::Receiver<String> {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::fd::{FromRawFd, OwnedFd};
-    let dir = std::env::temp_dir().join(format!("gossip-window-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std::fs::write(dir.join("gossip.port"), format!("{}\ntoken\n", listener.local_addr().unwrap().port())).unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    // Says yes to everything.
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let (mut out, tx) = (stream.unwrap(), tx.clone());
@@ -144,20 +139,36 @@ fn closing_the_window_tells_the_daemon() {
             });
         }
     });
-    let (mut master, mut slave) = (0, 0);
-    let size = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
-    assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size) }, 0);
-    let (_screen, tty) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    let end = || Stdio::from(tty.try_clone().unwrap());
-    let mut app = Command::new(env!("CARGO_BIN_EXE_gossip"))
-        .arg("--data-dir").arg(&dir).args(["--daemon", "/nonexistent/gossipd"])
-        .env("TERM", "xterm-256color").stdin(end()).stdout(end()).stderr(end()).spawn().unwrap();
-    let heard = |what: &str| {
-        while !rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("no {what}")).contains(what) {}
-    };
-    heard("contact/list");
-    unsafe { libc::kill(app.id() as i32, libc::SIGHUP) };
-    heard("\"if-last\":true");
-    app.wait().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    rx
+}
+
+/// Closing the window or Ctrl+C is quitting: gossipd may end, unless others
+/// need it. It doesn't get those signals itself.
+#[cfg(unix)]
+#[test]
+fn closing_the_window_tells_the_daemon() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    for (how, signal) in [("--still", libc::SIGHUP), ("--plain", libc::SIGHUP), ("--plain", libc::SIGINT)] {
+        let dir = std::env::temp_dir().join(format!("gossip-window-{}-{how}-{signal}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let asked = agreeable_daemon(&dir);
+        let (mut master, mut slave) = (0, 0);
+        let size = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+        assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size) }, 0);
+        let (_screen, tty) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let end = || Stdio::from(tty.try_clone().unwrap());
+        let mut app = Command::new(env!("CARGO_BIN_EXE_gossip"))
+            .arg("--data-dir").arg(&dir).args(["--daemon", "/nonexistent/gossipd", how])
+            .env("TERM", "xterm-256color").stdin(end()).stdout(end()).stderr(end()).spawn().unwrap();
+        let heard = |what: &str| {
+            let wait = std::time::Duration::from_secs(10);
+            while !asked.recv_timeout(wait).unwrap_or_else(|_| panic!("{how} {signal}: no {what}")).contains(what) {}
+        };
+        heard("\"init\"");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        unsafe { libc::kill(app.id() as i32, signal) };
+        heard("\"if-last\":true");
+        app.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

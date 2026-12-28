@@ -533,6 +533,18 @@ impl Store {
             .ok()
     }
 
+    /// The agents of `them` that anything was said by or to.
+    pub fn agents_of(&self, me: &[u8; 32], them: &[u8; 32]) -> Vec<String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT by_agent FROM log WHERE author=?2 AND recipient=?1 AND by_agent<>''
+                 UNION SELECT for_agent FROM log WHERE author=?1 AND recipient=?2 AND for_agent<>''",
+            )
+            .expect("agents query");
+        stmt.query_map(params![me, them], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Its messages stay; those to it are the person's from now on.
     pub fn agent_remove(&self, name: &str) -> bool {
         self.conn.execute("DELETE FROM agents WHERE name=?1", [name]).unwrap_or(0) > 0

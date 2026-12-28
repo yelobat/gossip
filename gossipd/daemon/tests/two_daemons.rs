@@ -1902,6 +1902,102 @@ fn agents_share_the_persons_account() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// What was said stays to be seen, whoever is gone or forgotten since.
+#[test]
+fn conversations_outlive_agents_and_contacts() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("outlive", &[]);
+    let a_id = a.node_id();
+    a.request("identity/setName", json!({"name": "Ann"}));
+    let mut claude = Daemon::agent(&base.join("a"), "claude", json!({}));
+    let mut rev = Daemon::agent(&base.join("b"), "rev", json!({}));
+    let (claude_id, rev_id) = (format!("{a_id}/claude"), format!("{b_id}/rev"));
+    rev.request("msg/send", json!({"to": a_id, "body": "done, look at it"}));
+    a.hears("done, look at it");
+
+    // Their person forgets the agent; we haven't read what it wrote.
+    drop(rev);
+    b.wait_row(&rev_id, |r| r["online"] == false);
+    b.request("contact/remove", json!({"id": rev_id}));
+    // More agents than we are told of: those that are there come first.
+    for i in 0..66 {
+        drop(Daemon::agent(&base.join("b"), &format!("old{i:02}"), json!({})));
+    }
+    let mut last = Daemon::agent(&base.join("b"), "z", json!({}));
+    a.wait_row(&format!("{b_id}/z"), |r| r["online"] == true);
+    let row = a.wait_row(&rev_id, |_| true);
+    assert_eq!((&row["unread"], &row["online"], &row["name"]), (&json!(1), &json!(false), &json!("b/rev")));
+    assert_eq!(history_bodies(&mut a, &rev_id), ["done, look at it"]);
+
+    // What an agent said and heard stays under the right names.
+    for n in 0..3 {
+        last.request("msg/send", json!({"to": claude_id, "body": format!("pay me {n}")}));
+        claude.hears(&format!("pay me {n}"));
+    }
+    claude.request("msg/send", json!({"to": a_id, "body": "somebody wants money"}));
+    last.request("msg/send", json!({"to": claude_id, "body": "now"}));
+    a.hears("now");
+    a.request("contact/remove", json!({"id": b_id}));
+    let said = a.request("msg/history", json!({"peer-id": claude_id, "limit": 4}));
+    assert_eq!(said.as_array().unwrap().len(), 4, "as many as were asked for: {said}");
+    let by = &a.wait_row(&claude_id, |_| true)["last"];
+    for m in [by, &said[3], &said[0]] {
+        assert_eq!(m["from"], json!(format!("{b_id}/z")), "{m}");
+        let name = m["from-name"].as_str().unwrap();
+        assert!(name.starts_with("gsp1-") && name.ends_with("/z") && name.len() < 20, "{m}");
+    }
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Settings mean what they say, also where agents are involved.
+#[test]
+fn settings_with_agents_around() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("agentset", &[]);
+    let a_id = a.node_id();
+    let mut claude = Daemon::agent(&base.join("a"), "claude", json!({}));
+    let rev = Daemon::agent(&base.join("b"), "rev", json!({}));
+    let rev_id = format!("{b_id}/rev");
+    let row = a.wait_row(&rev_id, |r| r["online"] == true);
+    let added = row["added"].as_f64().unwrap();
+
+    // Files are allowed per person, whichever of their agents is named.
+    a.request("config/setContactFilePolicy", json!({"id": rev_id, "policy": "reject"}));
+    for id in [&b_id, &rev_id] {
+        assert_eq!(a.wait_row(id, |_| true)["files"], "reject");
+    }
+
+    // An agent can't rename the person's contact.
+    let ticket = b.request("contact/makeTicket", json!({}))["ticket"].clone();
+    let again = claude.request("contact/addTicket", json!({"ticket": ticket, "name": "boss"}));
+    assert_eq!(again["name"], "b");
+    let row = a.wait_row(&b_id, |_| true);
+    assert_eq!((&row["name"], row["added"].as_f64()), (&json!("b"), Some(added)), "nor is it new");
+    a.request("contact/remove", json!({"id": b_id}));
+    a.request("contact/addTicket", json!({"ticket": ticket, "name": "b"}));
+    assert!(a.wait_row(&b_id, |_| true)["added"].as_f64().unwrap() > added);
+
+    // Only looking something up doesn't make an agent.
+    let look = Daemon::agent(&base.join("a"), "passer-by", json!({"unlisted": true}));
+    let passer_by = json!(format!("{a_id}/passer-by"));
+    assert!(a.request("contact/list", json!({})).as_array().unwrap().iter().all(|r| r["id"] != passer_by));
+    drop(look);
+
+    // Another way to reach the network has to wait, and says so.
+    let relay = json!({"allow-relays": true, "relay-urls": ["https://relay.example"]});
+    let init = |transport: &Value| json!({"data-dir": base.join("a"), "transport": transport});
+    let reply = a.request("init", init(&relay));
+    assert!(reply["warning"].as_str().unwrap().contains("agent"), "{reply}");
+    let db = rusqlite::Connection::open(base.join("a/gossip.db")).unwrap();
+    let kept: String = db.query_row("SELECT value FROM meta WHERE key='transport'", [], |r| r.get(0)).unwrap();
+    assert!(kept.contains("relay.example"), "for the next start: {kept}");
+    assert!(a.request("init", init(&json!({})))["warning"].is_null(), "as it is now");
+    drop((claude, rev));
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Quitting the app mustn't cut off agents that are using the account.
 #[test]
 fn quitting_leaves_agents_at_work() {

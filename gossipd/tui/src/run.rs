@@ -7,7 +7,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gossip_client::serde_json::json;
+use gossip_client::serde_json::{json, Value};
 use gossip_client::{Client, Notification};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::{execute, terminal::SetTitle};
@@ -32,7 +32,12 @@ pub fn run(args: Args) -> Result<(), String> {
     let (tx, rx) = channel();
     // Before anything is drawn.
     #[cfg(unix)]
-    heed_signals(tx.clone());
+    {
+        let tx = tx.clone();
+        heed_signals(move || {
+            tx.send(Msg::End).ok();
+        });
+    }
     let terminal = ratatui::try_init().map_err(|e| format!("cannot draw on this terminal: {e}"))?;
     // Of any thread: the rest would go on drawing over the message.
     let report = std::panic::take_hook();
@@ -55,12 +60,12 @@ fn restore() {
 
 /// End properly when asked to, or when the terminal is closed.
 #[cfg(unix)]
-fn heed_signals(tx: Sender<Msg>) {
+pub fn heed_signals(end: impl FnOnce() + Send + 'static) {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT]) else { return };
     std::thread::spawn(move || {
         let signal = signals.forever().next().unwrap_or(SIGTERM);
-        tx.send(Msg::End).ok();
+        end();
         // Should the terminal be stuck, so that nothing can be drawn.
         std::thread::sleep(Duration::from_secs(3));
         std::process::exit(128 + signal);
@@ -172,7 +177,7 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
 }
 
 /// The daemon stops too, unless an agent or another app uses it.
-fn leave(client: Option<Arc<Client>>) {
+pub fn leave(client: Option<Arc<Client>>) {
     if let Some(client) = client {
         client.request_timeout("shutdown", json!({"if-last": true}), Duration::from_secs(2)).ok();
     }
@@ -257,10 +262,14 @@ fn stay_linked(args: Args, tx: Sender<Msg>) {
     let mut wait = Duration::from_millis(500);
     loop {
         match reach(&args) {
-            Ok((client, notes, id)) => {
+            Ok((client, notes, init)) => {
                 wait = Duration::from_millis(500);
+                let id = init["node-id"].as_str().unwrap_or("?").to_string();
                 if tx.send(Msg::Up(Arc::new(client), id)).is_err() {
                     return;
+                }
+                if let Some(warning) = init["warning"].as_str() {
+                    tx.send(Msg::App(Event::Note("log".into(), json!({"message": warning})))).ok();
                 }
                 for n in notes {
                     tx.send(Msg::App(Event::Note(n.method, text::clean_value(n.params)))).ok();
@@ -280,7 +289,8 @@ fn stay_linked(args: Args, tx: Sender<Msg>) {
     }
 }
 
-fn reach(args: &Args) -> Result<(Client, Receiver<Notification>, String), String> {
+/// A connection, its news, and what `init` answered.
+fn reach(args: &Args) -> Result<(Client, Receiver<Notification>, Value), String> {
     let log = format!("{}/gossipd.log", args.data_dir);
     std::fs::create_dir_all(&args.data_dir).ok();
     let sink = || std::fs::File::create(&log).map_or_else(|_| Stdio::null(), Stdio::from);
@@ -290,8 +300,7 @@ fn reach(args: &Args) -> Result<(Client, Receiver<Notification>, String), String
         format!("cannot reach or start the background service {}: {e}{why}", args.daemon_cmd[0])
     })?;
     let init = client.request("init", args.init_params())?;
-    let id = init["node-id"].as_str().unwrap_or("?").to_string();
-    Ok((client, notes, id))
+    Ok((client, notes, init))
 }
 
 /// Put `what` on the clipboard. `None` if only the terminal was asked, which

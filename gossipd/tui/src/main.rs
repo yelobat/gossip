@@ -147,7 +147,17 @@ fn main() {
 
     let (client, notifications) = Client::connect_or_spawn(&args.control_file(), &args.daemon_cmd)
         .unwrap_or_else(|e| fail(&format!("cannot reach or start daemon {:?}: {e}", args.daemon_cmd[0])));
+    let client = std::sync::Arc::new(client);
+    #[cfg(unix)]
+    {
+        let client = client.clone();
+        run::heed_signals(move || {
+            run::leave(Some(client));
+            std::process::exit(1);
+        });
+    }
     let init = client.request("init", args.init_params()).unwrap_or_else(|e| fail(&e));
+    init["warning"].as_str().inspect(|w| eprintln!("gossip: {w}"));
     let node_id = init["node-id"].as_str().unwrap_or("?").to_string();
     plain::run(client, notifications, node_id, args.data_dir);
 }

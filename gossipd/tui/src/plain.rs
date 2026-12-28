@@ -109,7 +109,7 @@ commands:
   <text>             send a chat message to current contact";
 
 /// The daemon, with whatever contacts wrote made safe to print.
-struct Safe(Client);
+struct Safe(std::sync::Arc<Client>);
 
 impl Safe {
     fn request(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -117,7 +117,7 @@ impl Safe {
     }
 }
 
-pub fn run(client: Client, notifications: std::sync::mpsc::Receiver<Notification>, node_id: String, data_dir: String) {
+pub fn run(client: std::sync::Arc<Client>, notifications: std::sync::mpsc::Receiver<Notification>, node_id: String, data_dir: String) {
     let client = Safe(client);
     println!("gossip: up as {node_id}");
     println!("data-dir: {data_dir}");
@@ -240,7 +240,7 @@ pub fn run(client: Client, notifications: std::sync::mpsc::Receiver<Notification
         prompt(&target);
     }
 
-    client.request("shutdown", json!({"if-last": true})).ok();
+    crate::run::leave(Some(client.0));
 }
 
 fn print_transfers(list: &serde_json::Value) {
@@ -297,7 +297,8 @@ fn set_contact_policy(client: &Safe, name: &str, policy: &str) {
     match resolve_contact(client, name) {
         Ok((id, nm)) => {
             match client.request("config/setContactFilePolicy", json!({"id": id, "policy": policy})) {
-                Ok(_) => println!("files from {nm}: {policy}"),
+                // It is for them and their agents.
+                Ok(_) => println!("files from {}: {policy}", nm.split('/').next().unwrap_or(&nm)),
                 Err(e) => warn(&e),
             }
         }
@@ -311,15 +312,21 @@ fn resolve_contact(client: &Safe, who: &str) -> Result<(String, String), String>
 
 /// The one contact `who` names, by name or by (the start of) their id.
 pub fn pick_contact(list: &Value, who: &str) -> Result<(String, String), String> {
-    let who_l = who.to_lowercase();
-    let hits: Vec<(String, String)> = list
+    let all: Vec<(String, String)> = list
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|c| Some((c["id"].as_str()?.to_string(), c["name"].as_str()?.to_string())))
-        // Every id starts with "gsp1-", so that much names nobody.
-        .filter(|(id, name)| name.eq_ignore_ascii_case(who) || (who.len() > 5 && id.starts_with(&who_l)))
         .collect();
+    if let Some(one) = all.iter().find(|(id, _)| id == who) {
+        return Ok(one.clone());
+    }
+    // Every id starts with "gsp1-", so that much names nobody. The start of a
+    // person's id doesn't mean their agents.
+    let start = |id: &str| {
+        who.len() > 5 && id.contains('/') == who.contains('/') && id.to_lowercase().starts_with(&who.to_lowercase())
+    };
+    let hits: Vec<_> = all.into_iter().filter(|(id, name)| name.eq_ignore_ascii_case(who) || start(id)).collect();
     match hits.as_slice() {
         [one] => Ok(one.clone()),
         [] if who.is_empty() => Err("which contact? give a name or an id".into()),
@@ -489,6 +496,15 @@ mod tests {
         assert_eq!(id("bob").unwrap(), "gsp1-abc1");
         assert_eq!(id("gsp1-xyz3").unwrap(), "gsp1-xyz3");
         assert_eq!(id("gsp1-abd").unwrap(), "gsp1-abd2");
+        // Someone with agents, whose ids start with the same.
+        let list = json!([{"id": "gsp1-abc1", "name": "bob"}, {"id": "gsp1-abc1/rev", "name": "bob/rev"},
+                          {"id": "gsp1-abc1/Rev2", "name": "bob/Rev2"}, {"id": "gsp1-abc1/rev2", "name": "bob/rev2"}]);
+        let pick = |who: &str| pick_contact(&list, who).map(|c| c.0);
+        for (who, id) in [("gsp1-abc1", "gsp1-abc1"), ("gsp1-ab", "gsp1-abc1"), ("gsp1-abc1/rev", "gsp1-abc1/rev"),
+                          ("gsp1-abc1/Rev2", "gsp1-abc1/Rev2"), ("Bob/Rev", "gsp1-abc1/rev"), ("Bob", "gsp1-abc1")] {
+            assert_eq!(pick(who).unwrap(), id, "{who}");
+        }
+        assert!(pick("gsp1-abc1/r").is_err());
         for unclear in ["", "g", "gsp1-ab", "eve", "carol"] {
             assert!(id(unclear).is_err(), "{unclear:?} picked {:?}", id(unclear));
         }

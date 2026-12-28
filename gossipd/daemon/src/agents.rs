@@ -63,6 +63,9 @@ pub struct Theirs {
 /// Most agents we remember of one contact, and the longest thing they may say
 /// about one: contacts choose both.
 const MOST_AGENTS: usize = 64;
+/// Those who wrote to us are remembered beyond that, or nobody would see what
+/// they wrote. Each costs its person a message.
+const MOST_WRITERS: usize = 1000;
 const MOST_CHARS: usize = 200;
 
 fn short(s: &str) -> String {
@@ -167,10 +170,14 @@ pub fn ours(shared: &Shared) -> Vec<Theirs> {
         let info: About = serde_json::from_str(&a.info).unwrap_or_default();
         Theirs { online: online.contains(&a.name), name: a.name, about: info.about, program: info.program }
     });
-    rows.take(MOST_AGENTS).collect()
+    let mut rows: Vec<Theirs> = rows.collect();
+    rows.sort_by_key(|a| !a.online);
+    rows.truncate(MOST_AGENTS);
+    rows
 }
 
-/// `peer` told us which agents they have.
+/// `peer` told us which agents they have. Others we have talked to are gone,
+/// but what was said is not.
 pub fn told(shared: &Shared, peer: &PeerInfo, list: Vec<Theirs>) {
     let mut list: Vec<Theirs> = list
         .into_iter()
@@ -178,6 +185,16 @@ pub fn told(shared: &Shared, peer: &PeerInfo, list: Vec<Theirs>) {
         .take(MOST_AGENTS)
         .map(|a| Theirs { about: short(&a.about), program: short(&a.program), ..a })
         .collect();
+    let (known, talked) = {
+        let store = shared.store.lock().unwrap();
+        (theirs(&store, &peer.id), store.agents_of(&shared.my_master, &peer.master))
+    };
+    for name in talked.into_iter().take(MOST_WRITERS) {
+        if !list.iter().any(|a| a.name == name) {
+            let was = known.iter().find(|a| a.name == name).cloned().unwrap_or_default();
+            list.push(Theirs { name, online: false, ..was });
+        }
+    }
     list.sort_by(|a, b| a.name.cmp(&b.name));
     list.dedup_by(|a, b| a.name == b.name);
     remember(shared, &peer.id, &list);
@@ -186,7 +203,7 @@ pub fn told(shared: &Shared, peer: &PeerInfo, list: Vec<Theirs>) {
 /// `agent` of `peer` wrote to us, so it exists.
 pub fn met(shared: &Shared, peer: &PeerInfo, agent: &str) {
     let mut list = theirs(&shared.store.lock().unwrap(), &peer.id);
-    if agent.is_empty() || list.len() >= MOST_AGENTS || list.iter().any(|a| a.name == agent) {
+    if agent.is_empty() || list.len() >= MOST_WRITERS || list.iter().any(|a| a.name == agent) {
         return;
     }
     list.push(Theirs { name: agent.to_string(), online: true, ..Default::default() });
@@ -235,15 +252,19 @@ pub fn name_of(shared: &Shared, store: &Store, address: &str) -> String {
     if account == shared.my_id {
         return if agent.is_empty() { store.meta_get("display_name").unwrap_or_default() } else { agent.to_string() };
     }
-    let person = store.contact(account).map(|c| c.name).unwrap_or_default();
+    // Removed since: enough of the id to tell them apart.
+    let person = store.contact(account).map_or_else(|| account.chars().take(12).collect::<String>() + "\u{2026}", |c| c.name);
     self::address(&person, agent)
 }
 
 /// A message as every client gets it. `key` is unique, unlike `id`, which
 /// only is so between two accounts in one direction.
-pub fn message(shared: &Shared, store: &Store, contact_id: &str, e: &LogEntry) -> Value {
+pub fn message(shared: &Shared, store: &Store, e: &LogEntry) -> Value {
     let mine = e.author == shared.my_master;
-    let (from, to) = parties(shared, store, contact_id, mine, &e.by, &e.to);
+    // Not looked up: they may have been removed since.
+    let other = ed25519_dalek::VerifyingKey::from_bytes(if mine { &e.recipient } else { &e.author });
+    let other = other.map(|key| gossipd_core::identity::node_id(&key)).unwrap_or_default();
+    let (from, to) = parties(shared, store, &other, mine, &e.by, &e.to);
     json!({
         "id": msg_id(e.seq),
         "key": format!("{}>{}:{}", split(&from).0, split(&to).0, e.seq),

@@ -718,6 +718,23 @@ fn messages_with_the_same_number_are_all_shown() {
     d.sees("two");
 }
 
+/// A contact with an older gossip gets what people write, but not agents.
+#[test]
+fn what_waits_for_an_update_says_so() {
+    let mut list = with_agents();
+    list[0]["outdated"] = json!(true);
+    let mut d = Desk::new(list);
+    let mut held = said("a1", "me/claude", "sam", "hello sam");
+    held["delivered"] = json!(false);
+    d.answer("msg/history", json!([held]));
+    d.sees("hello sam  ”“ waits until sam updates gossip");
+    d.enter("/to sam");
+    held = said("a2", "me", "sam", "from me");
+    held["delivered"] = json!(false);
+    d.answer("msg/history", json!([held]));
+    d.sees("sending");
+}
+
 #[test]
 fn what_an_agent_waits_for_is_shown() {
     let mut d = Desk::new(with_agents());

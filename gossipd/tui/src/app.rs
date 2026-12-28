@@ -102,6 +102,8 @@ pub struct Person {
     pub unread: u64,
     pub undelivered: u64,
     pub turned_away: bool,
+    /// Their gossip is too old for what agents write or get.
+    pub outdated: bool,
     pub files: String,
     /// `None` for a person.
     pub agent: Option<Agent>,
@@ -187,7 +189,7 @@ pub struct Offer {
 
 pub struct Transfer {
     pub id: String,
-    to: String,
+    pub to: String,
     /// The agent of ours that sends it, if any.
     pub by: String,
     pub to_name: String,
@@ -1358,6 +1360,7 @@ impl App {
                 path: c["path"].as_str().map(str::to_string),
                 undelivered: c["undelivered"].as_u64().unwrap_or(0),
                 turned_away: c["turned-away"] == true,
+                outdated: c["outdated"] == true,
                 files: s(c, "files"),
                 own: c["mine"] == true,
                 agent: (c["kind"] == "agent").then(|| Agent {

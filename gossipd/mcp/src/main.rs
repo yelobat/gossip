@@ -42,14 +42,16 @@ const IDLE_EXIT_MS: &str = "1500";
 /// start stops by itself once nothing is attached (GOSSIPD_IDLE_EXIT_MS), so no
 /// session ever has to decide whether it may stop a daemon others use.
 fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>, String), String> {
-    let dir = cfg.agent_dir();
+    // Asked for a ticket, it is only a way in, and not an agent at work.
+    let unlisted = cfg.command == Command::PrintTicket;
+    let dir = if unlisted { cfg.data_dir.clone().into() } else { cfg.agent_dir() };
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let control = format!("{}/gossip.port", cfg.data_dir);
     let inherit = std::process::Stdio::inherit;
     let (client, notes) = Client::connect_or_spawn_logging(&control, &cfg.daemon_cmd, Some(&cfg.name), inherit)
         .map_err(|e| format!("cannot reach or start daemon {:?}: {e}", cfg.daemon_cmd[0]))?;
     let folder = std::env::current_dir().unwrap_or_default();
-    let mut params = json!({"data-dir": cfg.data_dir, "folder": folder.to_string_lossy()});
+    let mut params = json!({"data-dir": cfg.data_dir, "folder": folder.to_string_lossy(), "unlisted": unlisted});
     if !cfg.about.is_empty() {
         params["about"] = json!(cfg.about);
     }
@@ -115,8 +117,13 @@ fn push_channel(out: &Out, e: &Entry) {
     let id = e.msg_id.clone().unwrap_or_default();
     let trusted = if e.trusted { "true" } else { "false" };
     if let Some(kind) = &e.kind {
-        // From gossip itself (a failed transfer, trust ending), not a contact.
-        out.channel(&e.text, &[("from", &e.from), ("kind", kind)]);
+        // From gossip itself (a failed transfer, trust ending), or about what
+        // a contact wants.
+        let mut meta = vec![("from", e.from.as_str()), ("kind", kind)];
+        if !e.from_id.is_empty() {
+            meta.extend([("from_id", e.from_id.as_str()), ("trusted", trusted)]);
+        }
+        out.channel(&e.text, &meta);
     } else if e.files.is_empty() {
         out.channel(
             &e.text,
@@ -196,21 +203,6 @@ impl TrustWatch {
         out
     }
 
-    /// End the trust in contacts who were removed, wherever that was done.
-    fn drop_removed(&self, ctx: &Ctx) {
-        let grants = self.file.load();
-        if grants.is_empty() {
-            return;
-        }
-        let Ok(list) = ctx.client.request("contact/list", json!({})) else { return };
-        let Some(rows) = list.as_array() else { return };
-        for id in grants.keys() {
-            let account = id.split('/').next().unwrap_or_default();
-            if !rows.iter().any(|c| c["id"] == account) {
-                self.file.revoke(id).ok();
-            }
-        }
-    }
 
     /// Tell the session and the contact about every grant that ended.
     fn announce(&self, ctx: &Ctx, out: &Out) {
@@ -219,6 +211,24 @@ impl TrustWatch {
             note(ctx, out, "trust_ended", format!("trust for {name} ended: {why}"));
             let body = format!("Your trust with {} ended ({why}).", self.agent);
             ctx.client.request("msg/send", json!({"to": id, "kind": "chat", "body": body})).ok();
+        }
+    }
+}
+
+/// End the trust in contacts who were removed, wherever that was done, and
+/// also if they have been added again since.
+fn drop_removed(file: &trust::TrustFile, client: &Client) {
+    let grants = file.load();
+    if grants.is_empty() {
+        return;
+    }
+    let Ok(list) = client.request("contact/list", json!({})) else { return };
+    let Some(rows) = list.as_array() else { return };
+    for (id, grant) in grants {
+        let account = id.split('/').next().unwrap_or_default();
+        let contact = rows.iter().find(|c| c["id"] == account);
+        if contact.is_none_or(|c| c["added"].as_f64().is_some_and(|added| added > grant.since)) {
+            file.revoke(&id).ok();
         }
     }
 }
@@ -322,8 +332,21 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                 ctx.inbox.push(e);
             }
             "file/incoming" if to_us => {
-                let text = format!("{from} wants to send you {}; your local user has to accept it in gossip first", s("name"));
-                note(&ctx, &out, "file_offered", text);
+                // The name is theirs to choose, up to line breaks.
+                let name: String = trust::printable(&s("name")).chars().take(200).collect();
+                let e = Entry {
+                    msg_id: None,
+                    from,
+                    from_id,
+                    text: format!("wants to send you {name:?}; your local user has to accept it in gossip first"),
+                    ts: now(),
+                    files: vec![],
+                    pushed: true,
+                    trusted: false,
+                    kind: Some("file_offered".into()),
+                };
+                push_channel(&out, &e);
+                ctx.inbox.push(e);
             }
             "file/received" if to_us => {
                 let files: Vec<String> = p["paths"]
@@ -454,6 +477,8 @@ fn trust_cmd(cfg: &Config, client: Option<&Client>, query: &str, secs: Option<f6
         return apply_trust(cfg, query, &label, secs);
     };
     let c = find_contact(client, query);
+    // Trusted anew after they were removed, it starts now.
+    drop_removed(&trust::TrustFile::new(&cfg.agent_dir()), client);
     apply_trust(cfg, &c.id, &c.name, secs);
 }
 
@@ -464,11 +489,13 @@ fn remove_cmd(cfg: &Config, client: Option<&Client>, query: &str) {
         fatal(&format!("gossip isn't running; start it, then remove {query}"));
     };
     let c = find_contact(client, query);
-    // First, so whatever happens next they aren't trusted any more.
-    let trust = trust::TrustFile::new(&cfg.agent_dir());
+    // First, so whatever happens next no agent trusts them any more.
     let theirs = format!("{}/", c.id);
-    for id in trust.load().into_keys().filter(|id| *id == c.id || id.starts_with(&theirs)) {
-        trust.revoke(&id).unwrap_or_else(|e| fatal(&e));
+    let agents = std::fs::read_dir(cfg.agent_dir().with_file_name("")).into_iter().flatten().flatten();
+    for trust in agents.map(|agent| trust::TrustFile::new(&agent.path())) {
+        for id in trust.load().into_keys().filter(|id| *id == c.id || id.starts_with(&theirs)) {
+            trust.revoke(&id).unwrap_or_else(|e| fatal(&e));
+        }
     }
     client.request("contact/remove", json!({"id": c.id})).unwrap_or_else(|e| fatal(&e));
     println!("removed {} ({})", trust::printable(&c.name), c.id);
@@ -556,7 +583,7 @@ fn main() {
     let seen = Arc::new(Seen::load(cfg.agent_dir().join("seen.json")));
     // Before the pump starts, so its duplicate check covers the backlog.
     let watch = Arc::new(TrustWatch::new(&cfg, &owner));
-    watch.drop_removed(&ctx);
+    drop_removed(&watch.file, &ctx.client);
     let backlog = catch_up(&ctx, &seen, &watch);
     for e in &backlog {
         // Not pushed yet: that waits for the client's `initialized`.
@@ -576,7 +603,7 @@ fn main() {
         let (ctx, watch, out) = (ctx.clone(), watch.clone(), out.clone());
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(every));
-            watch.drop_removed(&ctx);
+            drop_removed(&watch.file, &ctx.client);
             watch.announce(&ctx, &out);
         });
     }

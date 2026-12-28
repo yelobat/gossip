@@ -392,7 +392,7 @@ pub fn pending_transfer_to(shared: &Shared, contact_id: &str) -> bool {
         .any(|t| t.contact_id == contact_id && unfinished(t))
 }
 
-fn unfinished(t: &TransferRow) -> bool {
+pub fn unfinished(t: &TransferRow) -> bool {
     t.state == "waiting" || t.state == "sending"
 }
 

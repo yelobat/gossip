@@ -566,7 +566,7 @@ async fn receive_entries<R: AsyncBufReadExt + Unpin>(
                         crate::blob::on_declined(shared, peer, &entry.body);
                         continue;
                     }
-                    let msg = crate::agents::message(shared, &shared.store.lock().unwrap(), &peer.id, &entry);
+                    let msg = crate::agents::message(shared, &shared.store.lock().unwrap(), &entry);
                     shared.notifier.notify("msg/received", msg);
                 }
             }

@@ -262,7 +262,8 @@ your agents and other apps use the same one."
                                        :max-attempts gossip-dial-backoff-max-attempts)))))
       (setq gossip--node-id (plist-get reply :node-id))
       (gossip-ui--started)
-      (message "gossip: up as %s" gossip--node-id))))
+      (message "gossip: up as %s%s" gossip--node-id
+               (if-let* ((warning (plist-get reply :warning))) (concat ".  " warning) "")))))
 
 (defun gossip-daemon-stop ()
   "Stop the gossip daemon, for your agents and other apps as well."
@@ -397,7 +398,8 @@ folder, and you see here everything it says and hears."
      (gossip-ui--refresh))
     ('contact/changed
      (gossip-ui--refresh)
-     (when-let* ((agent (plist-get params :added-by)))
+     (when-let* ((agent (plist-get params :added-by))
+                 ((not (string-empty-p agent))))
        (message "gossip: %s added %s to your contacts"
                 (gossip-ui--line agent) (gossip-ui--line (plist-get params :name)))))
     ('msg/read (gossip-ui--refresh))
