@@ -572,6 +572,19 @@ impl Store {
             .unwrap_or(0) as u64
     }
 
+    /// Who wrote to our agent `name`: accounts, and their agents.
+    pub fn writers_to(&self, me: &[u8; 32], name: &str) -> Vec<([u8; 32], String)> {
+        let sql = "SELECT DISTINCT author,by_agent FROM log WHERE for_agent=?1 AND for_agent!='' AND recipient=?2 AND kind='chat'";
+        let mut stmt = self.conn.prepare(sql).expect("writers query");
+        stmt.query_map(params![name, me], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// How many messages after `upto` our agent `name` got from `by` of `author`.
+    pub fn told_since(&self, me: &[u8; 32], name: &str, (author, by): (&[u8; 32], &str), upto: u64) -> u64 {
+        let sql = "SELECT COUNT(*) FROM log WHERE for_agent=?1 AND for_agent!='' AND recipient=?2 AND author=?3 AND by_agent=?4 AND seq>?5 AND kind='chat'";
+        self.conn.query_row(sql, params![name, me, author, by, upto as i64], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+    }
+
     /// Note that our agent `name` is here, and what it says about itself.
     pub fn agent_set(&self, name: &str, info: &str, now: f64) {
         self.conn

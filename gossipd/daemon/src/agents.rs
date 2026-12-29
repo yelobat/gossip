@@ -3,6 +3,7 @@
 //! Anyone in a conversation has an address: `gsp1-…` is the person, and
 //! `gsp1-…/claude` an agent of theirs.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +43,22 @@ pub struct Live {
     pub since: f64,
     /// `{"state": "waiting", "with": address}`, or null.
     pub doing: Value,
+    /// It is told of new messages, even when it does nothing.
+    pub listening: bool,
+}
+
+impl Live {
+    pub fn listens(&self) -> bool {
+        self.listening || !self.doing.is_null()
+    }
+}
+
+/// How far an agent of ours has read what one address wrote to it, and when
+/// it got there (0 if that was before it began to say so).
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Read {
+    pub upto: u64,
+    pub ts: f64,
 }
 
 /// What an agent says about itself. `folder` stays on this computer.
@@ -92,6 +109,41 @@ fn about(store: &Store, agent: &str) -> About {
     row.and_then(|a| serde_json::from_str(&a.info).ok()).unwrap_or_default()
 }
 
+fn reads_key(agent: &str) -> String {
+    format!("read-by:{agent}")
+}
+
+/// How far `agent` has read, by who wrote. `None` if it has never said.
+pub fn reads(store: &Store, agent: &str) -> Option<HashMap<String, Read>> {
+    serde_json::from_str(&store.meta_get(&reads_key(agent))?).ok()
+}
+
+fn has_read(store: &Store, agent: &str, said: &serde_json::Map<String, Value>) {
+    let known = reads(store, agent);
+    let ts = if known.is_some() { now_ts() } else { 0.0 };
+    let mut all = known.unwrap_or_default();
+    for (from, upto) in said {
+        let Some(upto) = upto.as_u64() else { continue };
+        if all.get(from).is_none_or(|r| r.upto < upto) {
+            all.insert(from.clone(), Read { upto, ts });
+        }
+    }
+    store.meta_set(&reads_key(agent), &serde_json::to_string(&all).unwrap_or_default());
+}
+
+/// How many messages `agent` could read and has not. `None` if it doesn't say
+/// what it reads.
+pub fn behind(shared: &Shared, store: &Store, agent: &str) -> Option<u64> {
+    let (reads, me) = (reads(store, agent)?, address(&shared.my_id, agent));
+    let new = store.writers_to(&shared.my_master, agent).into_iter().filter_map(|(author, by)| {
+        let account = if author == shared.my_master { shared.my_id.clone() } else { store.contact_by_master(&author)?.id };
+        let from = address(&account, &by);
+        let upto = reads.get(&from).map_or(0, |r| r.upto);
+        (!groups::apart(store, &shared.my_id, &me, &from)).then(|| store.told_since(&shared.my_master, agent, (&author, &by), upto))
+    });
+    Some(new.sum())
+}
+
 fn their_key(contact_id: &str) -> String {
     format!("agents:{contact_id}")
 }
@@ -102,7 +154,7 @@ pub fn theirs(store: &Store, contact_id: &str) -> Vec<Theirs> {
 
 /// `client` works for our agent `name` from now on.
 pub fn joined(shared: &Arc<Shared>, client: u64, name: &str, params: &Value) {
-    let live = Live { agent: name.to_string(), since: now_ts(), doing: Value::Null };
+    let live = Live { agent: name.to_string(), since: now_ts(), ..Default::default() };
     shared.agents.lock().unwrap().insert(client, live);
     update(shared, client, params);
 }
@@ -115,10 +167,16 @@ pub fn update(shared: &Arc<Shared>, client: u64, params: &Value) {
         if let Some(doing) = params.get("doing") {
             l.doing = doing.clone();
         }
+        if let Some(on) = params["listening"].as_bool() {
+            l.listening = on;
+        }
         l.agent.clone()
     };
     {
         let store = shared.store.lock().unwrap();
+        if let Some(said) = params["read"].as_object() {
+            has_read(&store, &name, said);
+        }
         let info = about(&store, &name).with(params);
         store.agent_set(&name, &serde_json::to_string(&info).unwrap_or_default(), now_ts());
     }

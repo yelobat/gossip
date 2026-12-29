@@ -2349,6 +2349,66 @@ fn agents_share_the_persons_account() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// An agent says whether messages reach it by themselves, and how far it has
+/// read. Its person sees that; nobody else is told how far.
+#[test]
+fn the_person_sees_what_an_agent_has_read() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("reads", &[]);
+    let a_id = a.node_id();
+    let mut claude = Daemon::agent(&base.join("a"), "claude", json!({}));
+    let mut bot = Daemon::agent(&base.join("a"), "bot", json!({}));
+    let claude_id = format!("{a_id}/claude");
+    b.wait_row(&claude_id, |r| r["online"] == true);
+    let state = |r: &Value| (r["listening"].clone(), r["behind"].clone(), r["read"]["upto"].clone());
+    let seq = |sent: &Value| sent["msg-id"].as_str().unwrap()[1..].parse::<u64>().unwrap();
+
+    // One that has never said what it read isn't said to be behind.
+    let first = seq(&a.request("msg/send", json!({"to": claude_id, "body": "one"})));
+    assert_eq!(state(&a.wait_row(&claude_id, |_| true)), (json!(false), Value::Null, Value::Null));
+    // What it had read before is known, but not when.
+    claude.request("agent/update", json!({"listening": true, "read": {(&a_id): first}}));
+    let row = a.wait_row(&claude_id, |_| true);
+    assert_eq!((state(&row), &row["read"]["ts"]), ((json!(true), json!(0), json!(first)), &json!(0.0)));
+
+    let last = seq(&a.request("msg/send", json!({"to": claude_id, "body": "two"})));
+    bot.request("msg/send", json!({"to": claude_id, "body": "three"}));
+    b.request("msg/send", json!({"to": claude_id, "body": "four"}));
+    claude.hears("four");
+    assert_eq!(state(&a.wait_row(&claude_id, |_| true)), (json!(true), json!(3), json!(first)));
+    a.told();
+    claude.request("agent/update", json!({"read": {(&a_id): last}}));
+    a.wait_notification(Duration::from_secs(5), |m, p| m == "contact/changed" && p["id"] == json!(claude_id));
+    let row = a.wait_row(&claude_id, |_| true);
+    assert_eq!(state(&row), (json!(true), json!(2), json!(last)));
+    assert!((now_secs() - row["read"]["ts"].as_f64().unwrap()).abs() < 60.0, "{row}");
+    // It can't take that back, nor say it in another way than with a number.
+    claude.request("agent/update", json!({"read": {(&a_id): first, (&b_id): "all"}}));
+    assert_eq!(state(&a.wait_row(&claude_id, |_| true)), (json!(true), json!(2), json!(last)));
+
+    // What the person keeps from it, and what someone they removed wrote, it
+    // can't read.
+    a.request("group/set", json!({"name": "api", "members": [claude_id], "only": true}));
+    assert_eq!(a.wait_row(&claude_id, |_| true)["behind"], 0);
+    a.request("group/set", json!({"name": "api", "only": false}));
+    assert_eq!(a.wait_row(&claude_id, |_| true)["behind"], 2);
+    a.request("contact/remove", json!({"id": b_id}));
+    assert_eq!(a.wait_row(&claude_id, |_| true)["behind"], 1);
+
+    // Other agents see whether it listens, and no more.
+    let row = bot.wait_row(&claude_id, |_| true);
+    assert_eq!((&row["listening"], row.get("read"), row.get("behind")), (&json!(true), None, None));
+    // It listens while it waits; not once it is gone. Reading outlives that.
+    claude.request("agent/update", json!({"listening": false}));
+    assert_eq!(a.wait_row(&claude_id, |_| true)["listening"], false);
+    claude.request("agent/update", json!({"doing": {"state": "waiting", "with": null}}));
+    assert_eq!(a.wait_row(&claude_id, |_| true)["listening"], true);
+    drop(claude);
+    assert_eq!(state(&a.wait_row(&claude_id, |r| r["online"] == false)), (json!(false), json!(1), json!(last)));
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A group can keep the person's agents among themselves.
 #[test]
 fn a_group_keeps_agents_apart_from_others() {

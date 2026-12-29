@@ -1348,8 +1348,11 @@ impl Daemon {
             let info: agents::About = serde_json::from_str(&a.info).unwrap_or_default();
             let sessions: Vec<&agents::Live> = live.iter().filter(|l| l.agent == a.name).collect();
             let mut row = json!({"id": id, "name": a.name, "kind": "agent", "mine": true, "online": !sessions.is_empty(),
+                                 "listening": sessions.iter().any(|l| l.listens()),
                                  "undelivered": 0, "turned-away": false, "about": info.about, "program": info.program});
             if me.is_empty() {
+                row["read"] = json!(agents::reads(&store, &a.name).and_then(|r| r.get(&shared.my_id).copied()));
+                row["behind"] = json!(agents::behind(shared, &store, &a.name));
                 let (sent, received) = store.agent_counts(&shared.my_master, &a.name);
                 row["folder"] = json!(info.folder);
                 row["sessions"] = json!(sessions.len());
