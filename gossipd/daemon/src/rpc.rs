@@ -215,6 +215,7 @@ impl Daemon {
                 Ok(messages(shared, &store, &agents::unread(shared, &store, origin.agent(), &params["since"])))
             }
             "msg/recent" => self.msg_recent(params),
+            "msg/search" => self.msg_search(params),
             "conversation/list" => self.conversations(),
             "trust/list" => Ok(json!(crate::trust::all(&self.session()?.shared))),
             "trust/set" => crate::trust::set(&self.session()?.shared, &params).map_err(|e| (-32602, e)),
@@ -1073,12 +1074,26 @@ impl Daemon {
         Ok(messages(&s.shared, &store, &store.history(&s.shared.my_master, &view, limit)))
     }
 
-    /// The newest messages of all conversations, for the person.
+    /// The newest messages of all conversations, for the person, or those
+    /// before the one with the key `before`.
     fn msg_recent(&self, params: Value) -> Result<Value, (i64, String)> {
         let s = self.session()?;
         let limit = params["limit"].as_u64().unwrap_or(50).min(1000) as u32;
         let store = s.shared.store.lock().unwrap();
-        Ok(messages(&s.shared, &store, &store.recent(&s.shared.my_master, limit)))
+        let before = match &params["before"] {
+            Value::Null => None,
+            key => Some(key.as_str().and_then(|key| place(&s.shared, &store, key)).ok_or((-32602, "no such message".to_string()))?),
+        };
+        Ok(messages(&s.shared, &store, &store.recent(&s.shared.my_master, before, limit)))
+    }
+
+    /// The newest messages of all conversations with some words, for the person.
+    fn msg_search(&self, params: Value) -> Result<Value, (i64, String)> {
+        let s = self.session()?;
+        let text = params["text"].as_str().ok_or((-32602, "text required".to_string()))?;
+        let limit = params["limit"].as_u64().unwrap_or(50).min(1000) as u32;
+        let store = s.shared.store.lock().unwrap();
+        Ok(messages(&s.shared, &store, &store.search(&s.shared.my_master, text, limit)))
     }
 
     /// Everyone who talks with each other here, for the person: they and
@@ -1562,6 +1577,15 @@ fn undelivered(
         .filter(|t| t.contact_id == c.id && t.state != "done" && t.state != "failed")
         .map(|t| t.seq);
     messages.chain(files).collect()
+}
+
+/// Where the message with this `key` is among all; see `agents::message`.
+/// Also when it is with someone who has been removed since.
+fn place(shared: &Shared, store: &Store, key: &str) -> Option<i64> {
+    let (from, rest) = key.split_once('>')?;
+    let (to, seq) = rest.split_once(':')?;
+    let account = |id| Some(agents::overheard(shared, "", id)?.peer);
+    store.place(&account(from)?, &account(to)?, seq.parse().ok()?)
 }
 
 /// `entries` as clients get them, with what became of ours.

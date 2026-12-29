@@ -1787,9 +1787,8 @@ fn a_blocked_sender_is_not_told() {
 fn a_contact_who_has_not_added_us_does_not_flicker_online() {
     let base = std::env::temp_dir().join(format!("gossipd-oneway-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    let port = 21000 + (std::process::id() % 15000) as u16;
-    let mut a = Daemon::spawn_with(&base.join("a"), port, json!({"initial-seconds": 0.2, "max-seconds": 0.5}));
-    let mut b = Daemon::spawn(&base.join("b"), port + 1);
+    let mut a = Daemon::spawn_with(&base.join("a"), 0, json!({"initial-seconds": 0.2, "max-seconds": 0.5}));
+    let mut b = Daemon::spawn(&base.join("b"), 0);
     let tb = b.request("contact/makeTicket", json!({}))["ticket"].clone();
     let b_id = a.request("contact/addTicket", json!({"ticket": tb, "name": "b"}))["id"].clone();
     a.request("msg/send", json!({"to": b_id, "body": "add me"}));
@@ -2275,7 +2274,7 @@ fn agents_share_the_persons_account() {
             assert!(row.get(private).is_none(), "{row}");
         }
     }
-    for method in ["shutdown", "profile/export", "contact/remove", "msg/markRead", "msg/recent", "conversation/list", "trust/list", "trust/set", "trust/end", "config/setFilePolicy", "transfer/list"] {
+    for method in ["shutdown", "profile/export", "contact/remove", "msg/markRead", "msg/recent", "msg/search", "conversation/list", "trust/list", "trust/set", "trust/end", "config/setFilePolicy", "transfer/list"] {
         let e = claude.request_err(method, json!({"id": b_id, "peer-id": b_id, "path": base, "default": "accept"}));
         assert_eq!(e["code"], -32001, "{method}: {e}");
     }
@@ -2307,6 +2306,18 @@ fn agents_share_the_persons_account() {
     assert_eq!(bodies, ["nearly", "may I?", "yes", "help me"]);
     assert_eq!((&recent[0]["from-name"], &recent[0]["to"], &recent[3]["delivered"]), (&json!("b/rev"), &json!(claude_id), &json!(true)));
     assert_eq!(b.request("msg/recent", json!({})).as_array().unwrap().len(), 3);
+    // And those before one of them, but never the newest for want of it.
+    let before = a.request("msg/recent", json!({"limit": 2, "before": recent[3]["key"]}));
+    assert_eq!(before, json!([recent[1], recent[2]]));
+    for key in ["", "x", "x>y:1", &format!("{a_id}>{b_id}:99999"), &format!("{a_id}>{b_id}:-1")] {
+        assert_eq!(a.request_err("msg/recent", json!({"before": key}))["code"], -32602, "{key}");
+    }
+    // Or those with some words, the newest first.
+    let found = a.request("msg/search", json!({"text": "I MAY"}));
+    assert_eq!(found, json!([recent[1]]));
+    assert_eq!(a.request("msg/search", json!({"text": "e", "limit": 1})), json!([recent[3]]));
+    assert_eq!(a.request("msg/search", json!({"text": " "})), json!([]));
+    assert_eq!(b.request("msg/search", json!({"text": "help me"})), json!([]), "between a and its agents");
 
     // What they are called here, and their colour, are the person's business.
     a.request("look/set", json!({"ids": [claude_id, rev_id], "colour": "teal"}));
@@ -2344,6 +2355,9 @@ fn agents_share_the_persons_account() {
     b.wait_row(&claude_id, |r| r["online"] == false);
     a.request("contact/remove", json!({"id": claude_id}));
     assert!(a.request("contact/list", json!({})).as_array().unwrap().iter().all(|r| r["id"] != json!(claude_id)));
+    // What was said before a message with someone who is gone can still be had.
+    a.request("contact/remove", json!({"id": b_id}));
+    assert_eq!(a.request("msg/recent", json!({"before": recent[0]["key"]})), json!([]));
     a.shutdown();
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);

@@ -424,32 +424,57 @@ impl Store {
         self.conn.query_row(sql, params![e.author, e.recipient, e.seq as i64], |r| r.get(0)).unwrap_or(false)
     }
 
-    /// The newest messages of all conversations here, the last to get here at
-    /// the end. Without those with people who were removed.
-    pub fn recent(&self, me: &[u8; 32], limit: u32) -> Vec<LogEntry> {
-        self.newest(me, "('chat','file','file-declined','doc-invite')", limit)
+    /// The newest messages of all conversations here, or those `before` a
+    /// place, the last to get here at the end. Without those with people who
+    /// were removed.
+    pub fn recent(&self, me: &[u8; 32], before: Option<i64>, limit: u32) -> Vec<LogEntry> {
+        let mut entries = self.newest(me, "('chat','file','file-declined','doc-invite')", before, "", limit);
+        entries.reverse();
+        entries
     }
 
     /// The same for files only.
     pub fn recent_files(&self, me: &[u8; 32], limit: u32) -> Vec<LogEntry> {
-        self.newest(me, "('file')", limit)
+        let mut entries = self.newest(me, "('file')", None, "", limit);
+        entries.reverse();
+        entries
     }
 
-    fn newest(&self, me: &[u8; 32], kinds: &str, limit: u32) -> Vec<LogEntry> {
+    /// The newest messages and names of files with all words of `text`, the
+    /// newest first. Capitals don't matter for A to Z.
+    pub fn search(&self, me: &[u8; 32], text: &str, limit: u32) -> Vec<LogEntry> {
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        self.newest(me, "('chat','file')", None, text, limit)
+    }
+
+    /// Where a message is among all, by when it got here.
+    pub fn place(&self, author: &[u8; 32], recipient: &[u8; 32], seq: u64) -> Option<i64> {
+        let sql = "SELECT rowid FROM log WHERE author=?1 AND recipient=?2 AND seq=?3";
+        self.conn.query_row(sql, params![author, recipient, seq as i64], |r| r.get(0)).ok()
+    }
+
+    // ponytail: reads the whole table for a search; a full-text index when that gets slow.
+    // NOT INDEXED: or else it would read and sort all of it for the newest few, too.
+    fn newest(&self, me: &[u8; 32], kinds: &str, before: Option<i64>, text: &str, limit: u32) -> Vec<LogEntry> {
+        let words: std::collections::BTreeSet<String> = text.split_whitespace().map(str::to_ascii_lowercase).collect();
         let known = "(SELECT master_pub FROM contacts UNION SELECT :me)";
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT author,recipient,seq,kind,body,{},sig,by_agent,for_agent FROM log
-                 WHERE author IN {known} AND recipient IN {known} AND kind IN {kinds}
+                "SELECT author,recipient,seq,kind,body,{},sig,by_agent,for_agent FROM log NOT INDEXED
+                 WHERE rowid < :before AND author IN {known} AND recipient IN {known} AND kind IN {kinds}
+                 AND NOT EXISTS (SELECT 1 FROM json_each(:words) WHERE instr(lower(body), value)=0)
                  ORDER BY rowid DESC LIMIT :limit",
                 shown_ts()
             ))
             .expect("recent query");
-        let rows = stmt.query_map(named_params! {":me": me, ":limit": limit}, row_to_entry).expect("recent rows");
-        let mut entries: Vec<LogEntry> = rows.filter_map(Result::ok).collect();
-        entries.reverse();
-        entries
+        let (before, words) = (before.unwrap_or(i64::MAX), serde_json::json!(words).to_string());
+        let rows = stmt
+            .query_map(named_params! {":me": me, ":before": before, ":words": words, ":limit": limit}, row_to_entry)
+            .expect("recent rows");
+        rows.filter_map(Result::ok).collect()
     }
 
     /// The files of `view`, oldest first.
@@ -946,6 +971,57 @@ pub mod tests {
         assert_eq!(ids, ["b", "c", "d"]);
     }
 
+    /// Me and sam, a contact, with these from me to sam and `strange` from
+    /// somebody who isn't one.
+    fn said(bodies: &[(&str, &str)], strange: &str) -> (Store, [u8; 32], [u8; 32]) {
+        let s = store();
+        let (me, x) = (MasterKey::from_bytes(&[1; 32]), MasterKey::from_bytes(&[3; 32]));
+        let (mine, sam) = (me.public().to_bytes(), MasterKey::from_bytes(&[2; 32]).public().to_bytes());
+        s.upsert_contact(&Contact { id: "gsp1-sam".into(), master_pub: sam, name: "sam".into(), endpoint_id: [0; 32], cert: Vec::new(), addrs: Vec::new(), onion: None });
+        for (kind, body) in bodies {
+            s.append(&LogEntry::sign(&me, sam, s.next_seq(&mine, &sam), kind, body, now_ts()));
+        }
+        s.append(&LogEntry::sign(&x, mine, 1, "chat", strange, now_ts()));
+        (s, mine, sam)
+    }
+
+    #[test]
+    fn search_finds_every_word() {
+        let (s, mine, _) = said(
+            &[
+                ("chat", "The parser is Ready"),
+                ("chat", "ready when you are"),
+                ("file", "parser_ready.rs"),
+                ("doc-invite", "parser ready"),
+                ("chat", "100% of it's caf\u{e9}"),
+                ("chat", "1000 of its cafe"),
+            ],
+            "parser ready, says a stranger",
+        );
+        let found = |text: &str, n| s.search(&mine, text, n).into_iter().map(|e| e.body).collect::<Vec<_>>();
+        assert_eq!(found("READY parser", 50), ["parser_ready.rs", "The parser is Ready"]);
+        assert_eq!(found("ready", 2), ["parser_ready.rs", "ready when you are"]);
+        assert_eq!(found("  parser   is ", 50), ["The parser is Ready"]);
+        assert_eq!(found("100%", 50), ["100% of it's caf\u{e9}"]);
+        assert_eq!(found("r_r", 50), ["parser_ready.rs"]);
+        assert_eq!(found("it's", 50), ["100% of it's caf\u{e9}"]);
+        assert_eq!(found("caf\u{e9}", 50), ["100% of it's caf\u{e9}"]);
+        assert_eq!(found("\"ready\\", 50), [""; 0]);
+        assert_eq!(found(" \n ", 50), [""; 0], "nothing asked for");
+        assert_eq!(found(&"ready ".repeat(5000), 50).len(), 3, "however many words");
+    }
+
+    #[test]
+    fn recent_goes_further_back() {
+        let (s, mine, sam) = said(&[("chat", "1"), ("chat", "2"), ("file", "3"), ("chat", "4")], "psst");
+        let before = |seq, n| s.recent(&mine, s.place(&mine, &sam, seq), n).into_iter().map(|e| e.body).collect::<Vec<_>>();
+        assert!(s.place(&mine, &sam, 4).is_some());
+        assert_eq!(before(4, 2), ["2", "3"]);
+        assert_eq!(before(2, 50), ["1"]);
+        assert_eq!(before(1, 50), [""; 0]);
+        assert_eq!((s.place(&mine, &sam, 5), s.place(&sam, &mine, 1)), (None, None));
+    }
+
     /// The owner's talk, each agent's, and what they tell each other.
     #[test]
     fn everyone_has_their_own_conversations() {
@@ -1009,7 +1085,7 @@ pub mod tests {
         assert_eq!(last(View { ours: "", peer: sam, theirs: "" }).as_deref(), Some("sam to an agent I don't have"));
         assert_eq!(last(View { ours: "bot", peer: sam, theirs: "" }), None);
         // Everything at once, for the owner, without people who were removed.
-        assert_eq!(s.recent(&mine, 50).len(), 5, "sam isn't a contact yet");
+        assert_eq!(s.recent(&mine, None, 50).len(), 5, "sam isn't a contact yet");
         s.upsert_contact(&Contact {
             id: "gsp1-sam".into(),
             master_pub: sam,
@@ -1019,7 +1095,7 @@ pub mod tests {
             addrs: Vec::new(),
             onion: None,
         });
-        let recent = |n| s.recent(&mine, n).into_iter().map(|e| e.body).collect::<Vec<_>>();
+        let recent = |n| s.recent(&mine, None, n).into_iter().map(|e| e.body).collect::<Vec<_>>();
         assert_eq!(recent(3), ["claude to bot", "bye", "bot to claude"]);
         assert_eq!(recent(50).len(), 12);
         // Only what is for the owner waits for the owner.
