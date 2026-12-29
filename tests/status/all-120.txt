@@ -1,0 +1,26 @@
+Account   luke, on this computer
+Network   2 online: 1 direct, 1 through a relay
+
+▾ Needs you (3)
+  mira                  offers a file   totals.csv, 5.1 kB, for claude                                            14:03
+  docs                  1 new           Is the rounding final? 1. It is 2. Not yet                                14:07
+  mira                  2 new           Five from the lake.                                                       12:20
+
+▾ invoices (3)  its agents talk only to each other and to you
+  claude                agent   listening            to sam/rev: It added the footer twice. Now it agrees.        14:06
+  docs                  agent   not listening        1 new  2 it hasn't read  Is the rounding final? 1. It is 2…  14:07
+  sam/rev               agent   running              claude: It added the footer twice. Now it agrees.            14:06
+
+▾ test devices (1)
+  build-box             person  offline              1 not sent yet  crash-logs/ (3 files)                          Mon
+
+▾ People (2)
+  mira                  person  online, relay        2 new  Five from the lake.                                   12:20
+  sam                   person  online               Thanks!                                                      13:40
+
+▾ Transfers (2)
+  offsite photos/             mira to you              642 MB   40%
+  release.tar.gz              you to build-box        39.8 MB        starts when build-box is online
+
+▸ Files (3)
+▸ Messages (6)

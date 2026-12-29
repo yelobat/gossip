@@ -1,0 +1,26 @@
+Account   luke, on this computer
+Network   2 online: 1 direct, 1 through a relay
+
+▾ Needs you (3)
+  mira            offers a file   totals.csv, 5.1 k…  14:03
+  docs            1 new           Is the rounding f…  14:07
+  mira            2 new           Five from the lak…  12:20
+
+▾ invoices (3)  its agents talk only to each other and to …
+  claude          listening            to sam/rev: …  14:06
+  docs            not listening        1 new  2 it …  14:07
+  sam/rev         running              claude: It a…  14:06
+
+▾ test devices (1)
+  build-box       offline              1 not sent yet   Mon
+
+▾ People (2)
+  mira            online, relay        2 new  Five …  12:20
+  sam             online               Thanks!        13:40
+
+▾ Transfers (2)
+  offsite photos/           642 MB   40%
+  release.tar.gz           39.8 MB        starts when buil…
+
+▸ Files (3)
+▸ Messages (6)

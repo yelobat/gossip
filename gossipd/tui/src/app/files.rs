@@ -1,14 +1,17 @@
-//! Files between devices: what is on its way, what came, and sending more.
-//! The blobs are those of `everyone`, one for each account; `ui::files` draws
-//! the rest.
+//! Files between devices: what came, what is on its way, and sending more.
 
 use super::*;
 
-/// How many are listed.
-const MOST: u32 = 50;
+/// How many are asked for at first.
+const MANY: u32 = 200;
 /// How many moments of a transfer are kept, and how far apart they are.
-pub const MOMENTS: usize = 45;
+const MOMENTS: usize = 45;
 const EVERY: f64 = 0.24;
+/// So many pictures are kept.
+const PICTURES: usize = 20;
+/// The largest a picture is drawn, in columns and in half rows.
+const WIDE: u64 = 48;
+const HIGH: u64 = 32;
 
 /// One file or folder that somebody sent, with what became of it.
 #[derive(Default)]
@@ -22,6 +25,8 @@ pub struct File {
     pub with: String,
     pub from: String,
     pub to: String,
+    pub from_name: String,
+    pub to_name: String,
     pub name: String,
     /// "package", or "folder, 3 files".
     pub kind: String,
@@ -43,6 +48,21 @@ pub struct File {
 impl File {
     pub fn moving(&self) -> bool {
         matches!(self.state.as_str(), "sending" | "arriving")
+    }
+
+    /// Whether something is still to happen to it, other than an answer.
+    pub fn under_way(&self) -> bool {
+        self.moving() || matches!(self.state.as_str(), "preparing" | "waiting" | "paused" | "saving" | "coming")
+    }
+
+    /// Where it is on this computer, if it is.
+    pub fn here(&self) -> Option<&String> {
+        self.paths.first().filter(|_| !self.gone)
+    }
+
+    /// Who it goes to, or comes from.
+    pub fn other(&self) -> &str {
+        if self.mine { &self.to } else { &self.from }
     }
 
     /// Whether it can still be held back here.
@@ -74,62 +94,49 @@ impl File {
     }
 }
 
-/// Sending something to those who were chosen.
+/// A small picture of a file, or why there is none.
+pub struct Picture {
+    pub key: String,
+    pub seen: Result<Seen, String>,
+}
+
+pub struct Seen {
+    pub width: usize,
+    /// The size of the whole picture.
+    pub of: (u64, u64),
+    pub pixels: Vec<[u8; 3]>,
+    /// What is behind it.
+    pub on: [u8; 3],
+}
+
+/// Sending something, before it goes.
 pub struct Form {
     pub to: Vec<String>,
-    pub path: Edit,
+    pub paths: Vec<String>,
+    /// A folder goes as one package.
     pub package: bool,
     /// Leave out what .gitignore names.
     pub ignored: bool,
-    pub say: Edit,
-    pub line: Line,
-    /// What `file/look` said, and about which path.
-    pub about: Option<(String, Value)>,
-    /// The path that is being packed, how much of it is, and which packing
-    /// that is.
-    pub packing: Option<(String, u64, u64)>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Line {
-    What,
-    As,
-    Without,
-    Say,
+    /// What `file/look` said about the folder.
+    pub about: Option<Value>,
+    /// How much was read to pack it, and which packing that is.
+    pub packing: Option<(u64, u64)>,
 }
 
 impl Form {
-    pub fn folder(&self) -> bool {
-        !self.path.text.trim().is_empty() && paths::expand(&self.path.text).is_dir()
-    }
-
-    pub fn lines(&self) -> Vec<Line> {
-        match (self.folder(), self.package) {
-            (false, _) => vec![Line::What, Line::Say],
-            (_, false) => vec![Line::What, Line::As, Line::Say],
-            _ => vec![Line::What, Line::As, Line::Without, Line::Say],
+    /// The folder, if that is all there is to send.
+    pub fn folder(&self) -> Option<&str> {
+        match &self.paths[..] {
+            [one] => Some(&one[..]).filter(|p| paths::expand(p).is_dir()),
+            _ => None,
         }
-    }
-
-    fn step(&mut self, by: isize) {
-        let lines = self.lines();
-        let at = lines.iter().position(|l| *l == self.line).unwrap_or(0) as isize;
-        self.line = lines[(at + by).rem_euclid(lines.len() as isize) as usize];
-    }
-
-    /// What could follow what is typed.
-    pub fn rest(&self) -> Option<String> {
-        let (dir, part) = paths::split(&self.path.text);
-        let whole = !dir.is_empty() && self.path.at == self.path.text.len();
-        let found = paths::complete(&self.path.text).into_iter().next().filter(|_| whole && !part.is_empty())?;
-        Some(format!("{}{}", found.name.get(part.len()..)?, if found.dir { "/" } else { "" })).filter(|r| r != "/")
     }
 
     /// Files and bytes that would go.
     pub fn amount(&self) -> Option<(u64, u64)> {
-        let (path, v) = self.about.as_ref()?;
+        let v = self.about.as_ref()?;
         let v = if self.package && self.ignored { &v["kept"] } else { v };
-        (*path == full(&self.path.text)).then(|| (v["files"].as_u64().unwrap_or(0), v["size"].as_u64().unwrap_or(0)))
+        Some((v["files"].as_u64()?, v["size"].as_u64()?))
     }
 }
 
@@ -141,71 +148,47 @@ fn full(path: &str) -> String {
     }
 }
 
-#[derive(Default)]
-pub struct Files {
-    /// The newest first.
-    pub list: Vec<File>,
-    pub loaded: bool,
-    pub pick: usize,
-    /// The one that is looked at closely, and what is inside.
-    pub look: Option<(String, Option<Value>)>,
-    /// Offers that can wait.
-    later: Vec<String>,
-    pub form: Option<Form>,
-    /// The cursor goes to the newest one, once that is known.
-    newest: bool,
-    /// When an offer was answered: the same key doesn't answer the next.
-    answered: Option<f64>,
-    asked: bool,
-    stale: bool,
-}
-
-/// Packages from `p` unpacked without asking, or not any more: what to call,
-/// and what it says then.
-pub fn set_unpack(p: &Person) -> (&'static str, Value, String) {
-    let said = if p.unpacks { "saved as they come" } else { "unpacked without asking" };
-    ("contact/setUnpack", json!({"id": p.id, "on": !p.unpacks}), format!("Packages from {} are {said}", p.name))
-}
-
-impl Files {
-    /// gossipd is another one now. What was typed is still ours.
-    pub(super) fn start_again(&mut self) {
-        let (mut form, later) = (self.form.take(), std::mem::take(&mut self.later));
-        form.iter_mut().for_each(|f| f.packing = None);
-        *self = Files { form, later, ..Files::default() };
+impl App {
+    /// Files that wait for the person's answer, the oldest first.
+    pub fn offers(&self) -> impl Iterator<Item = &File> {
+        self.files.iter().rev().filter(|f| f.state == "asked")
     }
 
-    pub fn picked(&self) -> Option<&File> {
-        self.list.get(self.pick)
+    pub fn file(&self, key: &str) -> Option<&File> {
+        self.files.iter().find(|f| f.key == key)
     }
 
-    pub fn looked_at(&self) -> Option<(&File, Option<&Value>)> {
-        let (key, inside) = self.look.as_ref()?;
-        Some((self.list.iter().find(|f| f.key == *key)?, inside.as_ref()))
+    /// Once at a time: what comes meanwhile is asked for afterwards.
+    pub(super) fn ask_files(&mut self) {
+        self.files_stale = self.files_asked;
+        if !std::mem::replace(&mut self.files_asked, true) {
+            let limit = self.files_limit.max(MANY);
+            self.ask(Tag::Files, "file/recent", json!({"limit": limit}));
+        }
     }
 
-    /// The one the keys act on.
-    pub fn at_hand(&self) -> Option<&File> {
-        self.looked_at().map(|(f, _)| f).or(self.picked())
+    pub(super) fn older_files(&mut self) {
+        self.files_limit = (self.files_limit.max(MANY) * 2).min(1000);
+        self.ask_files();
     }
 
-    /// The offer the keys act on.
-    pub fn offer(&self) -> Option<&File> {
-        self.looked_at().map(|(f, _)| f).filter(|f| f.state == "asked" && self.form.is_none())
+    pub(super) fn hear_of_files(&mut self, method: &str, p: &Value) {
+        let about = method.starts_with("file/") || method.starts_with("transfer/") || method.starts_with("msg/") && p["kind"] == "file";
+        if method == "file/packing" {
+            if let Some(Over::Send(Form { packing: Some((read, _)), .. })) = &mut self.over {
+                *read = p["read"].as_u64().unwrap_or(0);
+            }
+        } else if about && !self.moved(method, p) && method != "transfer/progress" {
+            self.ask_files();
+        }
     }
 
-    /// How full the blob of `id` is.
-    pub fn fill(&self, id: &str, me: &str) -> Option<f32> {
-        let its = |f: &&File| f.moving() && if f.mine { f.with == id } else { id == me };
-        self.list.iter().find(its)?.share()
-    }
-
-    /// Something happened to one of them. Whether that is all there is to know.
-    fn hear(&mut self, method: &str, p: &Value, now: f64) -> bool {
-        let state = s(p, "state");
+    /// Something happened to a file. Whether that is all there is to know.
+    fn moved(&mut self, method: &str, p: &Value) -> bool {
+        let (now, state) = (self.now, s(p, "state"));
         let found = match method {
-            "transfer/update" => self.list.iter_mut().find(|f| f.transfer == s(p, "id") && !f.transfer.is_empty()),
-            "transfer/arriving" => self.list.iter_mut().find(|f| f.key == s(p, "key")),
+            "transfer/update" => self.files.iter_mut().find(|f| f.transfer == s(p, "id") && !f.transfer.is_empty()),
+            "transfer/arriving" => self.files.iter_mut().find(|f| f.key == s(p, "key")),
             _ => None,
         };
         let Some(f) = found.filter(|_| !matches!(state.as_str(), "done" | "failed" | "stopped" | "declined" | "missing")) else { return false };
@@ -214,111 +197,46 @@ impl Files {
         f.state = state;
         true
     }
-}
-
-impl App {
-    /// From messages to files and back.
-    pub(super) fn turn_page(&mut self) {
-        let Some(e) = &mut self.everyone else { return self.show_everyone() };
-        let files = e.files.is_none();
-        let (recent, edit) = (std::mem::take(&mut e.recent), std::mem::take(&mut e.edit));
-        *e = Everyone::default();
-        (e.opened, e.recent, e.edit) = (self.now, recent, edit);
-        if files {
-            e.files = Some(Files::default());
-            self.ask_files();
-        }
-    }
-
-    pub fn files(&self) -> Option<&Files> {
-        self.everyone.as_ref()?.files.as_ref()
-    }
-
-    fn files_mut(&mut self) -> Option<&mut Files> {
-        self.everyone.as_mut()?.files.as_mut()
-    }
-
-    /// Once at a time: what comes meanwhile is asked for afterwards.
-    pub(super) fn ask_files(&mut self) {
-        let Some(f) = self.files_mut() else { return };
-        f.stale = f.asked;
-        if !std::mem::replace(&mut f.asked, true) {
-            self.ask(Tag::Files, "file/recent", json!({"limit": MOST}));
-        }
-    }
-
-    pub(super) fn hear_of_files(&mut self, method: &str, p: &Value) {
-        let now = self.now;
-        let Some(f) = self.files_mut() else { return };
-        let about = method == "contact/changed" || method.starts_with("file/") || method.starts_with("transfer/") || method.starts_with("msg/") && p["kind"] == "file";
-        if method == "file/packing" {
-            if let Some((_, read, _)) = f.form.as_mut().and_then(|f| f.packing.as_mut()).filter(|p2| p2.0 == s(p, "path")) {
-                *read = p["read"].as_u64().unwrap_or(0);
-            }
-        } else if about && !f.hear(method, p, now) && method != "transfer/progress" {
-            self.ask_files();
-        }
-    }
 
     pub(super) fn set_files(&mut self, v: &Value) {
-        let mut list: Vec<File> = v.as_array().into_iter().flatten().rev().map(|v| self.file(v)).collect();
-        let now = self.now;
-        let Some(f) = self.files_mut() else { return };
-        (f.asked, f.loaded) = (false, true);
-        let picked = f.picked().map(|p| p.key.clone()).filter(|_| !std::mem::take(&mut f.newest));
+        let mut list: Vec<File> = v.as_array().into_iter().flatten().rev().map(|v| self.read_file(v)).collect();
+        self.files_asked = false;
+        self.files_all = list.len() < self.files_limit.max(MANY) as usize || list.len() >= 1000;
         for new in &mut list {
-            if let Some(old) = f.list.iter_mut().find(|o| o.key == new.key) {
+            if let Some(old) = self.files.iter_mut().find(|o| o.key == new.key) {
                 new.moments = std::mem::take(&mut old.moments);
             }
             if new.moving() {
-                new.at(now, new.so_far);
+                new.at(self.now, new.so_far);
             }
         }
-        f.list = list;
-        // The cursor stays on the same one, or else on the newest.
-        f.pick = picked.and_then(|key| f.list.iter().position(|n| n.key == key)).unwrap_or(0);
-        if f.looked_at().is_none() {
-            f.look = None;
-        }
-        let ask = f.list.iter().find(|n| n.state == "asked" && !f.later.contains(&n.key)).map(|n| n.key.clone());
-        if let (Some(key), None) = (ask, &f.look) {
-            self.look_at(key);
-        }
-        if self.files().is_some_and(|f| f.stale) {
+        self.files = list;
+        if self.files_stale {
             self.ask_files();
         }
     }
 
-    fn file(&self, v: &Value) -> File {
+    fn read_file(&self, v: &Value) -> File {
         let mine = v["mine"] == true;
         let (from, to) = self.ends(v);
-        let end = if mine { &to } else { &from };
-        let agent = if mine { &from } else { &to };
         let body = text::line(&s(v, "body"));
         // Folders say in their name how many files they have.
         let count = body.strip_suffix(')').and_then(|b| b.rsplit_once(" (")).filter(|(_, n)| n.ends_with(" files") || n.ends_with(" file"));
         let package = v["package"] == true;
-        let (name, mut kind) = match count {
-            Some((name, n)) => (name.trim_end_matches('/').to_string(), format!("folder, {n}")),
+        let (name, kind) = match count {
+            Some((name, n)) => (name.to_string(), format!("folder, {n}")),
             None => (body.clone(), if package { "package" } else { "file" }.into()),
         };
-        // An agent at either end.
-        let theirs = if mine { s(v, "to-name") } else { s(v, "from-name") };
-        if end.contains('/') {
-            // Whose agent it is, the list says already.
-            let name = text::line(self.called(end, &theirs));
-            kind += &format!(", {} {}", if mine { "for" } else { "by" }, name.rsplit('/').next().unwrap_or(""));
-        } else if agent.contains('/') {
-            kind += &format!(", {} {}", if mine { "by" } else { "for" }, self.called(agent, agent.rsplit('/').next().unwrap_or("")));
-        }
         File {
             key: s(v, "key"),
             transfer: s(v, "transfer-id"),
             offer: s(v, "offer-id"),
             mine,
-            with: account(end).to_string(),
-            from: from.clone(),
-            to: to.clone(),
+            with: account(if mine { &to } else { &from }).to_string(),
+            from,
+            to,
+            from_name: text::line(&s(v, "from-name")),
+            to_name: text::line(&s(v, "to-name")),
             name,
             kind,
             package,
@@ -335,262 +253,181 @@ impl App {
         }
     }
 
-    fn look_at(&mut self, key: String) {
-        let Some(f) = self.files_mut() else { return };
-        let Some(file) = f.list.iter().find(|n| n.key == key) else { return };
+    /// What there is to see of a file that was opened.
+    pub(super) fn look_at(&mut self, key: &str) {
+        let Some(f) = self.file(key) else { return };
         // gossip has it as long as it is on offer or on its way.
-        let ask = match file.paths.first() {
-            _ if !file.package || file.unpacked || file.gone => None,
-            _ if file.state == "asked" => Some(json!({"id": file.offer})),
-            _ if file.ours_to_stop() && !file.transfer.is_empty() => Some(json!({"id": file.transfer})),
+        let inside = match f.here() {
+            _ if !f.package || f.unpacked || self.inside.contains_key(key) => None,
+            _ if f.state == "asked" => Some(json!({"id": f.offer})),
+            _ if f.ours_to_stop() && !f.transfer.is_empty() => Some(json!({"id": f.transfer})),
             Some(path) => Some(json!({"path": path})),
             None => None,
         };
-        f.look = Some((key.clone(), None));
-        if let Some(what) = ask {
-            self.ask_slow(Tag::Inside(key), "file/inside", what);
+        let name = f.name.to_lowercase();
+        let picture = [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| name.ends_with(e)) && f.here().is_some();
+        if let Some(what) = inside {
+            self.ask_slow(Tag::Inside(key.into()), "file/inside", what);
+        }
+        let seen = self.pictures.iter().any(|p| p.key == key);
+        if let (None, true, false) = (self.paper, picture, seen) {
+            self.pictures.push(Picture { key: key.into(), seen: Err("this terminal has too few colours".into()) });
+        } else if let (Some(paper), true, false) = (self.paper, picture, seen) {
+            let width = (self.size.0 as u64).saturating_sub(16).clamp(1, WIDE);
+            self.ask_slow(Tag::Picture(key.into()), "file/preview", json!({"key": key, "width": width, "height": HIGH, "as": "rgb", "on": paper}));
         }
     }
 
-    pub(super) fn set_inside(&mut self, key: String, v: Value) {
-        if let Some((_, inside)) = self.files_mut().and_then(|f| f.look.as_mut()).filter(|(k, _)| *k == key) {
-            *inside = Some(v);
-        }
-    }
-
-    pub(super) fn set_about(&mut self, path: String, v: Value) {
-        if let Some(form) = self.files_mut().and_then(|f| f.form.as_mut()) {
-            form.about = Some((path, v));
-        }
-    }
-
-    /// Whom we wait for, or who waits for us.
-    pub fn there(&self, id: &str) -> bool {
-        self.named(id).is_some_and(|p| p.online)
+    pub(super) fn set_picture(&mut self, key: String, v: Result<Value, String>) {
+        let read = |v: Value| {
+            let of = |k: &str| v[k].as_u64().filter(|n| (1..=1600).contains(n));
+            let (width, height) = (of("width")?, of("height")?);
+            let data = data_encoding::BASE64.decode(v["data"].as_str()?.as_bytes()).ok()?;
+            let pixels: Vec<[u8; 3]> = data.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
+            let whole = (v["of"][0].as_u64()?, v["of"][1].as_u64()?);
+            (pixels.len() as u64 == width * height).then_some(Seen { width: width as usize, of: whole, pixels, on: self.paper.unwrap_or_default() })
+        };
+        let seen = v.and_then(|v| read(v).ok_or_else(|| "it can't be read".into()));
+        let seen = seen.map_err(|e| text::line(e.strip_prefix("no preview: ").unwrap_or(&e)));
+        self.pictures.push(Picture { key, seen });
+        let old = self.pictures.len().saturating_sub(PICTURES);
+        self.pictures.drain(..old);
     }
 
     // ---- by hand
 
-    /// Whether the key was for the files.
-    pub(super) fn key_files(&mut self, k: KeyEvent) -> bool {
-        let now = self.now;
-        let Some(e) = &mut self.everyone else { return false };
-        let Some(f) = &mut e.files else { return false };
-        if f.form.is_some() {
-            self.key_form(k);
-            return true;
-        }
-        let n = f.list.len();
-        if let Some(o) = f.offer() {
-            let (id, with, key) = (o.offer.clone(), o.with.clone(), o.key.clone());
-            if matches!(k.code, KeyCode::F(2..=5)) && f.answered.is_some_and(|at| now - at < 0.7) {
-                return true;
-            }
-            let (accept, unpack) = match k.code {
-                KeyCode::F(2) => (true, false),
-                KeyCode::F(3) if o.package => (true, true),
-                KeyCode::F(4) => (false, false),
-                KeyCode::F(5) if o.package => (true, true),
-                KeyCode::Esc => {
-                    f.later.push(key);
-                    f.look = None;
-                    return true;
-                }
-                _ => return !matches!(k.code, KeyCode::Left | KeyCode::Right | KeyCode::Tab),
+    /// Pause or go on (`z`), or stop (`x`).
+    pub(super) fn hold(&mut self, key: char, keys: &[String]) {
+        let mut why = None;
+        let mut did = false;
+        for k in keys {
+            let Some(f) = self.file(k) else { continue };
+            let (id, name, state) = (f.transfer.clone(), f.name.clone(), f.state.clone());
+            why = match state.as_str() {
+                _ if f.ours_to_stop() => None,
+                "asked" => Some(format!("{name} waits for your answer: a accepts it, d declines it")),
+                _ if !f.under_way() => Some(format!("{name} is not on its way")),
+                _ => Some(format!("{} sends {name}, and only they can hold it back", self.called(&f.from, &f.from_name))),
             };
+            if why.is_some() {
+                continue;
+            }
             if self.cut_off() {
-                return true;
-            }
-            if k.code == KeyCode::F(5) {
-                let said = format!("Packages from {} are unpacked without asking", self.names(&[with.clone()], 30));
-                self.ask(Tag::Done(said), "contact/setUnpack", json!({"id": with, "on": true}));
-            }
-            self.ask(Tag::Say(""), "file/respond", json!({"id": id, "accept": accept, "unpack": unpack}));
-            let Some(f) = self.files_mut() else { return true };
-            (f.look, f.answered) = (None, Some(now));
-            f.list.iter_mut().filter(|n| n.key == key).for_each(|n| n.state = if accept { "saving" } else { "declined" }.into());
-            return true;
-        }
-        match k.code {
-            KeyCode::Up | KeyCode::Down if n > 0 && f.look.is_none() => f.pick = if k.code == KeyCode::Down { (f.pick + 1) % n } else { (f.pick + n - 1) % n },
-            KeyCode::Up | KeyCode::Down => {}
-            KeyCode::Esc if f.look.is_some() => f.look = None,
-            KeyCode::Char('s') => self.start_form(None),
-            KeyCode::Enter if !e.tank.chosen.is_empty() => self.start_form(None),
-            KeyCode::Enter => {
-                if let Some(key) = f.picked().map(|p| p.key.clone()).filter(|_| f.look.is_none()) {
-                    self.look_at(key);
-                }
-            }
-            KeyCode::Char(c @ ('p' | 'x' | 'o')) => self.act_on_file(c),
-            KeyCode::F(5) => match self.device() {
-                Some(p) => {
-                    let (method, params, said) = set_unpack(p);
-                    self.act(Action::Call(method, params, said));
-                }
-                None => self.say("Choose the device first: with ← → and Space, or a loop round it"),
-            },
-            _ => return false,
-        }
-        true
-    }
-
-    /// The device at hand: the one that is chosen, or that the cursor is on,
-    /// or that the picked file goes to or comes from.
-    pub fn device(&self) -> Option<&Person> {
-        let e = self.everyone.as_ref()?;
-        let id = match &e.tank.chosen[..] {
-            [] => e.at.as_ref().or(e.files.as_ref()?.at_hand().map(|f| &f.with))?,
-            [one] => one,
-            _ => return None,
-        };
-        self.named(id).filter(|p| p.id != self.me)
-    }
-
-    fn act_on_file(&mut self, key: char) {
-        let Some(f) = self.files().and_then(|f| f.at_hand()) else { return };
-        let (id, name, state) = (f.transfer.clone(), f.name.clone(), f.state.clone());
-        if key == 'o' {
-            return match f.paths.first().filter(|_| !f.gone) {
-                Some(path) => {
-                    // In words too: a file manager may not be at hand.
-                    let place = text::tilde(path);
-                    self.out.push(Effect::Show(path.clone()));
-                    self.say(place);
-                }
-                None => self.say(format!("{name} is not on this computer")),
-            };
-        }
-        let over = match state.as_str() {
-            "here" => Some(format!("{name} is here already")),
-            "done" => Some(format!("{name} is there already")),
-            "failed" | "stopped" | "declined" | "missing" => Some(format!("{name} is not on its way")),
-            _ if !f.mine => Some(format!("{} sends it, and only they can hold it back", self.called(&f.from, &f.from))),
-            _ => None,
-        };
-        if let Some(why) = over {
-            return self.say(why);
-        }
-        if self.cut_off() {
-            return;
-        }
-        let method = match (key, state.as_str()) {
-            ('x', _) => "transfer/stop",
-            (_, "paused") => "transfer/resume",
-            _ => "transfer/pause",
-        };
-        self.ask(Tag::Say(""), method, json!({"id": id}));
-    }
-
-    /// Send something to those who are chosen, or whom the cursor is on.
-    pub(super) fn start_form(&mut self, path: Option<&str>) {
-        let Some(e) = &self.everyone else { return };
-        let to: Vec<String> = if e.tank.chosen.is_empty() { e.at.iter().cloned().collect() } else { e.tank.chosen.clone() };
-        if to.is_empty() {
-            return self.say("Choose who it is for first: draw a loop round them, or use ← → and Space");
-        }
-        let here = || std::env::current_dir().ok().and_then(|d| d.to_str().map(text::tilde)).unwrap_or_else(|| "~".into());
-        let path = path.map_or_else(|| format!("{}/", here().trim_end_matches('/')), str::to_string);
-        let form = Form { to, path: Edit::new(&path), package: true, ignored: true, say: Edit::default(), line: Line::What, about: None, packing: None };
-        if let Some(f) = self.files_mut() {
-            f.form = Some(form);
-        }
-    }
-
-    fn key_form(&mut self, k: KeyEvent) {
-        let Some(form) = self.files_mut().and_then(|f| f.form.as_mut()) else { return };
-        if form.packing.is_some() && k.code != KeyCode::Esc {
-            return;
-        }
-        let was = form.line;
-        match k.code {
-            KeyCode::Esc => {
-                if let Some(f) = self.files_mut() {
-                    f.form = None;
-                }
                 return;
             }
-            KeyCode::Enter => return self.send_form(),
-            KeyCode::Tab | KeyCode::Right if was == Line::What && form.rest().is_some() => {
-                let rest = form.rest().unwrap_or_default();
-                form.path.insert(&rest);
-            }
-            KeyCode::Down | KeyCode::Tab => form.step(1),
-            KeyCode::Up | KeyCode::BackTab => form.step(-1),
-            _ => match form.line {
-                Line::What => drop(form.path.key(k)),
-                Line::Say => drop(form.say.key(k)),
-                Line::As if matches!(k.code, KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right) => form.package = !form.package,
-                Line::Without if k.code == KeyCode::Char(' ') => form.ignored = !form.ignored,
-                _ => {}
-            },
+            let method = match (key, state.as_str()) {
+                ('x', _) => "transfer/stop",
+                (_, "paused") => "transfer/resume",
+                _ => "transfer/pause",
+            };
+            did = true;
+            self.ask(Tag::Say(""), method, json!({"id": id}));
         }
-        // How much that is, once it is clear what.
-        let path = full(&form.path.text);
-        if was == Line::What && form.line != was && form.folder() && form.about.as_ref().is_none_or(|(p, _)| *p != path) {
-            self.ask_slow(Tag::About(path.clone()), "file/look", json!({"path": path}));
+        match why {
+            Some(why) if !did => self.say(why),
+            None if !did => self.say("Choose a transfer first"),
+            _ => {}
         }
     }
 
-    pub(super) fn paste_files(&mut self, p: &str) {
-        if let Some(form) = self.files_mut().and_then(|f| f.form.as_mut()) {
-            match form.line {
-                Line::Say => form.say.insert(p),
-                _ if paths::dropped(p).is_some() => form.path = Edit::new(p.trim()),
-                _ => form.path.insert(p.trim()),
-            }
-        } else if paths::dropped(p).is_some() {
-            self.start_form(Some(p.trim()));
+    /// Send something: what and to whom, as far as that is known.
+    pub fn start_form(&mut self, paths: Vec<String>, to: Vec<String>) {
+        let form = Form { to, paths, package: true, ignored: true, about: None, packing: None };
+        if let Some(path) = form.folder() {
+            self.ask_slow(Tag::About(path.into()), "file/look", json!({"path": full(path)}));
         }
+        self.show(Over::Send(form));
     }
 
-    fn send_form(&mut self) {
-        let Some(form) = self.files().and_then(|f| f.form.as_ref()) else { return };
-        let (path, folder, ignored) = (full(&form.path.text), form.folder(), form.ignored);
-        if form.path.text.trim().is_empty() || !paths::expand(&form.path.text).exists() {
-            return self.warn("There is no such file or folder");
-        }
-        let pack = folder && form.package;
-        if self.cut_off() {
+    /// Who can be sent something, each with a key.
+    pub fn takers(&self) -> Vec<(char, &Person)> {
+        let mut list: Vec<&Person> = self.people.iter().flatten().filter(|p| !p.own).collect();
+        list.sort_by_cached_key(|p| (p.agent.is_some(), p.name.to_lowercase()));
+        // ponytail: as many as there are keys; for others there is `s` on their line
+        let keys = menu::letters(list.iter().map(|p| &p.name[..]), "qf");
+        keys.into_iter().zip(list).filter_map(|(key, p)| Some((key?, p))).collect()
+    }
+
+    pub(super) fn key_form(&mut self, k: KeyEvent, mut form: Form) {
+        if form.packing.is_some() {
+            // Esc gives it up; nothing else does anything now.
+            if k.code != KeyCode::Esc {
+                self.over = Some(Over::Send(form));
+            }
             return;
         }
-        if !pack {
-            return self.send_files(&path);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => return,
+            KeyCode::Enter => return self.send_form(form),
+            KeyCode::Char('f') => return self.prompt(What::SendFile { to: form.to }),
+            KeyCode::Char('1') if form.folder().is_some() => form.package = !form.package,
+            KeyCode::Char('2') if form.folder().is_some() && form.package => form.ignored = !form.ignored,
+            KeyCode::Char(c) => {
+                if let Some((_, p)) = self.takers().into_iter().find(|(key, _)| *key == c) {
+                    match form.to.iter().position(|t| *t == p.id) {
+                        Some(i) => drop(form.to.remove(i)),
+                        None => form.to.push(p.id.clone()),
+                    }
+                }
+            }
+            _ => {}
         }
+        self.over = Some(Over::Send(form));
+    }
+
+    fn send_form(&mut self, mut form: Form) {
+        let why = if form.paths.is_empty() {
+            Some("Choose a file or folder first, with f")
+        } else if form.to.is_empty() {
+            Some("Choose who gets it first, by the letter before their name")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.warn(why);
+        }
+        if why.is_some() || self.cut_off() {
+            self.over = Some(Over::Send(form));
+            return;
+        }
+        let Some(path) = form.folder().filter(|_| form.package).map(full) else {
+            let paths = form.paths.iter().map(|p| full(p)).collect();
+            return self.send_files(paths, form.to);
+        };
         self.packs += 1;
-        let n = self.packs;
-        self.ask_slow(Tag::Packed(n), "file/pack", json!({"path": path, "ignored": ignored}));
-        if let Some(form) = self.files_mut().and_then(|f| f.form.as_mut()) {
-            form.packing = Some((path, 0, n));
-        }
+        self.ask_slow(Tag::Packed(self.packs), "file/pack", json!({"path": path, "ignored": form.ignored}));
+        form.packing = Some((0, self.packs));
+        self.over = Some(Over::Send(form));
     }
 
     /// Packing number `n` is done, unless `result` says why not. Nothing is
     /// sent if it was given up meanwhile.
     pub(super) fn packed(&mut self, n: u64, result: Result<Value, String>) {
-        let form = self.files_mut().and_then(|f| f.form.as_mut());
-        let Some(form) = form.filter(|f| f.packing.as_ref().is_some_and(|p| p.2 == n)) else { return };
-        form.packing = None;
-        match result {
-            Ok(v) => self.send_files(&s(&v, "path")),
-            Err(e) => self.warn(e),
+        match &mut self.over {
+            Some(Over::Send(form)) if form.packing.is_some_and(|p| p.1 == n) => {
+                form.packing = None;
+                match result {
+                    Ok(v) => {
+                        let to = std::mem::take(&mut form.to);
+                        self.over = None;
+                        self.send_files(vec![s(&v, "path")], to);
+                    }
+                    Err(e) => self.warn(e),
+                }
+            }
+            _ => {}
         }
     }
 
-    fn send_files(&mut self, path: &str) {
-        let now = self.now;
-        let Some(f) = self.files_mut() else { return };
-        let Some(form) = f.form.take() else { return };
-        f.newest = true;
-        let say = form.say.text.trim().to_string();
-        for to in form.to {
-            self.ask_slow(Tag::Say(""), "blob/send", json!({"to": to, "path": path}));
-            if !say.is_empty() {
-                self.ask(Tag::Sent { to: to.clone(), text: say.clone() }, "msg/send", json!({"to": to, "body": say}));
-            }
-        }
-        if let Some(e) = &mut self.everyone {
-            e.tank.choose(Vec::new(), now);
+    fn send_files(&mut self, paths: Vec<String>, to: Vec<String>) {
+        self.status.marked.clear();
+        self.say(format!("Preparing it for {}", self.names(&to, 60)));
+        for to in to {
+            let what = match &paths[..] {
+                [one] => json!({"to": to, "path": one}),
+                _ => json!({"to": to, "paths": paths}),
+            };
+            self.ask_slow(Tag::Say(""), "blob/send", what);
         }
     }
 }

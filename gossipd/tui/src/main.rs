@@ -1,11 +1,12 @@
 mod app;
-mod blobs;
 mod edit;
-mod logo;
+mod page;
 mod paths;
 mod plain;
 mod rich;
 mod run;
+#[cfg(test)]
+mod status_tests;
 #[cfg(test)]
 mod tests;
 mod text;

@@ -31,11 +31,11 @@ fn light((r, g, b): Rgb) -> f32 {
 const DARK: Theme = Theme::Full { bg: (0x17, 0x18, 0x1b), fg: (0xd9, 0xd8, 0xd3) };
 
 /// Told apart by lightness as well as hue where possible.
-const PEOPLE_ON_DARK: [Rgb; 6] =
+const LABELS_ON_DARK: [Rgb; 6] =
     [(0x8a, 0xb8, 0xff), (0xe9, 0xa5, 0xe0), (0x79, 0xd2, 0xd6), (0xe8, 0xc3, 0x7a), (0xb5, 0xd4, 0x8a), (0xc3, 0xb1, 0xf5)];
-const PEOPLE_ON_LIGHT: [Rgb; 6] =
+const LABELS_ON_LIGHT: [Rgb; 6] =
     [(0x1f, 0x5f, 0xc4), (0xa0, 0x34, 0x8f), (0x0b, 0x6f, 0x76), (0x85, 0x55, 0x00), (0x46, 0x6e, 0x18), (0x6a, 0x4f, 0xc0)];
-const PEOPLE_BASIC: [Color; 6] =
+const LABELS_BASIC: [Color; 6] =
     [Color::LightBlue, Color::Magenta, Color::Cyan, Color::Yellow, Color::Green, Color::Blue];
 
 impl Theme {
@@ -80,7 +80,7 @@ impl Theme {
         }
     }
 
-    /// Rules and borders, and the half of the logo that is not speaking.
+    /// Rules.
     pub fn line(&self) -> Style {
         match self {
             Theme::Full { bg, fg } => Style::new().fg(rgb(mix(*fg, *bg, 0.76))),
@@ -88,13 +88,9 @@ impl Theme {
         }
     }
 
-    /// The second quote mark.
+    /// What waits for the person.
     pub fn accent(&self) -> Style {
         self.pick((0xff, 0x7a, 0x62), (0xc8, 0x33, 0x1d), Color::LightRed)
-    }
-
-    pub fn online(&self) -> Style {
-        self.pick((0x7f, 0xd1, 0xa8), (0x1d, 0x6b, 0x45), Color::Green)
     }
 
     /// Code, inside a message.
@@ -106,20 +102,26 @@ impl Theme {
         self.pick((0xe8, 0xb7, 0x65), (0x8a, 0x53, 0x00), Color::Yellow)
     }
 
-    /// One of the six colours people can have.
-    pub fn person(&self, n: usize) -> Style {
-        self.pick(PEOPLE_ON_DARK[n], PEOPLE_ON_LIGHT[n], PEOPLE_BASIC[n]).add_modifier(Modifier::BOLD)
+    /// The names of sections, and of those a page is about.
+    pub fn head(&self) -> Style {
+        self.pick((0xe8, 0xc8, 0x82), (0x7a, 0x52, 0x00), Color::Yellow).add_modifier(Modifier::BOLD)
     }
 
-    /// Dark text on the accent colour: badges and keys.
-    pub fn key(&self) -> Style {
+    /// One of the six colours a label can have.
+    pub fn label(&self, n: usize) -> Style {
+        self.pick(LABELS_ON_DARK[n], LABELS_ON_LIGHT[n], LABELS_BASIC[n])
+    }
+
+    /// One above the other, in a cell with half a block.
+    pub fn pixels(&self, up: [u8; 3], down: [u8; 3]) -> Style {
+        Style::new().fg(rgb(up.into())).bg(rgb(down.into()))
+    }
+
+    /// The colour behind everything, if it is known.
+    pub fn paper(&self) -> Option<[u8; 3]> {
         match self {
-            Theme::Full { .. } => {
-                let accent = self.accent().fg.unwrap_or(Color::Red);
-                let ink = if self.on_dark() { (0x17, 0x18, 0x1b) } else { (0xff, 0xff, 0xff) };
-                Style::new().bg(accent).fg(rgb(ink)).add_modifier(Modifier::BOLD)
-            }
-            _ => Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            Theme::Full { bg, .. } => Some((*bg).into()),
+            _ => None,
         }
     }
 
@@ -127,48 +129,7 @@ impl Theme {
     pub fn select(&self) -> Style {
         match self {
             Theme::Full { bg, fg } => Style::new().bg(rgb(mix(*bg, *fg, 0.10))),
-            _ => Style::new(),
-        }
-    }
-
-    /// Text on a patch of this colour.
-    pub fn on(&self, patch: Style) -> Style {
-        let ink = match (self, patch.fg) {
-            // Whichever can be read on it.
-            (Theme::Full { bg, fg }, Some(Color::Rgb(r, g, b))) => {
-                let far = |c: Rgb| (light(c) - light((r, g, b))).abs();
-                rgb(if far(*bg) >= far(*fg) { *bg } else { *fg })
-            }
-            (_, Some(Color::DarkGray)) => Color::White,
-            _ => Color::Black,
-        };
-        Style::new().bg(patch.fg.unwrap_or(Color::Gray)).fg(ink).add_modifier(Modifier::BOLD)
-    }
-
-    /// `style` with light on it, more of it with more `k`.
-    pub fn glow(&self, style: Style, k: f32) -> Style {
-        match (self, style.fg) {
-            (Theme::Full { .. }, Some(Color::Rgb(r, g, b))) => style.fg(rgb(mix((r, g, b), (255, 255, 255), k))),
-            _ => style,
-        }
-    }
-
-    /// `style` as it looks when only `k` (0 to 1) of it has appeared.
-    pub fn fade(&self, style: Style, k: f32) -> Style {
-        if k >= 1.0 {
-            return style;
-        }
-        match self {
-            Theme::Full { bg, fg } => {
-                let from = match style.fg {
-                    Some(Color::Rgb(r, g, b)) => (r, g, b),
-                    _ => *fg,
-                };
-                style.fg(rgb(mix(*bg, from, k)))
-            }
-            Theme::Basic if k < 0.5 => style.fg(Color::DarkGray),
-            Theme::Mono if k < 0.5 => style.add_modifier(Modifier::DIM),
-            _ => style,
+            _ => Style::new().add_modifier(Modifier::REVERSED),
         }
     }
 }
@@ -254,8 +215,9 @@ mod tests {
         for (bg, fg) in [((0x17, 0x18, 0x1b), (0xd9, 0xd8, 0xd3)), ((0, 0, 0), (255, 255, 255)),
                          ((255, 255, 255), (0x20, 0x20, 0x20)), ((0x1e, 5, 5), (0xf0, 0x85, 0x70)), ((0xfd, 0xf6, 0xe3), (0x40, 0x50, 0x55))] {
             let t = Theme::Full { bg, fg };
-            let mut styles = vec![("accent", t.accent()), ("online", t.online()), ("warn", t.warn()), ("code", t.code())];
-            styles.extend((0..6).map(|i| ("person", t.person(i))));
+            let mut styles = vec![("accent", t.accent()), ("warn", t.warn()), ("code", t.code())];
+            styles.push(("head", t.head()));
+            styles.extend((0..6).map(|i| ("label", t.label(i))));
             for (what, s) in styles {
                 let Some(Color::Rgb(r, g, b)) = s.fg else { panic!("{what}") };
                 assert!(contrast((r, g, b), bg) >= 4.4, "{what} {:?} on {bg:?}: {:.1}", (r, g, b), contrast((r, g, b), bg));
@@ -263,13 +225,5 @@ mod tests {
             let Some(Color::Rgb(r, g, b)) = t.dim().fg else { panic!() };
             assert!(contrast((r, g, b), bg) >= 3.0, "dim on {bg:?}: {:.1}", contrast((r, g, b), bg));
         }
-    }
-
-    #[test]
-    fn fading_starts_at_the_background() {
-        let t = DARK;
-        assert_eq!(t.fade(t.accent(), 0.0).fg, Some(Color::Rgb(0x17, 0x18, 0x1b)));
-        assert_eq!(t.fade(t.accent(), 1.0), t.accent());
-        assert_eq!(Theme::Mono.fade(Style::new(), 0.2), Style::new().add_modifier(Modifier::DIM));
     }
 }

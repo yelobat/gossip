@@ -1,5 +1,6 @@
-//! Arranging everyone: groups, labels and colours.
+//! Groups, and the names and colours things have here.
 
+use super::menu::{choice, menu};
 use super::*;
 
 pub struct Group {
@@ -9,24 +10,29 @@ pub struct Group {
     pub members: Vec<String>,
 }
 
-/// What gossipd calls the colours of `Theme::person`.
-const COLOURS: [&str; 6] = ["blue", "pink", "teal", "amber", "green", "violet"];
+/// What gossipd calls the colours of `Theme::label`.
+pub(super) const COLOURS: [&str; 6] = ["blue", "pink", "teal", "amber", "green", "violet"];
 
-/// Which colour someone has: `chosen`, or else always the same.
-pub(super) fn colour_of(id: &str, chosen: &str) -> usize {
-    let any = || id.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize % COLOURS.len();
-    COLOURS.iter().position(|c| *c == chosen).unwrap_or_else(any)
-}
-
-pub(super) fn choice(name: impl Into<String>, note: &str, action: Action) -> Choice {
-    Choice { name: name.into(), also: String::new(), note: note.into(), who: None, colour: None, action }
+/// "claude, docs and sam/rev", or as many as fit in `max` columns.
+pub fn join(names: &[String], max: usize) -> String {
+    for shown in (1..=names.len()).rev() {
+        let left = names.len() - shown;
+        let (first, last) = match left {
+            0 => (&names[..shown - 1], names[shown - 1].clone()),
+            _ => (&names[..shown], format!("{left} more")),
+        };
+        let all = if first.is_empty() { last } else { format!("{} and {last}", first.join(", ")) };
+        if text::width(&all) <= max {
+            return all;
+        }
+    }
+    match names {
+        [one] => text::clip(one, max),
+        _ => text::clip(&format!("{} of them", names.len()), max),
+    }
 }
 
 impl App {
-    pub fn colour(&self, id: &str) -> usize {
-        self.named(id).map_or_else(|| colour_of(id, ""), |p| p.colour)
-    }
-
     /// What someone is called here. Who is gone, or never was a contact, has
     /// only the `name` that came with what they said.
     pub fn called<'a>(&'a self, id: &str, name: &'a str) -> &'a str {
@@ -35,6 +41,10 @@ impl App {
             Some(p) => &p.name,
             None => name,
         }
+    }
+
+    pub fn names(&self, ids: &[String], max: usize) -> String {
+        join(&ids.iter().map(|id| self.called(id, id).to_string()).collect::<Vec<_>>(), max)
     }
 
     pub fn group_of(&self, id: &str) -> Option<&Group> {
@@ -47,24 +57,15 @@ impl App {
         self.groups = v.as_array().into_iter().flatten().map(group).collect();
     }
 
-    /// `g`, `l` or `c` on the page of everyone: for those who are chosen, or
-    /// else for the one at the cursor.
-    pub(super) fn arrange(&mut self, key: char) {
-        let Some(e) = &self.everyone else { return };
-        let ids = if e.tank.chosen.is_empty() { e.at.iter().cloned().collect() } else { e.tank.chosen.clone() };
-        let Some(first) = ids.first().cloned() else { return self.say("Choose someone first") };
-        match key {
-            'c' => self.act(Action::Colours(ids)),
-            'l' if ids.len() > 1 => self.say("Everyone needs their own label: choose one of them"),
-            'l' => self.prompt(What::Label { id: first }),
-            _ => match self.group_of(&first).filter(|g| ids.iter().all(|id| g.members.contains(id))) {
-                Some(g) => self.show(self.group_menu(g, &ids)),
-                None => self.prompt(What::Group { ids }),
-            },
-        }
+    pub(super) fn set_labels(&mut self, v: &Value) {
+        let colour = |l: &Value| COLOURS.iter().position(|c| l["colour"] == **c).unwrap_or(0);
+        self.labels = v["labels"].as_array().into_iter().flatten().map(|l| (text::line(&s(l, "name")), colour(l))).collect();
+        let names = |v: &Value| v.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(text::line)).collect();
+        self.labelled = v["on"].as_object().into_iter().flatten().map(|(id, v)| (id.clone(), names(v))).collect();
     }
 
-    fn group_menu(&self, g: &Group, ids: &[String]) -> Over {
+    /// What can be done with a group.
+    pub(super) fn group_menu(&self, g: &Group) -> Over {
         let set = |change: Value, said: String| {
             let mut params = json!({"name": g.name});
             params.as_object_mut().expect("an object").extend(change.as_object().cloned().unwrap_or_default());
@@ -72,34 +73,19 @@ impl App {
         };
         let here: Vec<String> = g.members.iter().filter(|m| self.named(m).is_some()).cloned().collect();
         let ours: Vec<String> = here.iter().filter(|m| account(m) == self.me).cloned().collect();
-        let mut list = vec![choice("Write to all of them", "", Action::Choose(here.clone()))];
+        let mut list = vec![choice('w', "Write to all of them", "", Action::Prompt(What::Tell { to: here.clone() }))];
         // It can only hold agents of ours.
         if g.only || !ours.is_empty() {
             let (who, talk) = (self.names(&ours, 30), if ours.len() == 1 { "talks" } else { "talk" });
             list.push(match g.only {
-                false => choice("Only among themselves", "off", set(json!({"only": true}), format!("{who} now {talk} only to others in {}, and to you", g.name))),
-                true => choice("Only among themselves", "on", set(json!({"only": false}), format!("The agents in {} can talk to everyone again", g.name))),
+                false => choice('o', "Only among themselves", "off", set(json!({"only": true}), format!("{who} now {talk} only to others in {}, and to you", g.name))),
+                true => choice('o', "Only among themselves", "on", set(json!({"only": false}), format!("The agents in {} can talk to everyone again", g.name))),
             });
         }
-        list.push(choice("Another name", "", Action::Prompt(What::Rename { group: g.name.clone() })));
-        if ids.len() < here.len() {
-            let left: Vec<&String> = g.members.iter().filter(|m| !ids.contains(m)).collect();
-            let who = self.names(ids, 30);
-            let free = if g.only && ids.iter().any(|id| account(id) == self.me) { ", and can talk to everyone again" } else { "" };
-            list.push(choice(format!("Take {who} out"), "", set(json!({"members": left}), format!("{who} left {}{free}", g.name))));
-        }
+        list.push(choice('n', "Another name", "", Action::Prompt(What::Rename { group: g.name.clone() })));
         let end = if g.only { "its agents can talk to everyone again" } else { "everyone in it stays" };
-        list.push(choice("Break up", "", set(json!({"members": []}), format!("{} is broken up; {end}", g.name))));
-        Over::Pick { title: format!("{}: {}", g.name, self.names(&here, 44)), list, pick: 0 }
-    }
-
-    pub(super) fn colours(&self, ids: Vec<String>) -> Over {
-        let title = format!("A colour for {}", self.names(&ids, 40));
-        let named = |colour: &str| colour[..1].to_uppercase() + &colour[1..];
-        let call = |colour: &str| Action::Call("look/set", json!({"ids": ids, "colour": colour}), String::new());
-        let mut list: Vec<Choice> = COLOURS.iter().enumerate().map(|(i, c)| Choice { colour: Some(i), ..choice(named(c), "", call(c)) }).collect();
-        list.push(choice("Automatic", "", call("")));
-        Over::Pick { title, list, pick: 0 }
+        list.push(choice('x', "Break up", "", set(json!({"members": []}), format!("{} is broken up; {end}", g.name))));
+        menu(format!("{}: {}", g.name, self.names(&here, 44)), list)
     }
 
     /// Put `ids` into the group `name`, with those who are in it already.
@@ -121,15 +107,6 @@ impl App {
         };
         members.extend(ids.into_iter().filter(|id| !members.contains(id)).collect::<Vec<_>>());
         self.ask(if said.is_empty() { Tag::Say("") } else { Tag::Done(said) }, "group/set", json!({"name": name, "members": members}));
-        self.choose(Vec::new());
-    }
-
-    /// Choose `ids` to write to; nobody lets go of those who are.
-    pub(super) fn choose(&mut self, mut ids: Vec<String>) {
-        let now = self.now;
-        let Some(e) = &mut self.everyone else { return };
-        ids.retain(|id| e.tank.find(id).is_some());
-        e.writing = !ids.is_empty();
-        e.tank.choose(ids, now);
+        self.status.marked.clear();
     }
 }

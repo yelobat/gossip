@@ -4,37 +4,35 @@
 use std::collections::HashMap;
 
 use gossip_client::serde_json::{json, Value};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::edit::Edit;
 use crate::plain::{parse_command, pick_contact, Command};
 use crate::{paths, rich, text, ui};
 
-mod everyone;
 mod files;
 mod groups;
+mod menu;
+mod status;
 mod talks;
 mod trust;
-pub use everyone::{join, Everyone, WORDS};
-pub use files::{File, Files, Form, Line, MOMENTS};
-pub use groups::Group;
-pub use talks::{Entry, Pair, Section};
+pub use files::{File, Form, Picture};
+pub use groups::{join, Group};
+#[cfg(test)]
+pub use menu::letters;
+pub use status::{Only, Status};
+pub use talks::Pair;
+use groups::COLOURS;
 pub use trust::Grant;
 
 /// How much of a conversation is loaded at first; scrolling up doubles it.
 const PAGE: u32 = 200;
-/// How long a finished transfer stays in view.
-const LINGER: f64 = 8.0;
-/// How long the way a message went is shown moving.
-pub const TRAFFIC: f64 = 8.0;
-/// How long the logo takes to arrive.
-pub const SPLASH: f64 = 1.1;
+/// So many messages of all conversations are asked for at once.
+const RECENT: u32 = 200;
 
 pub enum Event {
     Key(KeyEvent),
     Paste(String),
-    /// Only while asked for; see `Effect::Mouse`.
-    Mouse(MouseEvent),
     Focus(bool),
     Resize(u16, u16),
     /// Something the daemon says by itself.
@@ -54,10 +52,8 @@ pub enum Effect {
     /// `slow` requests must not hold up the others.
     Ask { tag: Tag, method: &'static str, params: Value, slow: bool },
     Copy(String),
-    /// Show where a file is, in the system's file manager.
+    /// Open a file with the system's program for it, or show where it is.
     Show(String),
-    /// Take the mouse from the terminal, or give it back.
-    Mouse(bool),
     Quit,
 }
 
@@ -67,12 +63,20 @@ pub enum Tag {
     People,
     /// Who talks with whom.
     Pairs,
-    Transfers,
+    /// Who the person here is.
+    Me,
     Talk(String),
+    /// Messages of all conversations: the last ones, those before them, and
+    /// those with these words.
     Recent,
+    Older,
+    Found(String),
     Groups,
+    Labels,
     Trust,
     Files,
+    /// A small picture of the file with this key.
+    Picture(String),
     /// What is inside the file with this key.
     Inside(String),
     /// How much is in the folder at this path, and that it is packed.
@@ -84,8 +88,6 @@ pub enum Tag {
     Added,
     Removed(String),
     Sent { to: String, text: String },
-    /// The same, to several at once.
-    Told { to: String, text: String },
     /// Say this if it worked, with `{field}` filled in from the answer.
     Say(&'static str),
     Done(String),
@@ -110,7 +112,6 @@ pub struct Agent {
     pub folder: String,
     pub since: Option<f64>,
     pub sessions: u64,
-    pub seen: f64,
     pub sent: u64,
     pub received: u64,
     /// It waits for a message, from this address or (empty) from anyone.
@@ -139,10 +140,9 @@ pub fn account(id: &str) -> &str {
 
 pub struct Person {
     pub id: String,
-    /// The label they were given here, or else their own.
+    /// What they are called here, or else their own.
     pub name: String,
     pub real: String,
-    pub colour: usize,
     pub online: bool,
     pub path: Option<String>,
     pub unread: u64,
@@ -158,9 +158,6 @@ pub struct Person {
     /// One of our own agents.
     pub own: bool,
     pub last: Option<Last>,
-    /// When they came or went, and when something new arrived.
-    pub moved: f64,
-    pub wrote: f64,
 }
 
 #[derive(Clone)]
@@ -185,7 +182,6 @@ pub struct Msg {
     pub held: bool,
     /// Why a file of ours will not get there.
     pub failed: Option<String>,
-    pub born: f64,
 }
 
 #[derive(Default)]
@@ -239,60 +235,13 @@ impl Talk {
     }
 }
 
-pub struct Offer {
-    pub id: String,
-    /// The conversation it belongs to.
-    pub page: String,
-    pub from_name: String,
-    /// The agent of ours it is for, if any.
-    pub for_name: String,
-    pub name: String,
-    pub size: u64,
-    pub born: f64,
-}
-
-pub struct Transfer {
-    pub id: String,
-    pub to: String,
-    /// The agent of ours that sends it, if any.
-    pub by: String,
-    pub to_name: String,
-    pub name: String,
-    pub size: u64,
-    pub sent: u64,
-    pub state: String,
-    pub error: String,
-    /// Time and bytes when it began moving, for the speed.
-    from: Option<(f64, u64)>,
-    pub ended: Option<f64>,
-    /// The drawn share, which glides after the real one.
-    pub shown: f32,
-}
-
-impl Transfer {
-    pub fn share(&self) -> f32 {
-        if self.state == "done" { 1.0 } else { (self.sent as f64 / self.size.max(1) as f64).min(1.0) as f32 }
-    }
-
-    pub fn speed(&self, now: f64) -> Option<u64> {
-        let (at, sent) = self.from?;
-        let time = self.ended.unwrap_or(now) - at;
-        (time > 0.4).then(|| (self.sent.saturating_sub(sent) as f64 / time) as u64)
-    }
-
-    pub fn active(&self) -> bool {
-        matches!(self.state.as_str(), "preparing" | "sending")
-    }
-}
-
 pub struct Toast {
     pub text: String,
     pub bad: bool,
-    pub born: f64,
     pub until: f64,
 }
 
-/// What lies over the conversation.
+/// What is asked at the bottom of the screen.
 pub enum Over {
     Find { edit: Edit, pick: usize },
     Ask { what: What, edit: Edit, pick: Option<usize>, pasted: bool },
@@ -300,6 +249,7 @@ pub enum Over {
     /// Whether `id` may give our `agent` work; and until when they could as
     /// this was opened.
     Trust { agent: String, id: String, until: Option<f64>, pick: usize },
+    Send(Form),
     Page { page: Page, up: usize },
 }
 
@@ -307,14 +257,22 @@ pub enum Over {
 pub enum What {
     Ticket,
     Name { ticket: String },
-    SendFile { to: String },
+    /// To these, or to whoever is chosen then.
+    SendFile { to: Vec<String> },
+    /// The same message to each.
+    Tell { to: Vec<String> },
+    /// Of the page, show only this.
+    Only,
+    MyName,
     SaveOffer { id: String },
     Downloads,
     Backup,
     Remove { id: String },
     Group { ids: Vec<String> },
     Rename { group: String },
-    Label { id: String },
+    NewLabel { ids: Vec<String> },
+    RenameLabel { name: String },
+    Called { id: String },
     /// How long `id` may give our `agent` work; and until when they could as
     /// this was asked.
     Trust { agent: String, id: String, until: Option<f64> },
@@ -337,9 +295,8 @@ pub enum Page {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Open(String),
-    Everyone,
-    /// The page of files.
-    Sent,
+    /// Back to the page with everything.
+    Status,
     Add,
     SendFile,
     Page(Page),
@@ -351,9 +308,14 @@ pub enum Action {
     MyId,
     Quit,
     Prompt(What),
-    Colours(Vec<String>),
-    /// Write to these.
-    Choose(Vec<String>),
+    /// Save an offered file; `always` do so with those of this account
+    /// ("accept"), or unpack them ("unpack").
+    Accept { id: String, with: String, unpack: bool, always: &'static str },
+    Labels,
+    ChangeLabel(String),
+    /// Put these into the group.
+    Group(String, Vec<String>),
+    AboutGroup(String),
     /// Whether somebody may give our agent work: its name, and who.
     Trust(String, String),
     /// `F5`.
@@ -362,21 +324,15 @@ pub enum Action {
     Call(&'static str, Value, String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Eyes {
-    Open,
-    Closed,
-    Left,
-    Right,
-}
-
 pub struct Choice {
+    /// The key that chooses it.
+    pub key: char,
     pub name: String,
     /// Also found by this.
     pub also: String,
     pub note: String,
-    /// Somebody: whether they are an agent, and whether they are there.
-    pub who: Option<(bool, bool)>,
+    /// Somebody: whether they are there.
+    pub online: Option<bool>,
     pub colour: Option<usize>,
     pub action: Action,
 }
@@ -386,11 +342,10 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/ticket", "", "show your ticket, to be added"),
     ("/agent", "", "let an agent write here"),
     ("/to", "<name>", "talk to someone"),
-    ("/everyone", "", "who talks to whom, and telling several at once"),
+    ("/status", "", "everything: who, what was said, and files"),
     ("/file", "<path>", "send a file or folder"),
     ("/accept", "[folder]", "save the offered file"),
     ("/decline", "", "decline the offered file"),
-    ("/transfers", "", "files on their way, and what came"),
     ("/files", "accept|reject|ask", "what to do with files from everyone"),
     ("/allow", "<name>", "save their files without asking"),
     ("/ask", "<name>", "ask about each of their files"),
@@ -426,21 +381,19 @@ pub fn words(kind: &str, body: &str) -> String {
 }
 
 pub struct App {
-    /// Seconds since the app started, for motion; and since 1970, for dates.
+    /// Seconds since the app started, and since 1970.
     pub now: f64,
     /// How many folders were packed.
     packs: u64,
     pub clock: f64,
     pub size: (u16, u16),
     pub me: String,
+    /// What the person is called.
+    pub name: String,
     pub linked: bool,
     pub focused: bool,
-    /// No animation.
-    pub still: bool,
-    /// No colours to draw blobs with.
-    pub flat: bool,
-    /// Whether the start-up screen was cut short.
-    hurry: bool,
+    /// The colour behind pictures, if there can be any.
+    pub paper: Option<[u8; 3]>,
     /// Did the last copy work? `None`: the terminal was asked, and doesn't say.
     pub copied: Option<bool>,
     /// `None` until the first answer.
@@ -450,16 +403,31 @@ pub struct App {
     /// Who may give our agents work. `None` until it is known.
     pub trust: Option<Vec<Grant>>,
     pub groups: Vec<Group>,
+    /// Each with its colour, and what has which.
+    pub labels: Vec<(String, usize)>,
+    pub labelled: HashMap<String, Vec<String>>,
+    pub status: Status,
+    /// The conversation in view. None: the page with everything.
     pub current: Option<String>,
-    pub opened: f64,
     pub talks: HashMap<String, Talk>,
-    pub offers: Vec<Offer>,
-    pub transfers: Vec<Transfer>,
+    /// The last messages of all conversations, the newest last, and whether
+    /// there are no older ones.
+    pub recent: Vec<Msg>,
+    pub recent_all: bool,
+    older_asked: bool,
+    /// The same with the words that were asked for.
+    pub found: Option<Vec<Msg>>,
+    /// The newest first.
+    pub files: Vec<File>,
+    pub files_all: bool,
+    files_limit: u32,
+    files_asked: bool,
+    files_stale: bool,
+    /// What is inside packages, and small pictures, by the key of the file.
+    pub inside: HashMap<String, Value>,
+    pub pictures: Vec<Picture>,
     pub toast: Option<Toast>,
     pub over: Option<Over>,
-    pub over_since: f64,
-    /// Covers the conversation.
-    pub everyone: Option<Everyone>,
     pub ticket: Option<(String, Option<String>)>,
     /// What starts an agent of ours, for Claude Code.
     pub agent_command: String,
@@ -471,7 +439,6 @@ pub struct App {
     quit_until: f64,
     stale: bool,
     asked: bool,
-    mouse: bool,
     out: Vec<Effect>,
 }
 
@@ -487,25 +454,33 @@ impl App {
             clock: 0.0,
             size: (80, 24),
             me,
+            name: "You".into(),
             linked: false,
             focused: true,
-            still: false,
-            flat: false,
-            hurry: false,
+            paper: None,
             copied: None,
             people: None,
             pairs: None,
             trust: None,
             groups: Vec::new(),
+            labels: Vec::new(),
+            labelled: HashMap::new(),
+            status: Status::default(),
             current: None,
-            opened: -9.0,
             talks: HashMap::new(),
-            offers: Vec::new(),
-            transfers: Vec::new(),
+            recent: Vec::new(),
+            recent_all: true,
+            older_asked: false,
+            found: None,
+            files: Vec::new(),
+            files_all: true,
+            files_limit: 0,
+            files_asked: false,
+            files_stale: false,
+            inside: HashMap::new(),
+            pictures: Vec::new(),
             toast: None,
             over: None,
-            over_since: -9.0,
-            everyone: None,
             ticket: None,
             agent_command: String::new(),
             mcp_missing: None,
@@ -514,7 +489,6 @@ impl App {
             quit_until: -1.0,
             stale: false,
             asked: false,
-            mouse: false,
             out: Vec::new(),
         }
     }
@@ -523,11 +497,10 @@ impl App {
         match event {
             Event::Key(k) => self.key(k),
             Event::Paste(p) => self.paste(p),
-            Event::Mouse(m) => self.mouse(m),
             Event::Focus(f) => {
                 self.focused = f;
-                if let (true, None) = (f, &self.everyone) {
-                    self.uncovered();
+                if let (true, Some(id)) = (f, self.current.clone()) {
+                    self.note_fresh(&id);
                 }
             }
             Event::Resize(w, h) => self.size = (w, h),
@@ -536,25 +509,18 @@ impl App {
             Event::Lost => {
                 self.linked = false;
                 self.asked = false;
-                self.offers.clear();
                 // Without the daemon there is no telling.
                 self.people.iter_mut().flatten().for_each(|p| p.online = false);
+                if let Some(Over::Send(form)) = &mut self.over {
+                    form.packing = None;
+                }
             }
             Event::Linked => {
-                if self.everyone.is_some() {
-                    self.ask(Tag::Recent, "msg/recent", json!({"limit": 50}));
-                }
-                if let Some(f) = self.everyone.as_mut().and_then(|e| e.files.as_mut()) {
-                    f.start_again();
-                    self.ask_files();
-                }
                 self.linked = true;
-                self.stale = true;
-                self.ask(Tag::Groups, "group/list", json!({}));
+                (self.files_asked, self.older_asked) = (false, false);
                 // What changed meanwhile did not change now.
                 self.trust = None;
-                self.ask(Tag::Trust, "trust/list", json!({}));
-                self.ask(Tag::Transfers, "transfer/list", json!({}));
+                self.refresh();
                 for t in self.talks.values_mut() {
                     (t.loaded, t.loading) = (false, 0);
                     t.late.clear();
@@ -573,20 +539,24 @@ impl App {
         std::mem::take(&mut self.out)
     }
 
-    /// What follows from any change: glide, expire, mark read, refresh.
+    /// Ask for all that is on the page.
+    fn refresh(&mut self) {
+        self.stale = true;
+        self.ask(Tag::Me, "identity/get", json!({}));
+        self.ask(Tag::Groups, "group/list", json!({}));
+        self.ask(Tag::Labels, "label/list", json!({}));
+        self.ask(Tag::Trust, "trust/list", json!({}));
+        self.ask(Tag::Recent, "msg/recent", json!({"limit": RECENT}));
+        self.ask_files();
+    }
+
+    /// What follows from any change: expire, mark read, refresh.
     fn settle(&mut self) {
-        let now = self.now;
-        for t in &mut self.transfers {
-            t.shown += (t.share() - t.shown) * 0.22;
-            if self.still || (t.share() - t.shown).abs() < 0.004 {
-                t.shown = t.share();
-            }
-        }
-        if self.toast.as_ref().is_some_and(|t| now > t.until) {
+        if self.toast.as_ref().is_some_and(|t| self.now > t.until) {
             self.toast = None;
         }
         if let Some(id) = self.current.clone() {
-            let watched = self.linked && self.focused && self.everyone.is_none() && self.talks.get(&id).is_some_and(|t| t.loaded && t.up == 0);
+            let watched = self.linked && self.focused && self.talks.get(&id).is_some_and(|t| t.loaded && t.up == 0);
             let unread = self.person_mut(&id).filter(|p| p.unread > 0);
             if let (true, Some(p)) = (watched, unread) {
                 p.unread = 0;
@@ -598,88 +568,12 @@ impl App {
             self.ask(Tag::People, "contact/list", json!({}));
             self.ask(Tag::Pairs, "conversation/list", json!({}));
         }
-        self.settle_everyone();
-        // Elsewhere it is there to select text with.
-        let mouse = self.everyone.is_some() && self.over.is_none() && self.pictured();
-        if mouse != std::mem::replace(&mut self.mouse, mouse) {
-            self.out.push(Effect::Mouse(mouse));
-        }
     }
 
-    /// When to draw again by ourselves, in seconds; `None` if nothing moves.
+    /// When to draw again by ourselves, in seconds; `None` if nothing changes.
     pub fn next_frame(&self) -> Option<f64> {
-        const FAST: f64 = 0.033;
-        let now = self.now;
-        let since = |t: f64, span: f64| now - t < span;
-        let person = self.person();
-        let waiting = self.linked && self.everyone.is_none() && person.is_some_and(|p| p.online)
-            && self.talk().is_some_and(|t| t.msgs.iter().rev().take(30).any(|m| m.mine && !m.delivered && m.failed.is_none()));
-        let lingering = self.transfers.iter().filter_map(|t| t.ended).map(|e| e + LINGER - now);
-        let ends = lingering.chain(self.toast.as_ref().map(|t| t.until - now)).filter(|d| *d > 0.0);
-        let agents = self.people.iter().flatten().filter(|p| p.agent.is_some() && !self.still && self.focused && self.files().is_none());
-        let faces = agents.filter_map(|p| Some(self.face(p).1 - now).filter(|d| d.is_finite()));
-        let next = ends.chain(faces).chain(self.everyone_changes()).chain(self.quiet_in()).chain(self.time_runs()).fold(f64::INFINITY, f64::min) + 0.01;
-        if self.still {
-            return next.is_finite().then_some(next);
-        }
-        let moving = since(SPLASH, 0.4)
-            || since(self.over_since, 0.3)
-            || since(self.opened, 0.6)
-            || self.everyone.as_ref().is_some_and(|e| e.tank.moving() || since(e.opened, 0.3))
-            || self.toast.as_ref().is_some_and(|t| since(t.born, 0.4))
-            || self.transfers.iter().any(|t| t.shown != t.share())
-            || self.offers.iter().any(|o| since(o.born, 0.8))
-            || self.people.iter().flatten().any(|p| since(p.moved, 1.0) || since(p.wrote, 1.2))
-            || self.talk().is_some_and(|t| t.msgs.last().is_some_and(|m| since(m.born, 0.6)));
-        if moving {
-            Some(FAST)
-        } else if self.pairs.iter().flatten().any(|c| !c.ours.is_empty() && since(c.wrote, TRAFFIC)) {
-            // A light runs along the arrow; see `ui::way`.
-            Some(next.min(0.16))
-        } else if self.files().is_some_and(|f| f.list.iter().any(File::moving)) {
-            // Pieces travel.
-            Some(next.min(0.08))
-        } else if waiting || !self.linked || self.people.is_none() || self.transfers.iter().any(Transfer::active) {
-            Some(next.min(0.12))
-        } else {
-            next.is_finite().then_some(next)
-        }
-    }
-
-    /// What an agent's eyes do, and until when.
-    pub fn face(&self, p: &Person) -> (Eyes, f64) {
-        let now = self.now;
-        let agent = p.agent.as_ref();
-        if !p.online {
-            return (Eyes::Closed, f64::INFINITY);
-        }
-        if self.still {
-            return (Eyes::Open, f64::INFINITY);
-        }
-        if now - p.moved < 0.35 {
-            return (Eyes::Closed, p.moved + 0.35);
-        }
-        if agent.is_some_and(|a| a.waiting.is_some()) {
-            let step = (now / 0.9).floor();
-            let eyes = [Eyes::Left, Eyes::Open, Eyes::Right, Eyes::Open][step as usize % 4];
-            return (eyes, (step + 1.0) * 0.9);
-        }
-        // Each blinks now and then, in its own time.
-        let n = p.id.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-        let every = 4.0 + (n % 30) as f64 / 10.0;
-        let round = (now / every).floor() * every;
-        if now - round < 0.15 { (Eyes::Closed, round + 0.15) } else { (Eyes::Open, round + every) }
-    }
-
-    /// How far along something is that began at `since` and takes `span`.
-    pub fn k(&self, since: f64, span: f64) -> f32 {
-        if self.still { 1.0 } else { ((self.now - since) / span).clamp(0.0, 1.0) as f32 }
-    }
-
-    /// Still starting up. Never longer than it takes, but for one second
-    /// that lets the logo arrive; any key ends that.
-    pub fn splash(&self) -> bool {
-        self.people.is_none() || !(self.still || self.hurry) && self.now < SPLASH
+        let ends = self.toast.as_ref().map(|t| t.until - self.now).filter(|d| *d > 0.0);
+        self.time_runs().chain(ends).min_by(f64::total_cmp).map(|d| d + 0.01)
     }
 
     // ---- looking things up
@@ -717,8 +611,8 @@ impl App {
     }
 
     /// The offer the keys act on: the oldest in the conversation in view.
-    pub fn offer(&self) -> Option<&Offer> {
-        self.offers.iter().find(|o| Some(&o.page) == self.current.as_ref() && self.everyone.is_none())
+    pub fn offer(&self) -> Option<&File> {
+        self.offers().find(|f| Some(self.page_of(&f.from, &f.to)) == self.current)
     }
 
     /// Who sent this and to whom; what the daemon leaves out is us.
@@ -745,25 +639,17 @@ impl App {
             body: s(m, "body"),
             ts: m["ts"].as_f64().unwrap_or(0.0),
             failed: m["failed"].as_str().map(text::line),
-            born: self.now,
         }
     }
 
     pub fn unread(&self) -> u64 {
-        self.people.iter().flatten().map(|p| p.unread).sum::<u64>() + self.offers.len() as u64
-    }
-
-    /// Transfers worth a place in the side column.
-    pub fn moving(&self) -> impl Iterator<Item = &Transfer> {
-        let now = self.now;
-        let about_to = |t: &Transfer| t.state == "waiting" && self.named(&t.to).is_some_and(|p| p.online);
-        self.transfers.iter().filter(move |t| t.active() || about_to(t) || t.ended.is_some_and(|e| now - e < LINGER))
+        self.people.iter().flatten().map(|p| p.unread).sum::<u64>() + self.offers().count() as u64
     }
 
     /// Commands that fit what is typed so far.
     pub fn slashes(&self) -> Vec<&'static (&'static str, &'static str, &'static str)> {
         let t = &self.draft().text;
-        if self.over.is_some() || self.everyone.is_some() || !t.starts_with('/') || t.contains(char::is_whitespace) {
+        if self.over.is_some() || !t.starts_with('/') || t.contains(char::is_whitespace) {
             return Vec::new();
         }
         COMMANDS.iter().filter(|(name, ..)| name.starts_with(t.as_str())).collect()
@@ -797,12 +683,11 @@ impl App {
 
     fn toast(&mut self, text: String, bad: bool) {
         let read = 2.5 + text.chars().count() as f64 * 0.05;
-        self.toast = Some(Toast { text, bad, born: self.now, until: self.now + read });
+        self.toast = Some(Toast { text, bad, until: self.now + read });
     }
 
     fn show(&mut self, over: Over) {
         self.over = Some(over);
-        self.over_since = self.now;
     }
 
     fn prompt(&mut self, what: What) {
@@ -812,7 +697,9 @@ impl App {
         } else {
             Edit::new(match &what {
                 What::Rename { group } => group,
-                What::Label { id } => self.named(id).filter(|p| p.name != p.real).map_or("", |p| &p.name),
+                What::RenameLabel { name } => name,
+                What::MyName => &self.name,
+                What::Called { id } => self.named(id).filter(|p| p.name != p.real).map_or("", |p| &p.name),
                 _ => "",
             })
         };
@@ -841,11 +728,7 @@ impl App {
     }
 
     pub fn open(&mut self, id: &str) {
-        let covered = self.everyone.take().is_some();
         if self.current.as_deref() == Some(id) {
-            if covered {
-                self.uncovered();
-            }
             return;
         }
         if let Some(old) = self.current.take().and_then(|c| self.talks.get_mut(&c)) {
@@ -853,7 +736,6 @@ impl App {
         }
         let started = !self.talks.contains_key(id);
         self.current = Some(id.to_string());
-        self.opened = self.now;
         self.slash = 0;
         let unread = self.named(id).map_or(0, |p| p.unread);
         let loose = if started { std::mem::take(&mut self.loose) } else { Edit::default() };
@@ -881,20 +763,20 @@ impl App {
         }
     }
 
-    fn step(&mut self, by: isize) {
-        let list = self.entries();
-        let at = list.iter().position(|e| Some(e.id) == self.current.as_deref());
-        let next = at.map_or(0, |i| (i as isize + by).clamp(0, (list.len() as isize - 1).max(0)) as usize);
-        let Some(id) = list.get(next).map(|e| e.id.to_string()) else { return };
-        self.open(&id);
+    /// Back to the page with everything, to the line it was on.
+    fn leave(&mut self) {
+        if let Some(old) = self.current.take().and_then(|c| self.talks.get_mut(&c)) {
+            (old.fresh, old.up) = (None, 0);
+        }
     }
 
-    /// The next conversation, after the one in view, with something new.
+    /// The next conversation with something new, if any.
     fn next_new(&mut self) {
-        let list = self.entries();
-        let at = list.iter().position(|e| Some(e.id) == self.current.as_deref()).map_or(0, |i| i + 1);
-        let has = |e: &&Entry| Some(e.id) != self.current.as_deref() && e.section == Section::NeedsYou;
-        match list[at..].iter().chain(&list[..at]).find(has).map(|e| e.id.to_string()) {
+        let away = |id: &String| Some(id) != self.current.as_ref();
+        let offers = self.offers().map(|f| self.page_of(&f.from, &f.to));
+        let unread = self.people.iter().flatten().filter(|p| p.unread > 0).map(|p| p.id.clone());
+        let next = offers.chain(unread).find(away);
+        match next {
             Some(id) => self.open(&id),
             None => self.say("Nothing new"),
         }
@@ -924,8 +806,9 @@ impl App {
 
     /// F2, F3, F4. With no offer in view, go to one first instead.
     fn answer_key(&mut self, key: u8) {
-        let Some(id) = self.offer().map(|o| o.id.clone()) else {
-            match self.offers.first().map(|o| o.page.clone()) {
+        let Some(id) = self.offer().map(|o| o.offer.clone()) else {
+            let first = self.offers().next().map(|f| self.page_of(&f.from, &f.to));
+            match first {
                 Some(from) => self.open(&from),
                 None => self.say("No file is waiting for an answer"),
             }
@@ -938,17 +821,9 @@ impl App {
         }
     }
 
-    fn send_file(&mut self, to: String, path: &str) {
-        let path = paths::expand(path);
-        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        self.say(format!("Preparing {}", text::line(&name)));
-        self.ask_slow(Tag::Say(""), "blob/send", json!({"to": to, "path": path}));
-    }
-
     // ---- keys
 
     fn key(&mut self, k: KeyEvent) {
-        self.hurry = true;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL) && !k.modifiers.contains(KeyModifiers::ALT);
         let alt = k.modifiers.contains(KeyModifiers::ALT) && !k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
@@ -969,33 +844,35 @@ impl App {
             KeyCode::Char('n') if ctrl => return self.prompt(What::Ticket),
             KeyCode::Char('t') if ctrl => return self.page(Page::Ticket),
             KeyCode::Char('o') if ctrl => return self.act(Action::SendFile),
-            KeyCode::Char('y') if ctrl && self.over.is_none() && self.everyone.is_none() => return self.copy(),
+            KeyCode::Char('y') if ctrl && self.over.is_none() && self.current.is_some() => return self.copy(),
             KeyCode::F(1) => return self.page(Page::Help),
             KeyCode::F(6) => {
                 self.over = None;
-                return self.turn_page();
+                return self.leave();
             }
             _ => {}
         }
         if self.over.is_some() {
             return self.key_over(k);
         }
-        if self.files().is_some() || self.everyone.is_some() && !matches!(k.code, KeyCode::F(2..=4)) {
-            return self.key_everyone(k);
+        if self.current.is_none() && !matches!(k.code, KeyCode::F(2..=4)) {
+            if !ctrl {
+                self.key_status(k);
+            }
+            return;
         }
         let page = ui::extent(self).1.saturating_sub(2).max(1) as isize;
         match k.code {
             KeyCode::F(n @ 2..=4) => self.answer_key(n),
             KeyCode::F(5) => self.ask_trust(),
             KeyCode::F(8) if self.deaf() => self.page(Page::Listen),
-            KeyCode::Up | KeyCode::Down if alt || ctrl => self.step(if k.code == KeyCode::Up { -1 } else { 1 }),
             KeyCode::PageUp => self.scroll(page),
             KeyCode::PageDown => self.scroll(-page),
             KeyCode::Home if ctrl => self.scroll(isize::MAX),
             KeyCode::End if ctrl => self.scroll(isize::MIN + 1),
             KeyCode::Esc => {
                 self.toast = None;
-                self.scroll(isize::MIN + 1);
+                self.leave();
             }
             KeyCode::Tab | KeyCode::BackTab => match self.slashes().get(self.slash).copied() {
                 Some((name, args, _)) => {
@@ -1048,9 +925,20 @@ impl App {
         if let Some(Over::Find { edit, .. } | Over::Ask { edit, .. }) = &mut self.over {
             return edit.insert(p.trim());
         }
+        if let Some(Over::Send(form)) = &mut self.over {
+            if paths::dropped(&p).is_some() && form.packing.is_none() {
+                let (to, path) = (std::mem::take(&mut form.to), p.trim().to_string());
+                self.start_form(vec![path], to);
+            }
+            return;
+        }
         self.over = None;
-        if self.everyone.is_some() && !is_ticket(&p) {
-            return self.paste_everyone(&p);
+        if self.current.is_none() {
+            return match (is_ticket(&p), paths::dropped(&p)) {
+                (true, _) => self.show(Over::Ask { what: What::Ticket, edit: Edit::new(p.trim()), pick: None, pasted: false }),
+                (_, Some(_)) => self.start_form(vec![p.trim().to_string()], Vec::new()),
+                _ => self.say("Press r first to write to somebody"),
+            };
         }
         // A ticket is for adding someone, and a dropped file is for sending;
         // Esc puts either into the message instead.
@@ -1058,7 +946,7 @@ impl App {
             _ if !self.draft().text.is_empty() => None,
             _ if is_ticket(&p) => Some(What::Ticket),
             // An agent on this computer only needs to know where it is.
-            Some(to) => paths::dropped(&p).filter(|_| account(&to) != self.me).map(|_| What::SendFile { to }),
+            Some(to) => paths::dropped(&p).filter(|_| account(&to) != self.me).map(|_| What::SendFile { to: vec![to] }),
             None => None,
         };
         match what {
@@ -1081,7 +969,7 @@ impl App {
             return;
         }
         let Some(to) = self.writes_to().map(|p| p.id.clone()) else {
-            return self.say("Choose someone first: Ctrl+K finds them, Ctrl+N adds them");
+            return self.say("Nobody gets what is written here");
         };
         if !self.linked {
             return self.warn("Not connected right now. Your message is kept here.");
@@ -1120,7 +1008,7 @@ impl App {
             Command::Add(ticket, name) => self.add(&ticket, name.as_deref().unwrap_or("")),
             Command::Contacts => self.show(Over::Find { edit: Edit::default(), pick: 0 }),
             Command::To(who) if who.is_empty() => self.show(Over::Find { edit: Edit::default(), pick: 0 }),
-            Command::Everyone => self.act(Action::Everyone),
+            Command::Everyone => self.leave(),
             Command::To(who) => done = self.with(&who, |app, id| app.open(&id)),
             Command::Remove(who) => done = self.with(&who, |app, id| app.act(Action::Remove(id))),
             Command::Allow(who) => done = self.with(&who, |app, id| app.act(Action::Files(id, "accept"))),
@@ -1128,10 +1016,10 @@ impl App {
             Command::Ask(who) => done = self.with(&who, |app, id| app.act(Action::Files(id, "ask"))),
             Command::File(path) if path.is_empty() => self.act(Action::SendFile),
             Command::File(path) => match self.person().map(|p| p.id.clone()) {
-                Some(to) => self.send_file(to, &path),
-                None => self.say("Choose someone first with Ctrl+K"),
+                Some(to) => self.start_form(vec![path], vec![to]),
+                None => self.start_form(vec![path], Vec::new()),
             },
-            Command::Transfers => self.act(Action::Sent),
+            Command::Transfers => self.leave(),
             Command::Downloads => self.ask(Tag::Say("Received files are saved to {downloads-dir}"), "status", json!({})),
             Command::SaveDir(dir) if dir.is_empty() => self.prompt(What::Downloads),
             Command::SaveDir(dir) => self.set_downloads(&dir),
@@ -1147,16 +1035,16 @@ impl App {
             },
             Command::Accept(rest) => {
                 let (first, dir) = rest.split_once(char::is_whitespace).unwrap_or((&rest, ""));
-                if self.offers.iter().any(|o| o.id == first) {
+                if self.offers().any(|o| o.offer == first) {
                     self.answer(first.to_string(), true, dir.trim());
-                } else if let Some(id) = self.offer().map(|o| o.id.clone()) {
+                } else if let Some(id) = self.offer().map(|o| o.offer.clone()) {
                     self.answer(id, true, &rest);
                 } else {
                     self.answer_key(2);
                 }
             }
             Command::Decline(id) => {
-                let id = if id.is_empty() { self.offer().map(|o| o.id.clone()) } else { Some(id) };
+                let id = if id.is_empty() { self.offer().map(|o| o.offer.clone()) } else { Some(id) };
                 match id {
                     Some(id) => self.answer(id, false, ""),
                     None => self.answer_key(4),
@@ -1225,22 +1113,12 @@ impl App {
         }
         match action {
             Action::Open(id) => self.open(&id),
-            Action::Everyone => {
-                self.everyone = None;
-                self.show_everyone();
-            }
-            Action::Sent => {
-                self.everyone = None;
-                self.show_everyone();
-                self.turn_page();
-            }
-            Action::SendFile if self.files().is_some() => self.start_form(None),
-            Action::SendFile if self.everyone.is_some() => self.say("Open someone first, then send them the file"),
+            Action::Status => self.leave(),
             Action::Add => self.prompt(What::Ticket),
             Action::SendFile => match self.person().map(|p| p.id.clone()) {
                 Some(to) if account(&to) == self.me => self.say("Your agents are on this computer: just tell them where the file is"),
-                Some(to) => self.prompt(What::SendFile { to }),
-                None => self.say("Choose someone first with Ctrl+K"),
+                Some(to) => self.prompt(What::SendFile { to: vec![to] }),
+                None => self.prompt(What::SendFile { to: Vec::new() }),
             },
             Action::Page(p) => self.page(p),
             Action::Files(id, rule) => {
@@ -1274,8 +1152,30 @@ impl App {
             }
             Action::Quit => self.out.push(Effect::Quit),
             Action::Prompt(what) => self.prompt(what),
-            Action::Colours(ids) => self.show(self.colours(ids)),
-            Action::Choose(ids) => self.choose(ids),
+            Action::Accept { id, with, unpack, always } => {
+                if self.cut_off() {
+                    return;
+                }
+                let name = self.called(&with, "them").to_string();
+                match always {
+                    "accept" => self.ask(Tag::Done(format!("Files from {name} are saved without asking")), "config/setContactFilePolicy", json!({"id": with, "policy": "accept"})),
+                    "unpack" => self.ask(Tag::Done(format!("Packages from {name} are unpacked without asking")), "contact/setUnpack", json!({"id": with, "on": true})),
+                    _ => {}
+                }
+                self.ask(Tag::Quiet, "file/respond", json!({"id": id, "accept": true, "unpack": unpack}));
+            }
+            Action::Labels => self.show(self.all_labels()),
+            Action::ChangeLabel(name) => self.show(self.change_label(&name)),
+            Action::Group(name, ids) => {
+                if !self.cut_off() {
+                    self.group(&name, ids);
+                }
+            }
+            Action::AboutGroup(name) => {
+                if let Some(menu) = self.groups.iter().find(|g| g.name == name).map(|g| self.group_menu(g)) {
+                    self.show(menu);
+                }
+            }
             Action::Trust(agent, id) => self.show_trust(agent, id),
             Action::AskTrust => self.ask_trust(),
             Action::Call(method, params, said) => {
@@ -1291,61 +1191,46 @@ impl App {
     /// People and things to do that fit `query`, best first.
     pub fn choices(&self, query: &str) -> Vec<Choice> {
         let mut all: Vec<Choice> = Vec::new();
-        let mut add = |name: String, note: String, action| all.push(Choice { name, also: String::new(), note, who: None, colour: None, action });
+        let mut add = |name: String, note: &str, action| all.push(menu::choice(' ', name, note, action));
         let person = self.person();
         if let Some(p) = person.filter(|p| !p.own) {
-            add(format!("Send {} a file", p.name), "Ctrl+O".into(), Action::SendFile);
+            add(format!("Send {} a file", p.name), "Ctrl+O", Action::SendFile);
         }
-        add("Everyone".into(), "F6".into(), Action::Everyone);
-        add("Add someone".into(), "Ctrl+N".into(), Action::Add);
-        add("My ticket".into(), "Ctrl+T".into(), Action::Page(Page::Ticket));
-        add("Add an agent".into(), String::new(), Action::Page(Page::Agent));
-        add("Make agents answer by themselves".into(), String::new(), Action::Page(Page::Listen));
-        add("Files, sent and received".into(), "F6 F6".into(), Action::Sent);
-        add("Help".into(), "F1".into(), Action::Page(Page::Help));
+        if self.current.is_some() {
+            add("Everything, on one page".into(), "Esc", Action::Status);
+        }
+        add("Add someone".into(), "Ctrl+N", Action::Add);
+        add("My ticket".into(), "Ctrl+T", Action::Page(Page::Ticket));
+        add("Add an agent".into(), "", Action::Page(Page::Agent));
+        add("Make agents answer by themselves".into(), "", Action::Page(Page::Listen));
+        add("Help".into(), "F1", Action::Page(Page::Help));
         if let Some(p) = person.filter(|p| p.agent.is_none()) {
             for (rule, what) in [("ask", "ask me each time"), ("accept", "save without asking"), ("reject", "don't accept")] {
-                let now = if p.files == rule { "now".into() } else { String::new() };
-                add(format!("Files from {}: {what}", p.name), now, Action::Files(p.id.clone(), rule));
+                add(format!("Files from {}: {what}", p.name), if p.files == rule { "now" } else { "" }, Action::Files(p.id.clone(), rule));
             }
-            let (method, params, said) = files::set_unpack(p);
-            let what = if p.unpacks { "leave as they are" } else { "unpack without asking" };
-            add(format!("Packages from {}: {what}", p.name), String::new(), Action::Call(method, params, said));
         }
         if person.is_some() || self.overheard().is_some() {
-            add("Who may give work".into(), "F5".into(), Action::AskTrust);
+            add("Who may give work".into(), "F5", Action::AskTrust);
         }
         if let Some(p) = person {
-            add(format!("Label for {}", p.name), String::new(), Action::Prompt(What::Label { id: p.id.clone() }));
-            add(format!("Colour of {}", p.name), String::new(), Action::Colours(vec![p.id.clone()]));
+            add(format!("Another name for {}", p.name), "", Action::Prompt(What::Called { id: p.id.clone() }));
         }
-        add("Where received files go".into(), String::new(), Action::Downloads);
-        add("Back up my profile".into(), String::new(), Action::Backup);
-        add("My id".into(), String::new(), Action::MyId);
+        add("Where received files go".into(), "", Action::Downloads);
+        add("Back up my profile".into(), "", Action::Backup);
+        add("My id".into(), "", Action::MyId);
         if let Some(p) = person.filter(|p| p.own || p.agent.is_none()) {
-            let what = if p.own { "Forget" } else { "Remove" };
-            add(format!("{what} {}", p.name), String::new(), Action::Remove(p.id.clone()));
+            add(format!("{} {}", if p.own { "Forget" } else { "Remove" }, p.name), "", Action::Remove(p.id.clone()));
         }
-        add("Close gossip".into(), "Ctrl+Q".into(), Action::Quit);
+        add("Close gossip".into(), "Ctrl+Q", Action::Quit);
+        let last = |ts: f64| format!("last message {}", ui::when(ts, self.clock));
         let people = self.people.iter().flatten().map(|p| Choice {
-            name: p.name.clone(),
             also: p.real.clone(),
-            colour: None,
-            note: match &p.last {
-                _ if p.unread > 0 => format!("{} new", p.unread),
-                Some(l) => format!("last message {}", ui::when(l.ts, self.clock)),
-                None => String::new(),
-            },
-            who: Some((p.agent.is_some(), p.online)),
-            action: Action::Open(p.id.clone()),
+            online: Some(p.online),
+            ..menu::choice(' ', p.name.clone(), if p.unread > 0 { format!("{} new", p.unread) } else { p.last.as_ref().map_or(String::new(), |l| last(l.ts)) }, Action::Open(p.id.clone()))
         });
-        let talks = self.pairs.iter().flatten().filter(|c| !c.ours.is_empty()).map(|c| Choice {
-            name: format!("{} ⇄ {}", self.ours(&c.ours).map_or(&c.ours, |p| &p.name), self.called(&c.with, &c.with_name)),
-            also: String::new(),
-            colour: None,
-            note: format!("last message {}", ui::when(c.last.ts, self.clock)),
-            who: None,
-            action: Action::Open(c.id.clone()),
+        let talks = self.pairs.iter().flatten().filter(|c| !c.ours.is_empty()).map(|c| {
+            let name = format!("{} and {}", self.ours(&c.ours).map_or(&c.ours, |p| &p.name), self.called(&c.with, &c.with_name));
+            menu::choice(' ', name, last(c.last.ts), Action::Open(c.id.clone()))
         });
         let q = query.trim().to_lowercase();
         let mut hits: Vec<(u8, Choice)> = people.chain(talks).chain(all).filter_map(|c| Some((fit(&c.name.to_lowercase(), &q).or_else(|| fit(&c.also.to_lowercase(), &q))?, c))).collect();
@@ -1384,9 +1269,15 @@ impl App {
                 }
                 self.over = Some(Over::Find { edit, pick });
             }
+            Over::Send(form) => self.key_form(k, form),
             Over::Pick { title, mut list, mut pick } => {
                 match k.code {
-                    KeyCode::Esc => return,
+                    KeyCode::Esc | KeyCode::Char('q') => return,
+                    KeyCode::Char(c) => {
+                        if let Some(i) = list.iter().position(|o| o.key == c && c != ' ') {
+                            return self.act(list.swap_remove(i).action);
+                        }
+                    }
                     KeyCode::Enter => return self.act(list.swap_remove(pick).action),
                     KeyCode::Up | KeyCode::BackTab => pick = (pick + list.len() - 1) % list.len(),
                     KeyCode::Down | KeyCode::Tab => pick = (pick + 1) % list.len(),
@@ -1398,7 +1289,12 @@ impl App {
                 let mut list = self.trust_panel(&agent, &id, until).2;
                 pick = pick.min(list.len() - 1);
                 match k.code {
-                    KeyCode::Esc => return,
+                    KeyCode::Esc | KeyCode::Char('q') => return,
+                    KeyCode::Char(c) => {
+                        if let Some(i) = list.iter().position(|o| o.key == c) {
+                            return self.act(list.swap_remove(i).action);
+                        }
+                    }
                     KeyCode::Enter => return self.act(list.swap_remove(pick).action),
                     KeyCode::Up | KeyCode::BackTab => pick = (pick + list.len() - 1) % list.len(),
                     KeyCode::Down | KeyCode::Tab => pick = (pick + 1) % list.len(),
@@ -1418,6 +1314,11 @@ impl App {
                             self.draft_mut().insert(&edit.text);
                         }
                         return;
+                    }
+                    KeyCode::Tab if what == What::Only => {
+                        if let Some(name) = self.names_like(&edit.text).into_iter().next() {
+                            edit = Edit::new(&name);
+                        }
                     }
                     KeyCode::Tab => {
                         if let Some(e) = list.get(pick.unwrap_or(0)) {
@@ -1452,11 +1353,25 @@ impl App {
             app.over = Some(Over::Ask { what, edit: edit.clone(), pick: None, pasted });
             app.warn(why);
         };
-        if self.cut_off() {
+        if what != What::Only && self.cut_off() {
             self.over = Some(Over::Ask { what, edit, pick: None, pasted });
             return;
         }
         match what {
+            What::Only => self.show_only(&typed),
+            What::Tell { to } if typed.is_empty() => again(self, What::Tell { to }, "Write something first, or press Esc"),
+            What::Tell { to } => {
+                self.status.marked.clear();
+                // One ordinary message to each: they aren't told about each other.
+                for to in to {
+                    self.ask(Tag::Sent { to: to.clone(), text: typed.clone() }, "msg/send", json!({"to": to, "body": typed}));
+                }
+            }
+            What::MyName if typed.is_empty() => again(self, What::MyName, "Type a name, or press Esc"),
+            What::MyName => {
+                self.ask(Tag::Done(format!("Others see you as {typed} from now on")), "identity/setName", json!({"name": typed}));
+                self.ask(Tag::Me, "identity/get", json!({}));
+            }
             What::Ticket => {
                 let (ticket, name) = typed.split_once(char::is_whitespace).unwrap_or((&typed, ""));
                 if !ticket.starts_with("gossip:") {
@@ -1472,7 +1387,7 @@ impl App {
                 if !paths::expand(&typed).exists() {
                     return again(self, What::SendFile { to }, "There is no such file or folder");
                 }
-                self.send_file(to, &typed);
+                self.start_form(vec![typed], to);
             }
             What::SaveOffer { id } => self.answer(id, true, &typed),
             What::Downloads => self.set_downloads(&typed),
@@ -1492,7 +1407,10 @@ impl App {
             what @ (What::Group { .. } | What::Rename { .. }) if typed.is_empty() => again(self, what, "Give the group a name, or press Esc"),
             What::Group { ids } => self.group(&typed, ids),
             What::Rename { group } => self.ask(Tag::Say(""), "group/set", json!({"name": group, "rename": typed})),
-            What::Label { id } => self.ask(Tag::Say(""), "look/set", json!({"ids": [id], "label": typed})),
+            what @ (What::NewLabel { .. } | What::RenameLabel { .. }) if typed.is_empty() => again(self, what, "Type the label, or press Esc"),
+            What::NewLabel { ids } => self.ask(Tag::Say(""), "label/set", json!({"name": typed, "add": ids})),
+            What::RenameLabel { name } => self.ask(Tag::Say(""), "label/set", json!({"name": name, "rename": typed})),
+            What::Called { id } => self.ask(Tag::Say(""), "look/set", json!({"ids": [id], "label": typed})),
             What::Trust { agent, id, until } => {
                 if let Err(e) = self.trust_for(&agent, &id, until, &typed) {
                     again(self, What::Trust { agent, id, until }, &e);
@@ -1510,8 +1428,12 @@ impl App {
         if let Tag::Packed(n) = tag {
             return self.packed(n, result);
         }
-        if let (Tag::Inside(key), Err(e)) = (&tag, &result) {
-            return self.set_inside(key.clone(), json!({"error": e}));
+        match (&tag, &result) {
+            (Tag::Inside(key), Err(e)) => return drop(self.inside.insert(key.clone(), json!({"error": e}))),
+            (Tag::Picture(key), _) => return self.set_picture(key.clone(), result),
+            (Tag::Files, Err(_)) => self.files_asked = false,
+            (Tag::Older, Err(_)) => self.older_asked = false,
+            _ => {}
         }
         if let Tag::Talk(t) = &tag {
             let t = self.talks.entry(t.clone()).or_default();
@@ -1525,11 +1447,10 @@ impl App {
                     Tag::Sent { to, text } => {
                         self.talks.entry(to).or_default().give_back(&text);
                     }
-                    Tag::Told { to, text } => return self.not_told(to, text, &e),
-                    Tag::People | Tag::Pairs | Tag::Transfers | Tag::Groups | Tag::Trust | Tag::Talk(_) | Tag::Saved(_) if !self.linked => return,
+                    _ if !self.linked && !matches!(tag, Tag::Say(_) | Tag::Done(_) | Tag::Added | Tag::Removed(_) | Tag::Ticket) => return,
                     // An older daemon doesn't keep read marks.
                     Tag::Pairs if e.starts_with("unknown method") => return self.set_pairs(&json!([])),
-                    Tag::Quiet | Tag::Recent | Tag::Groups | Tag::Trust | Tag::About(_) if e.starts_with("unknown method") => return,
+                    Tag::Quiet | Tag::Recent | Tag::Older | Tag::Files | Tag::Groups | Tag::Labels | Tag::Trust | Tag::About(_) if e.starts_with("unknown method") => return,
                     _ => {}
                 }
                 return self.warn(e);
@@ -1538,18 +1459,42 @@ impl App {
         match tag {
             Tag::People => self.set_people(&v),
             Tag::Pairs => self.set_pairs(&v),
-            Tag::Transfers => {
-                for t in v.as_array().into_iter().flatten() {
-                    self.set_transfer(t, true);
-                }
+            Tag::Me => {
+                self.name = text::line(&s(&v, "display-name"));
             }
             Tag::Talk(id) => self.set_talk(&id, &v),
-            Tag::Recent => self.set_recent(&v),
+            Tag::Recent => {
+                let msgs = self.read_messages(&v);
+                // What came since we asked is newer.
+                let since: Vec<Msg> = std::mem::take(&mut self.recent).into_iter().filter(|m| msgs.last().is_none_or(|l| m.ts > l.ts) && msgs.iter().all(|o| o.key != m.key)).collect();
+                self.recent_all = v.as_array().is_none_or(|a| a.len() < RECENT as usize);
+                self.recent = msgs;
+                self.recent.extend(since);
+            }
+            Tag::Older => {
+                self.older_asked = false;
+                self.recent_all = v.as_array().is_none_or(|a| a.len() < RECENT as usize);
+                let mut msgs = self.read_messages(&v);
+                msgs.retain(|m| self.recent.iter().all(|o| o.key != m.key));
+                self.recent.splice(..0, msgs);
+            }
+            Tag::Found(words) => {
+                if self.status.only == Some(Only::Words(words)) {
+                    self.found = Some(self.read_messages(&v));
+                }
+            }
             Tag::Groups => self.set_groups(&v),
+            Tag::Labels => self.set_labels(&v),
             Tag::Trust => self.set_trust(&v),
             Tag::Files => self.set_files(&v),
-            Tag::Inside(key) => self.set_inside(key, v),
-            Tag::About(path) => self.set_about(path, v),
+            Tag::Inside(key) => drop(self.inside.insert(key, v)),
+            Tag::About(path) => {
+                if let Some(Over::Send(form)) = &mut self.over {
+                    if form.folder() == Some(&path) {
+                        form.about = Some(v);
+                    }
+                }
+            }
             Tag::Saved(id) => {
                 let files = v.as_array().into_iter().flatten().filter(|f| f["direction"] == "received");
                 let saved = files.filter_map(|f| Some((s(f, "key"), f["path"].as_str()?.to_string())));
@@ -1565,7 +1510,7 @@ impl App {
             Tag::Added => {
                 let (id, name) = (s(&v, "id"), text::line(&s(&v, "name")));
                 self.stale = true;
-                self.open(&id);
+                self.status.at = format!("p:{id}");
                 match v["warning"].as_str() {
                     Some(w) => self.warn(format!("Added {name}. {w}")),
                     None => self.say(format!("Added {name}. Messages arrive once they have added you too.")),
@@ -1575,11 +1520,7 @@ impl App {
                 self.talks.remove(&id);
                 self.stale = true;
                 self.people.iter_mut().for_each(|p| p.retain(|p| p.id != id));
-                if self.current.take_if(|c| *c == id).is_some() {
-                    if let Some(next) = self.entries().first().map(|e| e.id.to_string()) {
-                        self.open(&next);
-                    }
-                }
+                self.current.take_if(|c| *c == id);
                 let name = text::line(&s(&v, "name"));
                 self.say(match account(&id) == self.me {
                     true => format!("Forgot {name}. It is back as soon as it runs again."),
@@ -1603,23 +1544,20 @@ impl App {
                 self.say(format!("{before}{value}{after}"));
             }
             Tag::Done(said) => self.say(said),
-            Tag::Sent { .. } | Tag::Told { .. } | Tag::Packed(_) | Tag::Quiet => {}
+            Tag::Sent { .. } | Tag::Packed(_) | Tag::Picture(_) | Tag::Quiet => {}
         }
     }
 
     fn set_people(&mut self, v: &Value) {
-        let first = self.people.is_none();
         let old: HashMap<String, Person> = self.people.take().into_iter().flatten().map(|p| (p.id.clone(), p)).collect();
         let mut people: Vec<Person> = v.as_array().into_iter().flatten().map(|c| {
             let id = s(c, "id");
-            let was = old.get(&id);
             let (online, unread) = (c["online"] == true, c["unread"].as_u64().unwrap_or(0));
             let l = &c["last"];
             let (real, label) = (text::line(&s(c, "name")), text::line(&s(c, "label")));
             Person {
                 name: if label.is_empty() { real.clone() } else { label },
                 real,
-                colour: groups::colour_of(&id, &s(c, "colour")),
                 path: c["path"].as_str().map(str::to_string),
                 undelivered: c["undelivered"].as_u64().unwrap_or(0),
                 turned_away: c["turned-away"] == true,
@@ -1633,7 +1571,6 @@ impl App {
                     folder: text::line(&s(c, "folder")),
                     since: c["since"].as_f64(),
                     sessions: c["sessions"].as_u64().unwrap_or(0),
-                    seen: c["seen"].as_f64().unwrap_or(0.0),
                     sent: c["sent"].as_u64().unwrap_or(0),
                     received: c["received"].as_u64().unwrap_or(0),
                     listening: c["listening"].as_bool(),
@@ -1648,16 +1585,6 @@ impl App {
                     mine: l["mine"] == true,
                     from: s(l, "from"),
                 }),
-                moved: match was {
-                    Some(p) if p.online == online => p.moved,
-                    None if first && !online => -9.0,
-                    _ => self.now,
-                },
-                wrote: match was {
-                    Some(p) if unread <= p.unread => p.wrote,
-                    None if first => -9.0,
-                    _ => self.now,
-                },
                 id,
                 online,
                 unread,
@@ -1691,20 +1618,13 @@ impl App {
                 self.warn(format!("{} is no longer among your contacts", p.name));
             }
         }
-        let nobody = people.is_empty();
         self.people = Some(people);
-        // Someone new here needs their own ticket before anything else.
-        if nobody && self.ticket.is_none() {
-            self.ask_slow(Tag::Ticket, "contact/makeTicket", json!({}));
-        }
     }
 
     fn set_talk(&mut self, id: &str, v: &Value) {
         let list = v.as_array().map(Vec::as_slice).unwrap_or_default();
-        let mut msgs: Vec<Msg> = list.iter().filter(|m| shown(&s(m, "kind"))).map(|m| self.msg(m)).collect();
+        let msgs: Vec<Msg> = list.iter().filter(|m| shown(&s(m, "kind"))).map(|m| self.msg(m)).collect();
         let t = self.talks.entry(id.to_string()).or_default();
-        let born: HashMap<&str, f64> = t.msgs.iter().map(|m| (m.key.as_str(), m.born)).collect();
-        msgs.iter_mut().for_each(|m| m.born = born.get(m.key.as_str()).copied().unwrap_or(-9.0));
         t.all = (list.len() as u32) < t.limit;
         let first = t.msgs.is_empty();
         // Only we know of the lines about trust, and when they were.
@@ -1728,36 +1648,8 @@ impl App {
         }
     }
 
-    fn set_transfer(&mut self, v: &Value, listed: bool) {
-        let id = s(v, "id");
-        let (state, sent) = (s(v, "state"), v["sent"].as_u64().unwrap_or(0));
-        let over = matches!(state.as_str(), "done" | "failed");
-        let i = self.transfers.iter().position(|t| t.id == id).unwrap_or_else(|| {
-            self.transfers.push(Transfer {
-                id,
-                to: s(v, "to"),
-                by: s(v, "from").split_once('/').map_or(String::new(), |(_, agent)| text::line(agent)),
-                to_name: text::line(&s(v, "to-name")),
-                name: text::line(&s(v, "name")),
-                size: 0,
-                sent: 0,
-                state: String::new(),
-                error: String::new(),
-                from: None,
-                // One that was over before we came is not news.
-                ended: (listed && over).then_some(-99.0),
-                shown: if listed { 1.0 } else { 0.0 },
-            });
-            self.transfers.len() - 1
-        });
-        let now = self.now;
-        let t = &mut self.transfers[i];
-        (t.size, t.sent, t.error) = (v["size"].as_u64().unwrap_or(0), sent, s(v, "error"));
-        if state == "sending" && t.from.is_none() {
-            t.from = Some((now, sent));
-        }
-        t.ended = if over { t.ended.or(Some(now)) } else { None };
-        t.state = state;
+    fn read_messages(&self, v: &Value) -> Vec<Msg> {
+        v.as_array().into_iter().flatten().map(|m| self.msg(m)).filter(|m| shown(&m.kind)).collect()
     }
 
     /// Something was said, by whomever to whomever.
@@ -1767,8 +1659,8 @@ impl App {
         if !shown(&msg.kind) {
             return;
         }
-        if let Some(e) = &mut self.everyone {
-            e.arrived(&msg, self.now);
+        if self.recent.iter().rev().take(RECENT as usize).all(|m| m.key != msg.key) {
+            self.recent.push(msg.clone());
         }
         let with = self.page_of(&msg.from, &msg.to);
         let Some(t) = self.talks.get_mut(&with) else { return };
@@ -1809,9 +1701,7 @@ impl App {
                 self.stale = true;
                 let (from, to) = self.ends(p);
                 let key = p["key"].as_str().map_or_else(|| format!("{from}:{}", s(p, "msg-id")), str::to_string);
-                if let Some(e) = &mut self.everyone {
-                    e.delivered(&key, self.now);
-                }
+                self.recent.iter_mut().rev().filter(|m| m.key == key).for_each(|m| m.delivered = true);
                 let page = self.page_of(&from, &to);
                 if let Some(t) = self.talks.get_mut(&page) {
                     // A file has only arrived once its bytes have.
@@ -1827,10 +1717,10 @@ impl App {
                 }
             }
             "group/changed" => self.ask(Tag::Groups, "group/list", json!({})),
+            "label/changed" => self.set_labels(p),
             "trust/changed" => self.ask(Tag::Trust, "trust/list", json!({})),
             "msg/read" | "peer/presence" | "queue/update" => self.stale = true,
             "transfer/update" => {
-                self.set_transfer(p, false);
                 if p["state"] == "done" {
                     self.settled(p);
                 }
@@ -1839,23 +1729,8 @@ impl App {
                 self.settled(p);
                 self.warn(format!("Could not send {}: {}", text::line(&s(p, "name")), text::line(&s(p, "error"))));
             }
-            "file/incoming" => {
-                self.stale = true;
-                let id = s(p, "id");
-                if !self.offers.iter().any(|o| o.id == id) {
-                    let (from, to) = self.ends(p);
-                    self.offers.push(Offer {
-                        id,
-                        page: self.page_of(&from, &to),
-                        for_name: to.split_once('/').map_or(String::new(), |(_, agent)| self.called(&to, &text::line(agent)).to_string()),
-                        from_name: self.called(&from, &text::line(&s(p, "from-name"))).to_string(),
-                        name: text::line(&s(p, "name")),
-                        size: p["size"].as_u64().unwrap_or(0),
-                        born: self.now,
-                    });
-                }
-            }
-            "file/answered" => self.offers.retain(|o| o.id != s(p, "id")),
+            "file/incoming" => self.stale = true,
+            "file/answered" => self.files.iter_mut().filter(|f| f.state == "asked" && f.offer == s(p, "id")).for_each(|f| f.state = "saving".into()),
             "file/received" => {
                 let (from, to) = self.ends(p);
                 let without = match p["left-out"].as_array().map_or(0, |a| a.len()) {

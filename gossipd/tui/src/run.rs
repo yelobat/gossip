@@ -10,8 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gossip_client::serde_json::{json, Value};
 use gossip_client::{Client, Notification};
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use ratatui::crossterm::{execute, terminal::SetTitle};
 use ratatui::DefaultTerminal;
@@ -57,8 +56,6 @@ pub fn run(args: Args) -> Result<(), String> {
 
 /// Give the shell its terminal back.
 fn restore() {
-    // On its own: if it can't be done, the rest still has to.
-    execute!(std::io::stdout(), DisableMouseCapture).ok();
     execute!(std::io::stdout(), DisableFocusChange, DisableBracketedPaste, SetTitle("")).ok();
     ratatui::restore();
 }
@@ -80,8 +77,7 @@ pub fn heed_signals(end: impl FnOnce() + Send + 'static) {
 fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<(), String> {
     let theme = Theme::detect();
     let mut app = App::new(String::new());
-    app.still = args.still;
-    app.flat = theme == Theme::Mono;
+    app.paper = theme.paper();
     app.agent_command = crate::agent_command(&args.data_dir);
     app.mcp_missing = crate::mcp_missing();
     if let Ok(size) = terminal.size() {
@@ -108,7 +104,7 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
                 .draw(|frame| {
                     let area = frame.area();
                     app.size = (area.width, area.height);
-                    if let Some(at) = ui::draw(&app, theme, frame.buffer_mut()) {
+                    if let Some(at) = ui::draw(&mut app, theme, frame.buffer_mut()) {
                         frame.set_cursor_position(at);
                     }
                 })
@@ -162,8 +158,6 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
                         leave(link.map(|(client, _)| client));
                         return Ok(());
                     }
-                    Effect::Mouse(true) => drop(execute!(std::io::stdout(), EnableMouseCapture)),
-                    Effect::Mouse(false) => drop(execute!(std::io::stdout(), DisableMouseCapture)),
                     Effect::Copy(what) => {
                         let copied = copy(&what);
                         tx.send(Msg::App(Event::Copied(copied))).ok();
@@ -243,7 +237,6 @@ fn events(batch: Vec<event::Event>) -> Vec<Event> {
         out.push(match e {
             event::Event::Key(k) => Event::Key(k),
             event::Event::Paste(p) => Event::Paste(p),
-            event::Event::Mouse(m) if m.kind != MouseEventKind::Moved => Event::Mouse(m),
             event::Event::FocusGained => Event::Focus(true),
             event::Event::FocusLost => Event::Focus(false),
             event::Event::Resize(w, h) => Event::Resize(w, h),

@@ -56,7 +56,7 @@ pub fn parse_command(line: &str) -> Command {
         "/contacts" | "/c" => Command::Contacts,
         "/quit" | "/q" | "/exit" => Command::Quit,
         "/to" => Command::To(rest.to_string()),
-        "/everyone" => Command::Everyone,
+        "/status" | "/everyone" => Command::Everyone,
         "/remove" => Command::Remove(rest.to_string()),
         "/file" => Command::File(rest.to_string()),
         "/downloads" => Command::Downloads,

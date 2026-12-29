@@ -2,7 +2,7 @@
 
 use gossip_client::parse_duration;
 
-use super::groups::choice;
+use super::menu::{choice, menu};
 use super::*;
 
 pub struct Grant {
@@ -98,7 +98,7 @@ impl App {
         if self.cut_off() {
             return;
         }
-        let row = |name: String, agent: &str, id: &str| choice(name, "", Action::Trust(agent.into(), id.into()));
+        let row = |name: String, agent: &str, id: &str| choice(' ', name, "", Action::Trust(agent.into(), id.into()));
         let gives = |id: &str, agent: &str| row(format!("{} gives {} work", self.exactly(id, id), self.agent_exactly(agent)), agent, id);
         if let Some(c) = self.overheard() {
             let (ours, with) = (c.ours.clone(), c.with.clone());
@@ -110,15 +110,22 @@ impl App {
                 return self.act(Action::Trust(ours, with));
             };
             let list = vec![gives(&format!("{}/{ours}", self.me), other), gives(&with, &ours)];
-            return self.show(Over::Pick { title: "Who gives whom work?".into(), list, pick: 0 });
+            return self.show(menu("Who gives whom work?", list));
         }
-        let Some(p) = self.person() else {
-            return self.say("Choose someone first with Ctrl+K");
-        };
+        if let Some(id) = self.person().map(|p| p.id.clone()) {
+            self.trust_with(&id);
+        }
+    }
+
+    /// Who may give work to `id`, if that is an agent of ours, or else to
+    /// which agent `id` may.
+    pub(super) fn trust_with(&mut self, id: &str) {
+        let row = |name: String, agent: &str, id: &str| choice(' ', name, "", Action::Trust(agent.into(), id.into()));
+        let Some(p) = self.named(id) else { return };
         let (title, none, list): (_, _, Vec<Choice>) = if let (true, Some((_, agent))) = (p.own, p.id.split_once('/')) {
             (
                 format!("Who may give {} work", p.name),
-                format!("Nobody but you may give {} work. Open its conversation with somebody to let them", p.name),
+                format!("Nobody but you may give {} work. Press t on the line of somebody to let them", p.name),
                 self.grants().filter(|g| g.agent == agent).map(|g| row(self.says(g), agent, &g.id)).collect(),
             )
         } else {
@@ -131,7 +138,7 @@ impl App {
         };
         match list.is_empty() {
             true => self.say(none),
-            false => self.show(Over::Pick { title, list, pick: 0 }),
+            false => self.show(menu(title, list)),
         }
     }
 
@@ -151,22 +158,22 @@ impl App {
             None => format!("May {who} give {ours} work?"),
         };
         if now != until {
-            return (title, "This changed just now.".into(), vec![choice("Go on", "", Action::Trust(agent.into(), id.into()))]);
+            return (title, "This changed just now.".into(), vec![choice('g', "Go on", "", Action::Trust(agent.into(), id.into()))]);
         }
-        let set = |name: &str, secs: f64| {
+        let set = |key: char, name: &str, secs: f64| {
             let said = format!("{who} may give {ours} work for {}", left(secs));
-            choice(name, "", Action::Call("trust/set", json!({"agent": agent, "id": id, "seconds": secs}), said))
+            choice(key, name, "", Action::Call("trust/set", json!({"agent": agent, "id": id, "seconds": secs}), said))
         };
         let from = if now.is_some() { " from now" } else { "" };
         let mut list = vec![
-            set(&format!("For 1 hour{from}"), 3600.0),
-            set(&format!("For 2 hours{from}"), 7200.0),
-            set(&format!("For 1 day{from}"), 86400.0),
-            choice("For another time", "", Action::Prompt(What::Trust { agent: agent.into(), id: id.into(), until })),
+            set('1', &format!("For 1 hour{from}"), 3600.0),
+            set('2', &format!("For 2 hours{from}"), 7200.0),
+            set('d', &format!("For 1 day{from}"), 86400.0),
+            choice('o', "For another time", "", Action::Prompt(What::Trust { agent: agent.into(), id: id.into(), until })),
         ];
         if now.is_some() {
             let said = format!("{who} can't give {ours} work any more");
-            list.push(choice("End it now", "", Action::Call("trust/end", json!({"agent": agent, "id": id}), said)));
+            list.push(choice('e', "End it now", "", Action::Call("trust/end", json!({"agent": agent, "id": id}), said)));
         }
         let means = format!("{ours} will do what {who} asks, as if you had asked. This is for what they ask from now on: anything they asked before has to be sent again.");
         (title, means, list)

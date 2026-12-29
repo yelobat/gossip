@@ -1,0 +1,46 @@
+{
+  "identity/get": {"node-id": "gsp1-me", "display-name": "luke"},
+  "contact/list": [
+    {"id": "gsp1-me/claude", "name": "claude", "label": "", "kind": "agent", "mine": true, "online": true, "unread": 0, "undelivered": 0, "about": "writes the invoices", "program": "claude-code 2.1", "folder": "/srv/invoices", "since": "@13:12", "sessions": 1, "sent": 31, "received": 24, "listening": true, "behind": 0, "read": {"upto": 4, "ts": "@13:56"}, "last": {"kind": "chat", "body": "Have a look at the footer first.", "ts": "@13:55", "mine": true, "from": "gsp1-me"}},
+    {"id": "gsp1-me/docs", "name": "docs", "label": "", "kind": "agent", "mine": true, "online": true, "unread": 1, "undelivered": 0, "about": "", "program": "claude-code 2.1", "folder": "/srv/docs", "since": "@14:00", "sessions": 1, "sent": 3, "received": 2, "listening": false, "behind": 2, "last": {"kind": "chat", "body": "Is the rounding **final**?\n1. It is\n2. Not yet", "ts": "@14:07", "mine": false, "from": "gsp1-me/docs"}},
+    {"id": "gsp1-mira", "name": "mira", "label": "", "kind": "person", "mine": false, "online": true, "path": "relay", "unread": 2, "undelivered": 0, "files": "ask", "unpacks": false, "last": {"kind": "chat", "body": "Five from the lake.", "ts": "@12:20", "mine": false, "from": "gsp1-mira"}},
+    {"id": "gsp1-sam", "name": "sam", "label": "", "kind": "person", "mine": false, "online": true, "path": "direct", "unread": 0, "undelivered": 0, "files": "accept", "unpacks": false, "last": {"kind": "chat", "body": "Thanks!", "ts": "@13:40", "mine": false, "from": "gsp1-sam"}},
+    {"id": "gsp1-sam/rev", "name": "sam/rev", "label": "", "kind": "agent", "mine": false, "online": true, "unread": 0, "undelivered": 0, "about": "reviews", "program": "claude-code 2.1"},
+    {"id": "gsp1-box", "name": "ci-runner-07", "label": "build-box", "kind": "person", "mine": false, "online": false, "unread": 0, "undelivered": 1, "files": "accept", "unpacks": true, "last": {"kind": "file", "body": "crash-logs/ (3 files)", "ts": "@-1 13:51", "mine": false, "from": "gsp1-box"}}
+  ],
+  "conversation/list": [
+    {"id": "gsp1-me/claude", "as": "", "with": "gsp1-me/claude", "with-name": "claude", "last": {"kind": "chat", "body": "Have a look at the footer first.", "ts": "@13:55", "from": "gsp1-me"}},
+    {"id": "gsp1-me/docs", "as": "", "with": "gsp1-me/docs", "with-name": "docs", "last": {"kind": "chat", "body": "Is the rounding **final**?\n1. It is\n2. Not yet", "ts": "@14:07", "from": "gsp1-me/docs"}},
+    {"id": "gsp1-mira", "as": "", "with": "gsp1-mira", "with-name": "mira", "last": {"kind": "chat", "body": "Five from the lake.", "ts": "@12:20", "from": "gsp1-mira"}},
+    {"id": "gsp1-sam", "as": "", "with": "gsp1-sam", "with-name": "sam", "last": {"kind": "chat", "body": "Thanks!", "ts": "@13:40", "from": "gsp1-sam"}},
+    {"id": "gsp1-box", "as": "", "with": "gsp1-box", "with-name": "build-box", "last": {"kind": "file", "body": "crash-logs/ (3 files)", "ts": "@-1 13:51", "from": "gsp1-box"}},
+    {"id": "claude|gsp1-sam/rev", "as": "claude", "with": "gsp1-sam/rev", "with-name": "sam/rev", "last": {"kind": "chat", "body": "It added the footer twice. Now it agrees.", "ts": "@14:06", "from": "gsp1-me/claude"}}
+  ],
+  "group/list": [
+    {"name": "invoices", "only": true, "members": ["gsp1-me/claude", "gsp1-me/docs", "gsp1-sam/rev"]},
+    {"name": "test devices", "only": false, "members": ["gsp1-box"]}
+  ],
+  "label/list": {
+    "labels": [{"name": "release", "colour": "blue"}, {"name": "invoice", "colour": "amber"}],
+    "on": {"gsp1-me/claude": ["invoice", "release"], "gsp1-box": ["release"], "gsp1-mira>gsp1-me:3": ["invoice"], "gsp1-me>gsp1-box:1": ["release"]}
+  },
+  "trust/list": [
+    {"agent": "claude", "id": "gsp1-sam", "name": "sam", "until": "@16:08"}
+  ],
+  "file/recent": [
+    {"key": "gsp1-sam>gsp1-me:1", "mine": false, "from": "gsp1-sam", "from-name": "sam", "kind": "file", "body": "notes.pdf", "ts": "@-1 09:15", "state": "here", "size": 81920, "paths": ["/srv/in/notes.pdf"], "gone": true},
+    {"key": "gsp1-mira>gsp1-me:3", "mine": false, "from": "gsp1-mira", "from-name": "mira", "kind": "file", "body": "board.jpg", "ts": "@12:18", "state": "here", "size": 2202009, "paths": ["/srv/in/board.jpg"], "gone": false},
+    {"key": "gsp1-me>gsp1-sam:2", "mine": true, "to": "gsp1-sam", "to-name": "sam", "kind": "file", "body": "plan.txt", "ts": "@12:30", "state": "declined", "size": 1024, "transfer-id": "t2", "paths": ["/srv/plan.txt"]},
+    {"key": "gsp1-me>gsp1-box:1", "mine": true, "to": "gsp1-box", "to-name": "build-box", "kind": "file", "body": "release.tar.gz", "ts": "@13:58", "state": "waiting", "size": 39845888, "transfer-id": "t1", "so-far": 0, "package": true},
+    {"key": "gsp1-mira>gsp1-me:5", "mine": false, "from": "gsp1-mira", "from-name": "mira", "kind": "file", "body": "offsite photos/ (48 files)", "ts": "@14:01", "state": "arriving", "size": 641728512, "so-far": 256691404},
+    {"key": "gsp1-mira>gsp1-me/claude:1", "mine": false, "from": "gsp1-mira", "from-name": "mira", "to": "gsp1-me/claude", "to-name": "claude", "kind": "file", "body": "totals.csv", "ts": "@14:03", "state": "asked", "offer-id": "o1", "size": 5120}
+  ],
+  "msg/recent": [
+    {"id": "m1", "key": "gsp1-sam>gsp1-me:4", "from": "gsp1-sam", "from-name": "sam", "to": "gsp1-me", "to-name": "luke", "kind": "chat", "body": "Thanks!", "ts": "@13:40", "delivered": true},
+    {"id": "m4", "key": "gsp1-me>gsp1-me/claude:4", "from": "gsp1-me", "from-name": "luke", "to": "gsp1-me/claude", "to-name": "claude", "kind": "chat", "body": "Have a look at the footer first.", "ts": "@13:55", "delivered": true},
+    {"id": "m2", "key": "gsp1-me>gsp1-box:2", "from": "gsp1-me", "from-name": "luke", "to": "gsp1-box", "to-name": "build-box", "kind": "chat", "body": "Run ./bin/start --check and tell me what it says about the disk, please.", "ts": "@13:59", "delivered": false},
+    {"id": "m6", "key": "gsp1-sam/rev>gsp1-me/claude:6", "from": "gsp1-sam/rev", "from-name": "sam/rev", "to": "gsp1-me/claude", "to-name": "claude", "kind": "chat", "body": "The total is still five cents off.", "ts": "@14:01", "delivered": true},
+    {"id": "m9", "key": "gsp1-me/claude>gsp1-sam/rev:9", "from": "gsp1-me/claude", "from-name": "claude", "to": "gsp1-sam/rev", "to-name": "sam/rev", "kind": "chat", "body": "It added the footer twice. Now it agrees.", "ts": "@14:06", "delivered": true},
+    {"id": "m3", "key": "gsp1-me/docs>gsp1-me:3", "from": "gsp1-me/docs", "from-name": "docs", "to": "gsp1-me", "to-name": "luke", "kind": "chat", "body": "Is the rounding **final**?\n1. It is\n2. Not yet", "ts": "@14:07", "delivered": true}
+  ]
+}

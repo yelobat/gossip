@@ -1,0 +1,6 @@
+Account   luke, on this computer
+Network   nobody is online
+
+Nobody is here yet. Press c to get your ticket, add somebody, or let an agent in.
+
+▾ Needs you (0)
