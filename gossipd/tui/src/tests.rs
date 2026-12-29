@@ -1174,11 +1174,25 @@ fn whether_an_agent_is_told_and_has_read_is_shown() {
     for gone in ["not read", "hasn't read", "Nothing tells", "F8", "delivered"] {
         d.misses(gone);
     }
-    // It had read this before anyone noted when.
+    // Not today: a time alone would say so.
+    d.note("contact/changed", json!({"id": "me/claude"}));
+    d.answer("contact/list", people(json!(true), 0, 5, ts - 2.0 * 86400.0));
+    d.sees(&format!("and the codes  ”“ read {}", crate::ui::when(ts - 2.0 * 86400.0, ts)));
+    d.misses(&crate::plain::hhmm(ts));
+    // From before it said what it reads: an older version said so of what the
+    // agent never got to see.
     d.note("contact/changed", json!({"id": "me/claude"}));
     d.answer("contact/list", people(json!(true), 0, 5, 0.0));
-    d.sees("and the codes  ”“ read");
-    d.misses("read 0");
+    d.sees("and the codes  ”“ delivered");
+    d.misses("“ read");
+    // It is told, and will get to them.
+    d.note("contact/changed", json!({"id": "me/claude"}));
+    d.answer("contact/list", people(json!(true), 2, 3, ts));
+    d.sees("2 it hasn't read");
+    d.sees("not read yet");
+    for not in ["Nothing tells", "F8"] {
+        d.misses(not);
+    }
     // One that isn't there at all.
     let mut list = people(json!(false), 2, 3, 0.0);
     list[3]["online"] = json!(false);

@@ -8,7 +8,7 @@ use ratatui::style::{Color, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{account, words, App, Choice, Entry, Eyes, Last, Msg, Offer, Over, Page, Pair, Person, Talk, Transfer, What, COMMANDS, SPLASH, TRAFFIC};
+use crate::app::{account, words, Agent, App, Choice, Entry, Eyes, Last, Msg, Offer, Over, Page, Pair, Person, Talk, Transfer, What, COMMANDS, SPLASH, TRAFFIC};
 use crate::edit::Edit;
 use crate::theme::Theme;
 use crate::{logo, paths, plain, rich, text};
@@ -366,9 +366,10 @@ fn mark(app: &App, theme: Theme, m: &Msg, newest: bool, width: u16, rows: &mut V
     // An agent of ours says how far it has read; nobody else does.
     let agent = to.filter(|p| m.mine && p.own).and_then(|p| p.agent.as_ref()).filter(|a| a.behind.is_some());
     let read = agent.map(|a| a.read.filter(|(upto, _)| *upto >= m.seq));
-    let (first, second, note) = if let Some(Some((_, ts))) = read {
-        (theme.strong(), theme.accent(), if ts > 0.0 { format!("read {}", plain::hhmm(ts)) } else { "read".into() })
-    } else if read.is_some() {
+    let at = read.flatten().map(|(_, ts)| ts).filter(|ts| *ts > 0.0);
+    let (first, second, note) = if let Some(ts) = at {
+        (theme.strong(), theme.accent(), format!("read {}", when(ts, app.clock)))
+    } else if read == Some(None) {
         (theme.strong(), theme.accent(), "not read yet".into())
     } else if m.delivered {
         (theme.strong(), theme.accent(), "delivered".to_string())
@@ -385,10 +386,7 @@ fn mark(app: &App, theme: Theme, m: &Msg, newest: bool, width: u16, rows: &mut V
     let second_mark = if m.delivered || matches!(theme, Theme::Full { .. }) { logo::SECOND } else { " " };
     let mut parts = vec![(logo::FIRST.to_string(), first), (second_mark.to_string(), second)];
     if newest || read == Some(None) {
-        let style = match agent {
-            Some(a) if read == Some(None) && a.listening != Some(true) => theme.warn(),
-            _ => theme.dim(),
-        };
+        let style = agent.filter(|_| read == Some(None)).map_or(theme.dim(), |a| waits(a, theme));
         parts.push((format!(" {note}"), style));
     }
     let size = |parts: &[(String, Style)]| parts.iter().map(|(s, _)| text::width(s)).sum::<usize>();
@@ -688,6 +686,11 @@ fn overheard(app: &App, pen: &mut Pen, c: &Pair, r: Rect) {
     pen.row(x + 2, y + 1, &Row { parts, k: app.k(c.wrote, 0.35) }, right.saturating_sub(x + 2));
 }
 
+/// For what an agent has not read: one that isn't listening may never.
+fn waits(a: &Agent, theme: Theme) -> Style {
+    if a.listening == Some(true) { theme.dim() } else { theme.warn() }
+}
+
 fn person(app: &App, pen: &mut Pen, p: &Person, last: Option<&Last>, r: Rect) {
     let (t, y, right) = (pen.theme, r.y, r.width);
     let x = if r.height == 3 {
@@ -714,18 +717,18 @@ fn person(app: &App, pen: &mut Pen, p: &Person, last: Option<&Last>, r: Rect) {
     let badge = (p.unread > 0).then(|| if p.unread > 99 { " 99+ ".into() } else { format!(" {} ", p.unread) });
     let end = right - badge.as_ref().map_or(0, |b| b.len() as u16 + 1);
     let k = app.k(p.wrote, 0.35);
-    let missed = agent.and_then(|a| a.missed());
-    let say = match last {
+    let missed = agent.and_then(|a| Some((a.missed()?, waits(a, t))));
+    let say = match (last, missed) {
         _ if p.turned_away => vec![("hasn't added you back".into(), t.dim())],
         _ if p.undelivered > 0 && p.unread == 0 => vec![(format!("{} not delivered yet", p.undelivered), t.warn())],
         _ if p.online && agent.is_some_and(|a| a.waiting.is_some()) => vec![(waiting(app, p), t.text())],
-        _ if missed.is_some() && p.unread == 0 => vec![(format!("{} it hasn't read", missed.unwrap_or(0)), t.warn())],
-        Some(l) => {
+        (_, Some((n, style))) if p.unread == 0 => vec![(format!("{n} it hasn't read"), style)],
+        (Some(l), _) => {
             let mut parts = if l.mine { vec![("You: ".into(), t.dim())] } else { Vec::new() };
             parts.push((text::line(&words(&l.kind, &l.body)), if p.unread > 0 { t.text() } else { t.dim() }));
             parts
         }
-        None => match agent.filter(|a| !a.about.is_empty()) {
+        (None, _) => match agent.filter(|a| !a.about.is_empty()) {
             Some(a) => vec![(a.about.clone(), t.dim())],
             None => vec![("no messages yet".into(), t.dim())],
         },

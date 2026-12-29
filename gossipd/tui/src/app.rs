@@ -118,16 +118,17 @@ pub struct Agent {
     /// Whether it is told of new messages when it does nothing. `None`: this
     /// gossipd doesn't know.
     pub listening: Option<bool>,
-    /// The last message of ours that it has read, and when (0: not known).
+    /// The last message of ours that it has read, and when. 0: it had that
+    /// before it first said so, if it ever read it.
     pub read: Option<(u64, f64)>,
     /// How many messages it has not read. `None`: it doesn't say.
     pub behind: Option<u64>,
 }
 
 impl Agent {
-    /// How many wait for it although nothing tells it of them.
+    /// How many messages it has yet to read, if any.
     pub fn missed(&self) -> Option<u64> {
-        self.behind.filter(|n| *n > 0 && self.listening != Some(true))
+        self.behind.filter(|n| *n > 0)
     }
 }
 
