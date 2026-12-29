@@ -4,8 +4,6 @@ Network   2 online: 1 direct, 1 through a relay
 ▾ Needs you (3)
   mira                  offers a file   totals.csv, 5.1 kB, for claude                                            14:03
   docs                  1 new           Is the rounding final? 1. It is 2. Not yet                                14:07
-
-    14:07   docs              to you             Is the rounding final? 1. It is 2. Not yet                   delivered
   mira                  2 new           Five from the lake.                                                       12:20
 
 ▾ invoices (3)  its agents talk only to each other and to you
@@ -39,6 +37,10 @@ Network   2 online: 1 direct, 1 through a relay
 
 ▾ Messages (6)
   14:07   docs              to you             Is the rounding final? 1. It is 2. Not yet                     delivered
+    Is the rounding **final**?
+    1. It is
+    2. Not yet
+    29 Dec 2026, 14:07, delivered
   14:06   claude            to sam/rev         It added the footer twice. Now it agrees.                      delivered
   14:01   sam/rev           to claude          The total is still five cents off.
   13:59   you               to build-box       Run ./bin/start --check and tell me what it says about the disk,…  waits

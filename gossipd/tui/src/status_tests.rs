@@ -119,7 +119,7 @@ fn both_apps_show_the_same_pages() {
     d.go(Event::Reply(tag, Err("no preview: the file is too large".into())));
     to(&mut d, "Messages");
     keys(&mut d, "\t");
-    to(&mut d, "14:07 docs");
+    to(&mut d, "delivered 14:07 docs");
     keys(&mut d, "\t");
     page_is("files-and-messages", &text(&mut d));
 
@@ -241,6 +241,21 @@ fn enter_opens_the_conversation_or_the_file() {
     keys(&mut d, "\n");
     d.sees("notes.pdf is not there any more");
     assert_eq!(d.other, []);
+}
+
+#[test]
+fn an_open_message_is_there_as_it_was_written() {
+    let mut d = desk(80);
+    let (_, clock) = state();
+    let body = format!("one\n\n  two\n{}the end", "many words ".repeat(80));
+    d.go(Event::Reply(Tag::Recent, Ok(json!([{"id": "9", "key": "k9", "from": "gsp1-sam", "from-name": "sam", "to": "gsp1-me", "kind": "chat", "body": body, "ts": clock + 1.0}]))));
+    to(&mut d, "Messages");
+    keys(&mut d, "\t");
+    to(&mut d, "sam to you one two");
+    keys(&mut d, "\t");
+    let page = text(&mut d);
+    assert!(page.contains("    one\n\n      two\n    many words"), "{page}");
+    assert!(page.contains("the end\n"), "{page}");
 }
 
 #[test]

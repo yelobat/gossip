@@ -374,7 +374,8 @@ impl<'a> Page<'a> {
             let row = self.message(2, m);
             self.put(&id, On::Message(m.key.clone()), Some(open), row);
             if open {
-                for l in text::wrap(&words(&m.kind, &m.body), self.width.saturating_sub(5) as usize) {
+                let whole = if m.kind == "chat" { m.body.clone() } else { words(&m.kind, &m.body) };
+                for l in text::wrap(&whole, self.width.saturating_sub(5) as usize) {
                     let row = self.row(4).run(&l.replace('\t', "    "), Ink::Text);
                     self.more(row);
                 }
