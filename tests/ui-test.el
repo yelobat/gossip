@@ -470,10 +470,14 @@
   (ut-with
     (let ((last (list :body "and the codes" :kind "chat" :ts ut-now :mine t))
           (mine (lambda (id body) (ut-said id "me" "me/claude" body :delivered t :from-name "Ann"))))
-      (ut-agents :last last :listening :json-false :behind 2 :read (list :upto 3 :ts 0.0))
+      ;; No reason to worry about one that is told: it will get to them.
+      (dolist (how '((t . gossip-dim-face) (:json-false . gossip-warn-face)))
+        (ut-agents :last last :listening (car how) :behind 2 :read (list :upto 3 :ts 0.0))
+        (goto-char (point-min))
+        (search-forward "2 it hasn't read")
+        (should (eq (get-text-property (1- (point)) 'face) (cdr how))))
       (ut-sees "0 of 1 agent listening, 2 of 2 people online")
       (ut-sees "not listening")
-      (ut-sees "2 it hasn't read")
       (ut-open "me/claude" (funcall mine "m3" "hello") (funcall mine "m4" "the endpoint") (funcall mine "m5" "and the codes"))
       (should (string-match-p "◆ not listening, sees messages only when you use it" (gossip-ui--header)))
       (should (= 2 (ut-times "”“ not read yet")))
@@ -490,9 +494,20 @@
       (should (string-match-p "◆ listening, answers by itself" (gossip-ui--header)))
       (ut-sees (concat "”“ read " (format-time-string "%H:%M" ut-now)))
       (dolist (gone '("not read" "Nothing tells" "Make it listen" "delivered")) (ut-misses gone))
-      ;; It had read this before anyone noted when.
+      ;; Not today: a time alone would say so.
+      (let ((then (- ut-now (* 2 86400))))
+        (ut-agents :last last :listening t :behind 0 :read (list :upto 5 :ts then))
+        (ut-sees (concat "”“ read " (gossip-ui--when then) "\n"))
+        (ut-misses (format-time-string "read %H:%M" then)))
+      ;; From before it said what it reads: an older version said so of what
+      ;; the agent never got to see.
       (ut-agents :last last :listening t :behind 0 :read (list :upto 5 :ts 0.0))
-      (ut-sees "”“ read\n")
+      (ut-sees "”“ delivered")
+      (ut-misses "”“ read")
+      ;; It is told, and will get to them.
+      (ut-agents :last last :listening t :behind 2 :read (list :upto 3 :ts ut-now))
+      (ut-sees "not read yet")
+      (ut-misses "Nothing tells")
       ;; One that isn't there at all.
       (ut-agents :online nil :last last :listening :json-false :behind 2 :read nil)
       (should (string-match-p "not running" (gossip-ui--header)))

@@ -263,9 +263,13 @@ This is `yes', `no', or nil if there is no knowing."
     (pcase (plist-get person :listening) ('nil nil) (:json-false 'no) (_ 'yes))))
 
 (defun gossip-ui--missed (person)
-  "How many messages wait for the agent PERSON with nothing to tell it, or nil."
+  "How many messages the agent PERSON has yet to read, or nil."
   (let ((behind (plist-get person :behind)))
-    (and (numberp behind) (> behind 0) (not (eq (gossip-ui--listening person) 'yes)) behind)))
+    (and (numberp behind) (> behind 0) behind)))
+
+(defun gossip-ui--waits-face (person)
+  "The face for what waits for the agent PERSON: nothing may tell it."
+  (if (eq (gossip-ui--listening person) 'yes) 'gossip-dim-face 'gossip-warn-face))
 
 (defun gossip-ui--how (person)
   "How PERSON can be reached, in words."
@@ -786,7 +790,7 @@ It is looked up each time, as drawing again would take an overlay with it."
               (propertize (format "%d not delivered yet" undelivered) 'face 'gossip-warn-face))
              ((and agent (gossip-ui--waiting person)))
              ((and (= unread 0) (gossip-ui--missed person))
-              (propertize (format "%d it hasn't read" (gossip-ui--missed person)) 'face 'gossip-warn-face))
+              (propertize (format "%d it hasn't read" (gossip-ui--missed person)) 'face (gossip-ui--waits-face person)))
              (last
               (let ((before (if (gossip-ui--true (plist-get last :mine)) (gossip-ui--dim "You: ") "")))
                 (concat before
@@ -1337,6 +1341,8 @@ One mark: on its way.  Both: they have it."
          (read (plist-get agent :read))
          (seen (and read (>= (plist-get read :upto)
                              (string-to-number (string-remove-prefix "m" (format "%s" (plist-get msg :id)))))))
+         ;; Not known of what was there before it first said so.
+         (at (and seen (> (plist-get read :ts) 0) (plist-get read :ts)))
          (failed (plist-get msg :failed)))
     (insert "  ")
     (if (stringp failed)
@@ -1346,15 +1352,13 @@ One mark: on its way.  Both: they have it."
                           'gossip-turn (and (not there) online)))
       (when (or newest (and agent (not seen)))
         (insert (propertize
-                 (cond (seen (if (> (plist-get read :ts) 0) (format-time-string " read %H:%M" (plist-get read :ts)) " read"))
-                       (agent " not read yet")
+                 (cond (at (format " read %s" (gossip-ui--when at)))
+                       ((and agent (not seen)) " not read yet")
                        (there " delivered")
                        (held (format " waits until %s updates gossip" (gossip-ui--name person)))
                        (online " sending")
                        (t (format " waiting for %s" (gossip-ui--line (or (plist-get them :name) gossip--chat-peer-name)))))
-                 'face (if (and agent (not seen) (not (eq (gossip-ui--listening agent) 'yes)))
-                           'gossip-warn-face
-                         'gossip-dim-face)))))))
+                 'face (if (and agent (not seen)) (gossip-ui--waits-face agent) 'gossip-dim-face)))))))
 
 (defun gossip-ui--keep-turning ()
   "Let the marks of messages on their way take turns, while there are any."
