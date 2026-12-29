@@ -116,13 +116,13 @@ class Agent(mcpclient.Session):
         cmd = ["ip", "netns", "exec", host, MCP, "--name", name, "--data-dir", str(self.dir), *args]
         super().__init__(cmd, env, work / f"{name}.stderr", name)
 
-    def next_event(self, timeout):
+    def next_message(self, timeout):
         """Skips the notes about our own messages having arrived; when they
         come depends on the network's timing."""
         end = time.time() + timeout
         while True:
-            e = super().next_event(max(0.1, end - time.time()))
-            if e["meta"].get("kind") != "delivered":
+            e = super().next_message(max(0.1, end - time.time()))
+            if e.get("kind") != "delivered":
                 return e
 
     def online(self, contact):
@@ -145,8 +145,8 @@ def until(pred, timeout, what):
 
 
 def expect_text(agent, text, timeout=30):
-    e = agent.next_event(timeout)
-    check(e["content"] == text, f"{agent.name} got {e['content'][:80]!r}, wanted {text!r}")
+    e = agent.next_message(timeout)
+    check(e["text"] == text, f"{agent.name} got {e['text'][:80]!r}, wanted {text!r}")
 
 
 def collect(agent, n, timeout, others=None):
@@ -156,12 +156,12 @@ def collect(agent, n, timeout, others=None):
     while len(got) < n:
         left = end - time.time()
         check(left > 0, f"{agent.name} got {len(got)}/{n} messages: {got[-3:]}")
-        e = agent.next_event(left)
-        if e["meta"].get("kind"):
+        e = agent.next_message(left)
+        if e.get("kind") or e.get("files"):
             if others is not None:
                 others.append(e)
         else:
-            got.append(e["content"])
+            got.append(e["text"])
     return got
 
 
@@ -169,9 +169,9 @@ def file_roundtrip(work, sender, receiver, size, timeout):
     f = work / f"{sender.name}-{size}.bin"
     f.write_bytes(os.urandom(size))
     sender.tool("send_files", {"to": receiver.name, "paths": [str(f)]})
-    e = receiver.next_event(timeout)
-    check(e["meta"].get("kind") == "files", f"expected a files push, got {e}")
-    saved = receiver.tool("inbox", {})["messages"][-1]["files"][0]
+    e = receiver.next_message(timeout)
+    check(e.get("files"), f"expected files, got {e}")
+    saved = e["files"][0]
     check(Path(saved).read_bytes() == f.read_bytes(), "received file differs")
 
 
@@ -248,10 +248,10 @@ def scenario_partition(net, work):
     got_b = collect(b, 5, 120, others)
     check(sorted(got_b) == sorted(during_a), f"bob got {got_b}")
     end = time.time() + 180
-    while not any(e["meta"].get("kind") == "files" for e in others):
+    while not any(e.get("files") for e in others):
         check(time.time() < end, "the file never arrived after the partition healed")
-        others.append(b.next_event(max(0.1, end - time.time())))
-    saved = [m["files"][0] for m in b.tool("inbox", {})["messages"] if m.get("files")]
+        others.append(b.next_message(max(0.1, end - time.time())))
+    saved = [m["files"][0] for m in others if m.get("files")]
     check(saved and Path(saved[-1]).read_bytes() == f.read_bytes(), "file corrupted across the partition")
     moved = net.bytes(p2) - before
     check(moved < 1.25 * size, f"{moved} bytes crossed the link for a {size}-byte file: not a resume")
@@ -298,9 +298,9 @@ def scenario_restart(net, work):
     crash(a)
     time.sleep(3)
     a = Agent(work, "h1", "alice")
-    e = b.next_event(180)
-    check(e["meta"].get("kind") == "files", f"expected the file, got {e}")
-    saved = b.tool("inbox", {})["messages"][-1]["files"][0]
+    e = b.next_message(180)
+    check(e.get("files"), f"expected the file, got {e}")
+    saved = e["files"][0]
     check(Path(saved).read_bytes() == f1.read_bytes(), "file corrupted across a sender crash")
     print("    (survived a sender crash)")
 
@@ -312,9 +312,9 @@ def scenario_restart(net, work):
     crash(b)
     time.sleep(3)
     b = Agent(work, "h2", "bob")
-    e = b.next_event(180)
-    check(e["meta"].get("kind") == "files", f"expected the file, got {e}")
-    saved = b.tool("inbox", {})["messages"][-1]["files"][0]
+    e = b.next_message(180)
+    check(e.get("files"), f"expected the file, got {e}")
+    saved = e["files"][0]
     check(Path(saved).read_bytes() == f2.read_bytes(), "file corrupted across a receiver crash")
     moved = net.bytes(p2) - before
     # A crash also loses what was in flight (netem queue at 4 mbit) and not

@@ -1,0 +1,183 @@
+//! Waking a session that does nothing when there is something to read.
+//!
+//! Claude Code runs `gossip-mcp listen` beside each session (the monitor of
+//! our plugin) and shows Claude every line it prints. It and the server of
+//! that session are two programs that know nothing of each other but which
+//! session they are for, so the server leaves a file that says where to find
+//! it. While the monitor is connected, the session is listening.
+//!
+//! Only a number goes between them. Claude takes the line for a note from its
+//! own tools, so nothing that a contact chose may be in it.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gossipd_core::profile::write_private;
+use serde_json::json;
+
+use crate::inbox::Inbox;
+use crate::tools::Ctx;
+
+/// Messages that come this close together wake the session once.
+const BURST: Duration = Duration::from_millis(300);
+/// How long more messages wait for a session that was told of others and has
+/// not read them.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// How often a monitor looks for its server.
+const RETRY: Duration = Duration::from_secs(1);
+
+pub fn line(unread: usize) -> String {
+    let (s, them) = if unread == 1 { ("", "it") } else { ("s", "them") };
+    format!("gossip: {unread} unread message{s}. Read {them} with the gossip inbox tool.")
+}
+
+/// Call `say` with how many are unread whenever there is something new, until
+/// it returns false.
+fn announce(inbox: &Inbox, mut say: impl FnMut(usize) -> bool) {
+    let mut told = 0;
+    loop {
+        inbox.news(told);
+        std::thread::sleep(BURST);
+        let (came, unread) = inbox.count();
+        told = came;
+        if unread == 0 {
+            continue;
+        }
+        if !say(unread) {
+            return;
+        }
+        inbox.all_read(PATIENCE);
+    }
+}
+
+/// Where a server and the monitor of its session meet. By the Claude that
+/// started both, or by the id of the session: that is another one after
+/// `/clear` for whichever of the two starts later, but Windows doesn't say who
+/// started whom.
+fn files(claude: Option<String>) -> Vec<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let plain = |id: &String| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let ids = claude.into_iter().chain(std::env::var("CLAUDE_CODE_SESSION_ID").ok());
+    ids.filter(plain).map(|id| dir.join(format!("gossip-listen-{id}"))).collect()
+}
+
+fn parent() -> Option<String> {
+    #[cfg(unix)]
+    return Some(std::os::unix::process::parent_id().to_string());
+    #[cfg(not(unix))]
+    None
+}
+
+/// The server's side. Dropped, it can't be found any more.
+pub struct Post {
+    files: Vec<PathBuf>,
+    /// What it says in them.
+    text: String,
+}
+
+impl Drop for Post {
+    fn drop(&mut self) {
+        // The next server of this session may have been faster.
+        for f in self.files.iter().filter(|f| std::fs::read_to_string(f).is_ok_and(|t| t == self.text)) {
+            std::fs::remove_file(f).ok();
+        }
+    }
+}
+
+/// Let the monitor of this session find us. `None` outside of Claude Code.
+pub fn open(ctx: &Arc<Ctx>) -> Option<Post> {
+    std::env::var_os("CLAUDE_CODE_SESSION_ID")?;
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).ok()?;
+    let secret = data_encoding::HEXLOWER.encode(&secret);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let post = Post { files: files(parent()), text: format!("{}\n{secret}\n", listener.local_addr().ok()?.port()) };
+    for f in &post.files {
+        if let Err(e) = write_private(f, post.text.as_bytes()) {
+            crate::log(format!("this session can't be woken: {}: {e}", f.display()));
+        }
+    }
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (ctx, secret) = (ctx.clone(), secret.clone());
+            std::thread::spawn(move || attend(&ctx, stream, &secret));
+        }
+    });
+    Some(post)
+}
+
+/// Serve one monitor for as long as it is there.
+fn attend(ctx: &Arc<Ctx>, stream: TcpStream, secret: &str) -> Option<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut said = String::new();
+    BufReader::new((&stream).take(100)).read_line(&mut said).ok()?;
+    if said.trim_end() != secret {
+        return None;
+    }
+    stream.set_read_timeout(None).ok()?;
+    let mut to = stream.try_clone().ok()?;
+    listeners(ctx, |n| n + 1);
+    let news = ctx.clone();
+    std::thread::spawn(move || announce(&news.inbox, |n| writeln!(to, "{n}").is_ok()));
+    // It says nothing more: this ends when it does.
+    (&stream).read(&mut [0]).ok();
+    stream.shutdown(std::net::Shutdown::Both).ok();
+    listeners(ctx, |n| n - 1);
+    Some(())
+}
+
+fn listeners(ctx: &Ctx, change: impl Fn(usize) -> usize) {
+    let mut n = ctx.listeners.lock().unwrap();
+    let was = *n > 0;
+    *n = change(*n);
+    if was != (*n > 0) {
+        ctx.client.request("agent/update", json!({"listening": *n > 0})).ok();
+    }
+}
+
+/// Without a monitor, Claude Code may still take notes through a channel, if
+/// it was started so. It doesn't say whether it does.
+pub fn by_channel(ctx: Arc<Ctx>, out: crate::mcp::Out) {
+    let monitored = |n: &Mutex<usize>| *n.lock().unwrap() > 0;
+    announce(&ctx.inbox, |n| {
+        if !monitored(&ctx.listeners) {
+            out.channel(&line(n));
+        }
+        true
+    });
+}
+
+/// `gossip-mcp listen`: print a line whenever the session has something to
+/// read. Runs until Claude Code ends it.
+pub fn follow() {
+    let (files, started_by) = (files(std::env::var("CLAUDE_PID").ok()), parent());
+    // ponytail: Windows doesn't tell us that Claude Code crashed; then this
+    // sleeps on until the computer restarts.
+    while parent() == started_by {
+        if files.iter().find_map(|f| hear(f)) == Some(false) {
+            return;
+        }
+        std::thread::sleep(RETRY);
+    }
+}
+
+/// Pass on what the server that left `file` says, while it runs. `None` if it
+/// can't be reached, false once nobody reads what we print.
+fn hear(file: &std::path::Path) -> Option<bool> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let (port, secret) = text.trim_end().split_once('\n')?;
+    let mut stream = TcpStream::connect(("127.0.0.1", port.parse().ok()?)).ok()?;
+    writeln!(stream, "{secret}").ok()?;
+    for n in BufReader::new(stream).lines() {
+        let Some(n) = n.ok().and_then(|n| n.parse().ok()) else { break };
+        let mut out = std::io::stdout();
+        if writeln!(out, "{}", line(n)).and_then(|()| out.flush()).is_err() {
+            return Some(false);
+        }
+    }
+    Some(true)
+}

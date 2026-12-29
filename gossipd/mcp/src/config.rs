@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 pub enum Command {
     /// Run the MCP server (the default).
     Serve,
+    /// Print a line whenever that server has something to read.
+    Listen,
     PrintTicket,
     /// Grant or extend trust for a contact (name or id), for `secs`.
     Trust { contact: String, secs: f64 },
@@ -62,6 +64,8 @@ commands:
   revoke <contact>                    end that now
   remove <contact>                    forget a contact
   --print-ticket                      print your ticket
+  listen                              wake a session when it has messages (our
+                                      Claude Code plugin runs this)
 options:
   --name <name>        which agent (default: named after the folder it works in)
   --about <text>       what it is for; you and your contacts see this
@@ -121,6 +125,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
     let command = match (words.as_slice(), for_secs, list) {
         ([], None, false) if print_ticket => Command::PrintTicket,
         ([], None, false) => Command::Serve,
+        ([l], None, false) if l == "listen" => Command::Listen,
         ([t], None, true) if t == "trust" => Command::TrustList,
         ([t, c], Some(secs), false) if t == "trust" => Command::Trust { contact: c.clone(), secs },
         ([t, _], None, false) if t == "trust" => {
@@ -249,6 +254,7 @@ mod tests {
     #[test]
     fn print_ticket_flag() {
         assert_eq!(parse(&["--print-ticket".into()], &|_| None).unwrap().command, Command::PrintTicket);
+        assert_eq!(parse(&["listen".into()], &|_| None).unwrap().command, Command::Listen);
     }
 
     fn argv(a: &[&str]) -> Vec<String> {

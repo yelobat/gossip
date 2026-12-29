@@ -14,3 +14,4 @@ serde_json.workspace = true
 serde.workspace = true
 gossipd-core = { path = "../core" }
 data-encoding.workspace = true
+getrandom = "0.3"

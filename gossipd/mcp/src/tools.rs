@@ -41,8 +41,6 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
            "inputSchema": {"type": "object", "properties": props, "required": required}})
 }
 
-const PUSHED_NOTE: &str = "Messages with pushed=true were already shown to you as a channel event; don't answer them twice.";
-
 /// JSON array for MCP tools/list.
 pub fn tool_list() -> Value {
     let who = |d: &str| json!({"type": "string", "description": d});
@@ -50,9 +48,9 @@ pub fn tool_list() -> Value {
         tool("contacts", "List everyone you can write to: your local user, their other agents on this computer (kind \"agent\", yours true), their contacts (kind \"person\"), and those people's agents (named person/agent). Says what each agent is for, whether each is online, how many of your messages and files they don't have yet (undelivered), and anything in the way.", json!({}), &[]),
         tool("send", "Send a chat message to a person or an agent (name or id). To reach an agent use its full name, such as sam/reviewer; sam alone is the person. status is \"delivered\" once their gossip has it, else \"queued\" with a note saying why; then gossip keeps trying, and you get a message from \"gossip\" when it arrives. No need to send it again.",
              json!({"to": who("contact name or id"), "text": {"type": "string"}}), &["to", "text"]),
-        tool("inbox", &format!("Return and mark read all unread messages, optionally only from one contact. {PUSHED_NOTE}"),
+        tool("inbox", "Return all unread messages, optionally only from one contact. They count as read then, which your local user can see, so answer them or do what they need.",
              json!({"from": who("only from this contact (name or id)")}), &[]),
-        tool("wait", &format!("Block until an unread message arrives (or the timeout passes), return it and mark it read. {PUSHED_NOTE}"),
+        tool("wait", "Block until there is an unread message (or the timeout passes) and return it. It counts as read then.",
              json!({"timeout_secs": {"type": "number", "minimum": 1, "maximum": 600, "default": 60},
                     "from": who("only from this contact (name or id)")}), &[]),
         tool("history", "Recent messages between you and a contact, both directions, oldest first.",
@@ -71,6 +69,9 @@ pub struct Ctx {
     pub me: String,
     pub inbox: Inbox,
     pub outbox: crate::outbox::Outbox,
+    pub seen: crate::seen::Seen,
+    /// Monitors that would wake this session (see `listen`).
+    pub listeners: std::sync::Mutex<usize>,
     /// Re-checked whenever messages are handed out: trust may have ended
     /// (or never applied) since they arrived.
     pub trust: crate::trust::TrustFile,
@@ -114,6 +115,20 @@ impl Ctx {
     /// The person whose agent we are.
     pub fn owner(&self) -> &str {
         self.me.split('/').next().unwrap_or_default()
+    }
+
+    /// The agent has these now. They don't come again, and its person sees
+    /// that it has read them.
+    pub fn has_read<'a>(&self, messages: impl Iterator<Item = (&'a str, u64)>) {
+        let mut read = serde_json::Map::new();
+        for (from, seq) in messages {
+            if self.seen.mark(from, seq) {
+                read.insert(from.into(), json!(seq));
+            }
+        }
+        if !read.is_empty() {
+            self.client.request("agent/update", json!({"read": read})).ok();
+        }
     }
 }
 
@@ -160,6 +175,7 @@ fn optional_from(ctx: &Ctx, args: &Value) -> Result<Option<String>, String> {
 }
 
 fn messages(ctx: &Ctx, entries: Vec<Entry>) -> Value {
+    ctx.has_read(entries.iter().filter_map(|e| Some((e.from_id.as_str(), e.seq()?))));
     let grants = ctx.trust.load();
     let now = crate::now();
     let checked = entries.into_iter().map(|mut e| {
@@ -185,6 +201,9 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
                 }
                 if c["mine"] == true && c["kind"] == "agent" {
                     row["yours"] = json!(true);
+                    if c["online"] == true && c["listening"].is_boolean() {
+                        row["listening"] = c["listening"].clone();
+                    }
                 }
                 if c["id"] == ctx.owner() {
                     row["note"] = json!("your local user");
@@ -211,16 +230,22 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
             let r = ctx.client.request("msg/send", json!({"to": to.id, "kind": "chat", "body": text}))?;
             let seq = r["msg-id"].as_str().and_then(crate::seen::seq_of).unwrap_or(u64::MAX);
             let wait = if r["status"] == "sent" { CONFIRM_WAIT } else { Duration::ZERO };
-            if r["status"] == "delivered" || ctx.outbox.confirm(&to.id, seq, wait) {
-                let mut sent = json!({"msg_id": r["msg-id"], "status": "delivered"});
-                let row = contact_row(ctx, &to.id);
-                if row["kind"] == "agent" && row["online"] == false {
-                    sent["note"] = json!(format!("{} isn't running now; it gets this when it next starts", to.name));
-                }
-                return Ok(sent);
+            let there = r["status"] == "delivered" || ctx.outbox.confirm(&to.id, seq, wait);
+            let row = contact_row(ctx, &to.id);
+            let mut sent = json!({"msg_id": r["msg-id"], "status": if there { "delivered" } else { "queued" }});
+            if !there {
+                sent["note"] = json!(why_queued(&row));
+            } else if row["kind"] == "agent" && row["online"] == false {
+                sent["note"] = json!(format!("{} isn't running now; it gets this when it next starts", to.name));
+            } else if row["listening"] == false {
+                sent["note"] = json!(format!("{} isn't told of new messages; it sees this when it next looks", to.name));
             }
-            let note = why_queued(&contact_row(ctx, &to.id));
-            Ok(json!({"msg_id": r["msg-id"], "status": "queued", "note": note}))
+            // Whoever answers without having looked would never know.
+            let unread = ctx.inbox.unread(None);
+            if unread > 0 {
+                sent["unread"] = json!(crate::listen::line(unread));
+            }
+            Ok(sent)
         }
         "inbox" => Ok(messages(ctx, ctx.inbox.take_unread(optional_from(ctx, args)?.as_deref()))),
         "wait" => {

@@ -1,7 +1,7 @@
 """A minimal MCP client for driving gossip-mcp the way Claude Code would:
-initialize, notifications/initialized, tool calls, channel notifications.
+initialize, notifications/initialized, tool calls.
 Shared by tests/agent-smoke.py and tests/netsim.py."""
-import json, queue, subprocess, sys, threading
+import json, subprocess, sys, threading
 
 
 def fail(msg):
@@ -16,7 +16,7 @@ class Session:
         self.label = label
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=open(stderr_path, "ab"), env=env)
-        self.replies, self.events, self.n = {}, queue.Queue(), 0
+        self.replies, self.n = {}, 0
         self.cv = threading.Condition()
         threading.Thread(target=self._read, daemon=True).start()
         self.request("initialize", {})
@@ -25,9 +25,7 @@ class Session:
     def _read(self):
         for line in self.p.stdout:
             m = json.loads(line)  # anything that isn't JSON is a bug
-            if m.get("method") == "notifications/claude/channel":
-                self.events.put(m["params"])
-            elif "id" in m:
+            if "id" in m:
                 with self.cv:
                     self.replies[m["id"]] = m
                     self.cv.notify_all()
@@ -51,11 +49,13 @@ class Session:
             fail(f"{self.label}: {name}: {r['content'][0]['text']}")
         return json.loads(r["content"][0]["text"])
 
-    def next_event(self, timeout=60):
-        try:
-            return self.events.get(timeout=timeout)
-        except queue.Empty:
-            fail(f"{self.label}: no channel event within {timeout}s")
+    def next_message(self, timeout=60):
+        """The next thing in its inbox: from, text, trusted, and kind or files
+        if it isn't a chat message."""
+        got = self.tool("wait", {"timeout_secs": max(1, round(timeout))}, timeout + 30)["messages"]
+        if not got:
+            fail(f"{self.label}: no message within {timeout}s")
+        return got[0]
 
     def close(self):
         self.p.stdin.close()

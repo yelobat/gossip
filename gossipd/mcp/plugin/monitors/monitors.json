@@ -1,0 +1,7 @@
+[
+  {
+    "name": "gossip",
+    "description": "unread gossip messages",
+    "command": "gossip-mcp listen"
+  }
+]

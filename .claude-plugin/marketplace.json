@@ -1,0 +1,11 @@
+{
+  "name": "gossip",
+  "owner": { "name": "yelobat" },
+  "plugins": [
+    {
+      "name": "gossip",
+      "source": "./gossipd/mcp/plugin",
+      "description": "Wakes a Claude Code session when it has gossip messages to read"
+    }
+  ]
+}

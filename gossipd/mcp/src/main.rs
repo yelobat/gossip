@@ -4,6 +4,7 @@
 
 mod config;
 mod inbox;
+mod listen;
 mod mcp;
 mod outbox;
 mod seen;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 
 use gossip_client::{Client, Notification};
 use gossipd_core::trust;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::config::{Command, Config};
 use crate::inbox::{cap, Entry, Inbox};
@@ -108,55 +109,21 @@ fn chat_entry(from: String, from_id: String, msg_id: &str, body: &str, ts: f64, 
         text: cap(body),
         ts,
         files: vec![],
-        pushed: true,
     }
 }
 
-fn push_channel(out: &Out, e: &Entry) {
-    let id = e.msg_id.clone().unwrap_or_default();
-    let trusted = if e.trusted { "true" } else { "false" };
-    if let Some(kind) = &e.kind {
-        // From gossip itself (a failed transfer, trust ending), or about what
-        // a contact wants.
-        let mut meta = vec![("from", e.from.as_str()), ("kind", kind)];
-        if !e.from_id.is_empty() {
-            meta.extend([("from_id", e.from_id.as_str()), ("trusted", trusted)]);
-        }
-        out.channel(&e.text, &meta);
-    } else if e.files.is_empty() {
-        out.channel(
-            &e.text,
-            &[("from", &e.from), ("from_id", &e.from_id), ("msg_id", &id), ("trusted", trusted)],
-        );
-    } else {
-        out.channel(
-            &format!("sent you files: {}", e.files.join(", ")),
-            &[("from", &e.from), ("from_id", &e.from_id), ("kind", "files"), ("trusted", trusted)],
-        );
-    }
-}
-
-/// Hand `e` to the session. Whoever reads the event may look in the inbox at
-/// once, so it is there first.
-fn show(ctx: &Ctx, out: &Out, e: Entry) {
-    ctx.inbox.push(e.clone());
-    push_channel(out, &e);
-}
-
-/// A note from gossip itself to the session (channel + inbox).
-fn note(ctx: &Ctx, out: &Out, kind: &str, text: String) {
-    let e = Entry {
+/// A note from gossip itself to the session.
+fn note(ctx: &Ctx, kind: &str, text: String) {
+    ctx.inbox.push(Entry {
         msg_id: None,
         from: "gossip".into(),
         from_id: String::new(),
         text,
         ts: now(),
         files: vec![],
-        pushed: true,
         trusted: false,
         kind: Some(kind.into()),
-    };
-    show(ctx, out, e);
+    });
 }
 
 /// Who the local user trusts right now, and noticing when that ends.
@@ -208,12 +175,11 @@ impl TrustWatch {
         out
     }
 
-
     /// Tell the session and the contact about every grant that ended.
-    fn announce(&self, ctx: &Ctx, out: &Out) {
+    fn announce(&self, ctx: &Ctx) {
         for (id, name, why) in self.ended() {
             let name = trust::printable(&name);
-            note(ctx, out, "trust_ended", format!("trust for {name} ended: {why}"));
+            note(ctx, "trust_ended", format!("trust for {name} ended: {why}"));
             let body = format!("Your trust with {} ended ({why}).", self.agent);
             ctx.client.request("msg/send", json!({"to": id, "kind": "chat", "body": body})).ok();
         }
@@ -238,48 +204,50 @@ fn is_self_revoke(body: &str) -> bool {
     body.trim().eq_ignore_ascii_case("revoke my trust")
 }
 
-/// Chat messages from contacts newer than what `seen` recorded, oldest
-/// first, marking them seen. A brand-new agent records the current state
-/// instead of replaying old history.
-fn catch_up(ctx: &Ctx, seen: &Seen, watch: &TrustWatch) -> Vec<Entry> {
-    let fresh = !seen.known();
+/// Take in a message from a contact, unless it is here already or was read.
+fn take_in(ctx: &Ctx, watch: &TrustWatch, m: &Value) {
+    let s = |k: &str| m[k].as_str().unwrap_or_default();
+    let (from, name, body, ts) = (s("from"), s("from-name"), s("body"), m["ts"].as_f64().unwrap_or(0.0));
+    let Some(seq) = seq_of(s("id")).filter(|seq| ctx.seen.is_new(from, *seq)) else { return };
+    let trusted = watch.trusted(from, ts);
+    if !watch.drops_trust(from, trusted, body) {
+        return ctx.inbox.push(chat_entry(name.into(), from.into(), s("id"), body, ts, trusted));
+    }
+    // Only ever drops access; not passed on as an instruction. Whether it
+    // worked is announced.
+    if let Err(e) = self_revoke(ctx, watch, from) {
+        note(ctx, "trust_ended", format!("could not revoke trust for {} as they asked: {e}", trust::printable(name)));
+    }
+    // Done with, unless they wrote more before it that is still unread: then
+    // the next session may see this as a message, which does no harm.
+    if ctx.inbox.unread(Some(from)) == 0 {
+        ctx.has_read([(from, seq)].into_iter());
+    }
+}
+
+/// Take in what came while no session was here to read it. A brand-new agent
+/// begins with what comes from now on.
+fn catch_up(ctx: &Ctx, watch: &TrustWatch) {
+    let fresh = !ctx.seen.known();
     let contacts = ctx.client.request("contact/list", json!({})).unwrap_or_default();
-    let mut backlog = Vec::new();
-    for c in contacts.as_array().into_iter().flatten() {
-        let (id, name) = (c["id"].as_str().unwrap_or_default(), c["name"].as_str().unwrap_or_default());
-        let history = ctx
-            .client
-            .request("msg/history", json!({"peer-id": id, "limit": 1000}))
-            .unwrap_or_default();
-        for m in history.as_array().into_iter().flatten() {
-            let msg_id = m["id"].as_str().unwrap_or_default();
-            if m["from"] != id || m["kind"] != "chat" {
-                continue;
+    let mut waiting = vec![];
+    for id in contacts.as_array().into_iter().flatten().filter_map(|c| c["id"].as_str()) {
+        let history = ctx.client.request("msg/history", json!({"peer-id": id, "limit": 1000})).unwrap_or_default();
+        let theirs = history.as_array().into_iter().flatten().filter(|m| m["from"] == id && m["kind"] == "chat");
+        if fresh {
+            if let Some(last) = theirs.filter_map(|m| seq_of(m["id"].as_str()?)).max() {
+                ctx.seen.mark(id, last);
             }
-            let Some(seq) = seq_of(msg_id) else { continue };
-            if seen.mark(id, seq) && !fresh {
-                let body = m["body"].as_str().unwrap_or_default();
-                let ts = m["ts"].as_f64().unwrap_or(0.0);
-                let trusted = watch.trusted(id, ts);
-                if watch.drops_trust(id, trusted, body) {
-                    // Success is announced by the trust check; failure too.
-                    if let Err(e) = self_revoke(ctx, watch, id) {
-                        backlog.push(Entry {
-                            kind: Some("trust_ended".into()),
-                            from: "gossip".into(),
-                            from_id: String::new(),
-                            text: format!("could not revoke trust for {} as they asked: {e}", trust::printable(name)),
-                            ..chat_entry(String::new(), String::new(), "", "", now(), false)
-                        });
-                    }
-                    continue;
-                }
-                backlog.push(chat_entry(name.into(), id.into(), msg_id, body, ts, trusted));
-            }
+        } else {
+            waiting.extend(theirs.cloned());
         }
     }
-    seen.touch();
-    backlog
+    // Whoever wrote first comes first.
+    waiting.sort_by(|a, b| a["ts"].as_f64().unwrap_or(0.0).total_cmp(&b["ts"].as_f64().unwrap_or(0.0)));
+    waiting.iter().for_each(|m| take_in(ctx, watch, m));
+    ctx.seen.touch();
+    // Its person may not know yet, or have been told by an older gossip-mcp.
+    ctx.client.request("agent/update", json!({"read": ctx.seen.all()})).ok();
 }
 
 /// A contact's name, or its id if it has none.
@@ -287,10 +255,10 @@ fn name_of(ctx: &Ctx, id: &str) -> String {
     tools::contact_row(ctx, id)["name"].as_str().unwrap_or(id).to_string()
 }
 
-/// Daemon notifications → inbox entries + channel pushes.
-fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Arc<TrustWatch>, out: Out) {
+/// What the daemon tells us → the inbox.
+fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, watch: Arc<TrustWatch>) {
     for n in notes {
-        watch.announce(&ctx, &out);
+        watch.announce(&ctx);
         let p = &n.params;
         // We hear of what we send, too.
         let to_us = p["to"] == ctx.me;
@@ -298,24 +266,8 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
         let (from, from_id) = (s("from-name"), s("from"));
         match n.method.as_str() {
             "msg/received" if to_us && p["kind"] == "chat" => {
-                let msg_id = s("id");
-                // Skip what catch-up already delivered.
-                if seq_of(&msg_id).is_some_and(|seq| !seen.mark(&from_id, seq)) {
-                    continue;
-                }
-                let (body, ts) = (s("body"), p["ts"].as_f64().unwrap_or(0.0));
-                let trusted = watch.trusted(&from_id, ts);
-                if watch.drops_trust(&from_id, trusted, &body) {
-                    // Only ever drops access; not passed on as an instruction.
-                    if let Err(e) = self_revoke(&ctx, &watch, &from_id) {
-                        note(&ctx, &out, "trust_ended", format!(
-                            "could not revoke trust for {} as they asked: {e}", trust::printable(&from)));
-                    }
-                    watch.announce(&ctx, &out);
-                    continue;
-                }
-                let e = chat_entry(from, from_id, &msg_id, &body, ts, trusted);
-                show(&ctx, &out, e);
+                take_in(&ctx, &watch, p);
+                watch.announce(&ctx);
             }
             "file/incoming" if to_us => {
                 // The name is theirs to choose; quoted, it has no line breaks.
@@ -327,11 +279,10 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                     text: format!("wants to send you {name:?}; your local user has to accept it in gossip first"),
                     ts: now(),
                     files: vec![],
-                    pushed: true,
                     trusted: false,
                     kind: Some("file_offered".into()),
                 };
-                show(&ctx, &out, e);
+                ctx.inbox.push(e);
             }
             "file/received" if to_us => {
                 let files: Vec<String> = p["paths"]
@@ -356,24 +307,23 @@ fn pump(notes: Receiver<Notification>, ctx: Arc<Ctx>, seen: Arc<Seen>, watch: Ar
                     text: format!("sent you files: {}{left}", names.join(", ")),
                     ts: now(),
                     files,
-                    pushed: true,
                     trusted,
                     kind: None,
                 };
-                show(&ctx, &out, e);
+                ctx.inbox.push(e);
             }
             "msg/delivered" => {
                 let to = s("to");
                 let late = seq_of(&s("msg-id")).and_then(|seq| ctx.outbox.delivered(&to, seq));
                 if let Some(n) = late {
                     let what = if n == 1 { "message that was".into() } else { format!("{n} messages that were") };
-                    note(&ctx, &out, "delivered", format!("{} has now received the {what} queued", name_of(&ctx, &to)));
+                    note(&ctx, "delivered", format!("{} has now received the {what} queued", name_of(&ctx, &to)));
                 }
             }
             "transfer/failed" => {
                 // Otherwise the agent would believe its file arrived.
                 let who = name_of(&ctx, &s("to"));
-                note(&ctx, &out, "transfer_failed", format!("sending {} to {who} failed: {}", s("name"), s("error")));
+                note(&ctx, "transfer_failed", format!("sending {} to {who} failed: {}", s("name"), s("error")));
             }
             _ => {}
         }
@@ -518,6 +468,9 @@ fn main() {
         return println!("gossip-mcp {}", env!("CARGO_PKG_VERSION"));
     }
     let cfg = config::parse(&args, &|k| std::env::var(k).ok()).unwrap_or_else(|e| fatal(&e));
+    if cfg.command == Command::Listen {
+        return listen::follow();
+    }
     if std::env::var_os("GOSSIPD_IDLE_EXIT_MS").is_none() {
         // Still single-threaded here; inherited by the daemon we may spawn.
         std::env::set_var("GOSSIPD_IDLE_EXIT_MS", IDLE_EXIT_MS);
@@ -555,20 +508,17 @@ fn main() {
         me: format!("{owner}/{}", cfg.name),
         inbox: Inbox::new(),
         outbox: Default::default(),
+        seen: Seen::load(cfg.agent_dir().join("seen.json")),
+        listeners: Default::default(),
         trust: trust::TrustFile::new(&cfg.agent_dir()),
     });
     let out = Out::new(Box::new(std::io::stdout()));
-    let seen = Arc::new(Seen::load(cfg.agent_dir().join("seen.json")));
-    // Before the pump starts, so its duplicate check covers the backlog.
     let watch = Arc::new(TrustWatch::new(&cfg, &owner));
-    let backlog = catch_up(&ctx, &seen, &watch);
-    for e in &backlog {
-        // Not pushed yet: that waits for the client's `initialized`.
-        ctx.inbox.push(Entry { pushed: false, ..e.clone() });
-    }
+    // Before the pump starts, so that everything is in order.
+    catch_up(&ctx, &watch);
     {
-        let (ctx, seen, watch, out) = (ctx.clone(), seen.clone(), watch.clone(), out.clone());
-        std::thread::spawn(move || pump(notes, ctx, seen, watch, out));
+        let (ctx, watch) = (ctx.clone(), watch.clone());
+        std::thread::spawn(move || pump(notes, ctx, watch));
     }
     {
         // Notice trust ending even when no message arrives.
@@ -577,36 +527,29 @@ fn main() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(30u64)
             .max(1);
-        let (ctx, watch, out) = (ctx.clone(), watch.clone(), out.clone());
+        let ctx = ctx.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(every));
-            watch.announce(&ctx, &out);
+            watch.announce(&ctx);
         });
     }
-    let call_ctx = ctx.clone();
-    let (ready_out, ready_ctx, ready_watch) = (out.clone(), ctx.clone(), watch.clone());
+    let post = listen::open(&ctx);
+    let (call_ctx, ready_ctx, ready_out) = (ctx.clone(), ctx.clone(), out.clone());
     mcp::serve(
         std::io::stdin().lock(),
         out,
         tools::tool_list(),
         Arc::new(move |name, args| tools::call(&call_ctx, name, args)),
+        // Of the calls, only `wait` takes long enough to be cancelled.
+        &|| ctx.inbox.stop_waits(),
         Box::new(move |program| {
             if !program.is_empty() {
                 ready_ctx.client.request("agent/update", json!({"program": program})).ok();
             }
-            // Trust may have ended since the backlog was gathered.
-            let backlog: Vec<Entry> = backlog
-                .into_iter()
-                .map(|mut e| {
-                    e.trusted = ready_watch.trusted(&e.from_id, e.ts);
-                    e
-                })
-                .collect();
-            backlog.iter().for_each(|e| push_channel(&ready_out, e));
-            let ids: Vec<String> = backlog.iter().filter_map(|e| e.msg_id.clone()).collect();
-            ready_ctx.inbox.mark_pushed(&ids);
+            std::thread::spawn(move || listen::by_channel(ready_ctx, ready_out));
         }),
     );
+    drop(post);
     // stdin closed: the session is over. Exiting drops our control
     // connection. A daemon that nothing else uses then goes offline by itself
     // after the idle grace (the same happens if we're killed).

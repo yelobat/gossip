@@ -1,0 +1,5 @@
+{
+  "name": "gossip",
+  "version": "0.1.0",
+  "description": "Wakes a Claude Code session when it has gossip messages to read"
+}
