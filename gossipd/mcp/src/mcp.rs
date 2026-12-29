@@ -1,6 +1,6 @@
 //! Minimal MCP server over stdio: newline-delimited JSON-RPC 2.0.
-//! ponytail: hand-rolled (initialize, tools/list, tools/call, ping) instead
-//! of an MCP crate; add one if we need resources, prompts or cancellation.
+//! ponytail: hand-rolled (initialize, tools/list, tools/call, ping,
+//! cancelled) instead of an MCP crate; add one if we need resources or prompts.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
