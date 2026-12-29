@@ -20,6 +20,7 @@ iroh-blobs = { version = "0.105", features = ["fs-store"] }
 futures-lite = "2"
 flate2 = "1.1"
 ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 tar = { version = "0.4.46", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 tracing = "0.1"
@@ -35,5 +36,7 @@ safelog = "0.9.1"
 [dev-dependencies]
 iroh-relay = { version = "1.7", features = ["server"] }
 proptest = "1"
+data-encoding.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json.workspace = true
 gossipd-core = { path = "../core" }

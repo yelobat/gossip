@@ -402,13 +402,19 @@ pub fn message(shared: &Shared, store: &Store, e: &LogEntry) -> Value {
     msg
 }
 
-/// The message with a file that has this `key`, as in `message`. Also when it
-/// is with someone who has been removed since.
-pub fn file(shared: &Shared, store: &Store, key: &str) -> Option<LogEntry> {
+/// Author, recipient and number of the message with this `key`; see `message`.
+/// Also when it is with someone who has been removed since.
+pub fn by_key(shared: &Shared, key: &str) -> Option<([u8; 32], [u8; 32], u64)> {
     let (from, rest) = key.split_once('>')?;
-    let (to, seq) = rest.rsplit_once(':')?;
+    let (to, seq) = rest.split_once(':')?;
     let account = |id| Some(overheard(shared, "", id)?.peer);
-    store.entry(&account(from)?, &account(to)?, seq.parse().ok()?).filter(|e| e.kind == "file")
+    Some((account(from)?, account(to)?, seq.parse().ok()?))
+}
+
+/// The message with this `key`, if it is about a file.
+pub fn file(shared: &Shared, store: &Store, key: &str) -> Option<LogEntry> {
+    let (author, recipient, seq) = by_key(shared, key)?;
+    store.entry(&author, &recipient, seq).filter(|e| e.kind == "file")
 }
 
 /// Whom the client that is `me` ("" for the person) may see at `address`, and

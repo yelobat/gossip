@@ -8,6 +8,7 @@ mod listen;
 mod net;
 mod pack;
 mod peer;
+mod preview;
 mod rpc;
 mod state;
 mod store;

@@ -100,6 +100,15 @@ pub struct Daemon {
     session: Option<Session>,
 }
 
+/// Where the files of a message are, one on each line: what was sent, or what
+/// came and was saved.
+fn places(store: &Store, contact: &str, mine: bool, e: &LogEntry) -> Option<String> {
+    store.meta_get(&match mine {
+        true => crate::blob::file_key("sent", contact, &e.seq.to_string()),
+        false => crate::blob::recv_key(contact, Some(e.seq), &e.body),
+    })
+}
+
 impl Daemon {
     pub fn new(notifier: Notifier) -> Self {
         Self {
@@ -157,6 +166,7 @@ impl Daemon {
             "blob/send" => Some(self.blob_send(params.clone(), id.clone(), origin.clone())),
             "contact/makeTicket" => Some(self.make_ticket(id.clone(), origin.clone())),
             "file/look" | "file/pack" | "file/inside" => Some(self.package(&method, params.clone(), id.clone(), origin.clone())),
+            "file/preview" => Some(self.preview(&params, id.clone(), origin.clone())),
             _ => None,
         };
         if let Some(started) = started {
@@ -885,6 +895,34 @@ impl Daemon {
         Ok(())
     }
 
+    /// A small picture of a file, by the key of its message: a path would let
+    /// a program that may talk to us look at any picture there is.
+    fn preview(&self, params: &Value, id: Value, origin: crate::ClientHandle) -> Result<(), (i64, String)> {
+        let shared = &self.session()?.shared;
+        let path = {
+            let store = shared.store.lock().unwrap();
+            agents::file(shared, &store, params["key"].as_str().unwrap_or("")).and_then(|e| {
+                let mine = e.author == shared.my_master;
+                let contact = store.contact_by_master(if mine { &e.recipient } else { &e.author })?;
+                places(&store, &contact.id, mine, &e)?.lines().next().map(std::path::PathBuf::from)
+            })
+        };
+        let path = path.ok_or((-32602, "there is no such file here".to_string()))?;
+        let side = |k: &str| params[k].as_u64().unwrap_or(320).clamp(1, 1600) as u32;
+        let on = serde_json::from_value(params["on"].clone()).unwrap_or([0, 0, 0]);
+        let size = (side("width"), side("height"));
+        let pixels = params["as"] == "rgb";
+        tokio::spawn(async move {
+            let done = crate::preview::small(path, size, pixels.then_some(on)).await;
+            match done {
+                _ if id.is_null() => {}
+                Ok(v) => origin.respond(&id, v),
+                Err(e) => origin.respond_error(&id, -32602, format!("no preview: {e}")),
+            }
+        });
+        Ok(())
+    }
+
     fn file_respond(&self, params: Value) -> Result<Value, (i64, String)> {
         let s = self.session()?;
         let id = params["id"]
@@ -963,12 +1001,7 @@ impl Daemon {
                         (f["state"], f["so-far"], f["error"], f["there"]) = (json!(t.state), json!(t.sent), json!(t.error), json!(t.there));
                     }
                 }
-                let key = if mine {
-                    crate::blob::file_key("sent", &contact.id, &e.seq.to_string())
-                } else {
-                    crate::blob::recv_key(&contact.id, Some(e.seq), &e.body)
-                };
-                let paths = store.meta_get(&key);
+                let paths = places(&store, &contact.id, mine, e);
                 // Packages we made are ours to remove, not a place to look at.
                 let made = |p: &&str| mine && std::path::Path::new(p).starts_with(crate::blob::packages_dir(shared));
                 if let Some(paths) = paths.as_ref().filter(|p| !p.lines().any(|p| made(&p))) {
@@ -1579,13 +1612,10 @@ fn undelivered(
     messages.chain(files).collect()
 }
 
-/// Where the message with this `key` is among all; see `agents::message`.
-/// Also when it is with someone who has been removed since.
+/// Where the message with this `key` is among all.
 fn place(shared: &Shared, store: &Store, key: &str) -> Option<i64> {
-    let (from, rest) = key.split_once('>')?;
-    let (to, seq) = rest.split_once(':')?;
-    let account = |id| Some(agents::overheard(shared, "", id)?.peer);
-    store.place(&account(from)?, &account(to)?, seq.parse().ok()?)
+    let (author, recipient, seq) = agents::by_key(shared, key)?;
+    store.place(&author, &recipient, seq)
 }
 
 /// `entries` as clients get them, with what became of ours.

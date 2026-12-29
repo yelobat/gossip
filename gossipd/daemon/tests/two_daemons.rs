@@ -1545,6 +1545,54 @@ fn a_stopped_transfer_is_over_for_both() {
 }
 
 #[test]
+fn pictures_have_a_preview_and_labels_are_private() {
+    let (base, mut a, mut b, b_id, _, _) = resume_pair("preview", &[]);
+    let a_id = a.node_id();
+    a.wait_row(&b_id, |r| r["online"] == true);
+    let mut picture = image::RgbImage::new(300, 200);
+    picture.pixels_mut().for_each(|p| *p = image::Rgb([10, 200, 30]));
+    picture.save(base.join("green.png")).unwrap();
+    std::fs::write(base.join("words.txt"), "only words").unwrap();
+    for name in ["green.png", "words.txt"] {
+        a.request("blob/send", json!({"to": b_id, "path": base.join(name)}));
+        b.wait_notification(Duration::from_secs(30), |m, p| m == "file/received" && p["name"] == name);
+    }
+    let key = recent_file(&mut b, "green.png")["key"].clone();
+    for d in [&mut a, &mut b] {
+        let v = d.request("file/preview", json!({"key": key, "width": 30, "height": 30, "as": "rgb"}));
+        assert_eq!((&v["width"], &v["height"], &v["of"]), (&json!(30), &json!(20), &json!([300, 200])));
+        let pixels = data_encoding::BASE64.decode(v["data"].as_str().unwrap().as_bytes()).unwrap();
+        assert!(pixels.len() == 30 * 20 * 3 && pixels.chunks(3).all(|p| p == [10, 200, 30]));
+        assert!(d.request("file/preview", json!({"key": key}))["data"].as_str().unwrap().starts_with("iVBOR"), "a PNG");
+    }
+    // Nothing else can be looked at like this, and no path is told.
+    let words = recent_file(&mut b, "words.txt")["key"].clone();
+    b.request("msg/send", json!({"to": a_id, "body": "green.png"}));
+    let said = b.request("msg/recent", json!({"limit": 1}))[0]["key"].clone();
+    for key in [&words, &said, &json!("x"), &json!(null), &json!(base.join("green.png")), &json!(format!("{a_id}>{b_id}:99"))] {
+        let e = b.request_err("file/preview", json!({"key": key}));
+        assert!(e["code"] == -32602 && !e.to_string().contains(base.to_str().unwrap()), "{key}: {e}");
+    }
+
+    // Labels, on people, agents and files.
+    let mut claude = Daemon::agent(&base.join("b"), "claude", json!({}));
+    let own = format!("{b_id}/claude");
+    b.wait_row(&own, |r| r["online"] == true);
+    let all = b.request("label/set", json!({"name": "release", "add": [key, own, a_id]}));
+    let on = json!({(key.as_str().unwrap()): ["release"], (&own): ["release"], (&a_id): ["release"]});
+    assert_eq!(all, json!({"labels": [{"name": "release", "colour": "blue"}], "on": on}));
+    assert_eq!(b.wait_notification(Duration::from_secs(5), |m, _| m == "label/changed"), all);
+    assert_eq!(b.request_err("label/set", json!({"name": "release", "add": [words, said]}))["code"], -32602, "words are no file");
+    assert_eq!(b.request("label/list", json!({})), all);
+    for (method, params) in [("label/list", json!({})), ("label/set", json!({"name": "x"})), ("file/preview", json!({"key": key}))] {
+        assert_eq!(claude.request_err(method, params)["code"], -32001);
+    }
+    assert!(!claude.told().contains("label") && !a.told().contains("label"));
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
 fn every_file_is_listed_with_what_became_of_it() {
     let (base, mut a, mut b, b_id, _, _) = resume_pair("recent", &[]);
     let a_id = a.node_id();
