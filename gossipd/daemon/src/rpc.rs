@@ -187,8 +187,8 @@ impl Daemon {
             "init" => self.init(params, origin).await,
             "identity/get" => Ok(self.identity(origin)),
             "agent/update" => {
-                agents::update(&self.session()?.shared, origin.id(), &params);
-                Ok(json!({"ok": true}))
+                let was = agents::update(&self.session()?.shared, origin.id(), &params);
+                Ok(json!({"ok": true, "was": was}))
             }
             "identity/setName" => {
                 if let Some(name) = params["name"].as_str() {
@@ -208,6 +208,11 @@ impl Daemon {
             "contact/remove" => self.remove_contact(params),
             "msg/send" => self.msg_send(params, origin.agent()),
             "msg/history" => self.msg_history(params, origin.agent()),
+            "msg/unread" if !origin.agent().is_empty() => {
+                let shared = &self.session()?.shared;
+                let store = shared.store.lock().unwrap();
+                Ok(messages(shared, &store, &agents::unread(shared, &store, origin.agent(), &params["since"])))
+            }
             "msg/recent" => self.msg_recent(params),
             "conversation/list" => self.conversations(),
             "trust/list" => Ok(json!(crate::trust::all(&self.session()?.shared))),
@@ -217,7 +222,16 @@ impl Daemon {
             "group/list" => Ok(json!(groups::all(&self.session()?.shared.store.lock().unwrap()))),
             "group/set" => {
                 let shared = &self.session()?.shared;
-                let all = groups::set(&shared.store.lock().unwrap(), &shared.my_id, &params).map_err(|e| (-32602, e))?;
+                let all = {
+                    let store = shared.store.lock().unwrap();
+                    let all = groups::set(&store, &shared.my_id, &params).map_err(|e| (-32602, e))?;
+                    // An agent may have more to read now, or less. It hears so
+                    // before anything that comes next, and not why.
+                    for client in shared.agents.lock().unwrap().keys() {
+                        self.notifier.notify_client(*client, "msg/unread", json!({}));
+                    }
+                    all
+                };
                 self.notifier.notify("group/changed", json!({}));
                 // What a limit held back may go now.
                 let contacts = shared.store.lock().unwrap().contacts();
@@ -1348,7 +1362,7 @@ impl Daemon {
             let info: agents::About = serde_json::from_str(&a.info).unwrap_or_default();
             let sessions: Vec<&agents::Live> = live.iter().filter(|l| l.agent == a.name).collect();
             let mut row = json!({"id": id, "name": a.name, "kind": "agent", "mine": true, "online": !sessions.is_empty(),
-                                 "listening": sessions.iter().any(|l| l.listens()),
+                                 "listening": sessions.iter().any(|l| l.listens(&address(&shared.my_id, me))),
                                  "undelivered": 0, "turned-away": false, "about": info.about, "program": info.program});
             if me.is_empty() {
                 row["read"] = json!(agents::reads(&store, &a.name).and_then(|r| r.get(&shared.my_id).copied()));

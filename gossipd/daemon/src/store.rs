@@ -79,6 +79,9 @@ impl View<'_> {
     }
 }
 
+/// SQL for what an agent of ours got from one address after some number.
+const TOLD: &str = "for_agent=?1 AND for_agent!='' AND recipient=?2 AND author=?3 AND by_agent=?4 AND seq>?5 AND kind='chat'";
+
 /// Two who talk, seen like a `View`, and the last that was said.
 pub struct Pair {
     pub ours: String,
@@ -154,8 +157,12 @@ impl Store {
         let _ = conn.execute("ALTER TABLE log ADD COLUMN held INTEGER NOT NULL DEFAULT 0", []);
         for label in ["by_agent", "for_agent"] {
             let _ = conn.execute(&format!("ALTER TABLE log ADD COLUMN {label} TEXT NOT NULL DEFAULT ''"), []);
-            conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS log_{label} ON log({label}) WHERE {label}!=''"))?;
         }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS log_by_agent ON log(by_agent) WHERE by_agent!='';
+             DROP INDEX IF EXISTS log_for_agent;
+             CREATE INDEX IF NOT EXISTS log_told ON log(for_agent, recipient, author, by_agent, seq) WHERE for_agent!='';",
+        )?;
         Ok(Self { conn })
     }
 
@@ -574,15 +581,35 @@ impl Store {
 
     /// Who wrote to our agent `name`: accounts, and their agents.
     pub fn writers_to(&self, me: &[u8; 32], name: &str) -> Vec<([u8; 32], String)> {
-        let sql = "SELECT DISTINCT author,by_agent FROM log WHERE for_agent=?1 AND for_agent!='' AND recipient=?2 AND kind='chat'";
+        let sql = "SELECT DISTINCT author,by_agent FROM log WHERE for_agent=?1 AND for_agent!='' AND recipient=?2";
         let mut stmt = self.conn.prepare(sql).expect("writers query");
         stmt.query_map(params![name, me], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
-    /// How many messages after `upto` our agent `name` got from `by` of `author`.
-    pub fn told_since(&self, me: &[u8; 32], name: &str, (author, by): (&[u8; 32], &str), upto: u64) -> u64 {
-        let sql = "SELECT COUNT(*) FROM log WHERE for_agent=?1 AND for_agent!='' AND recipient=?2 AND author=?3 AND by_agent=?4 AND seq>?5 AND kind='chat'";
-        self.conn.query_row(sql, params![name, me, author, by, upto as i64], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+    /// How many messages our agent `name` got from `by` of `author` after
+    /// number `upto`.
+    pub fn told_since(&self, me: &[u8; 32], name: &str, (author, by, upto): &([u8; 32], String, u64)) -> u64 {
+        let sql = format!("SELECT COUNT(*) FROM log WHERE {TOLD}");
+        self.conn.query_row(&sql, params![name, me, author, by, *upto as i64], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+    }
+
+    /// These messages, from several at once, in the order they came: clocks
+    /// may be wrong. The newest `most`.
+    pub fn told(&self, me: &[u8; 32], name: &str, from: &[([u8; 32], String, u64)], most: usize) -> Vec<LogEntry> {
+        let sql = format!(
+            "SELECT author,recipient,seq,kind,body,{},sig,by_agent,for_agent,rowid FROM log WHERE {TOLD} ORDER BY seq DESC LIMIT ?6",
+            shown_ts()
+        );
+        let mut stmt = self.conn.prepare(&sql).expect("told query");
+        let mut all: Vec<(i64, LogEntry)> = Vec::new();
+        for (author, by, upto) in from {
+            let row = |r: &rusqlite::Row<'_>| Ok((r.get(9)?, row_to_entry(r)?));
+            let rows = stmt.query_map(params![name, me, author, by, *upto as i64, most as i64], row);
+            all.extend(rows.into_iter().flatten().flatten());
+        }
+        all.sort_by_key(|(row, _)| *row);
+        all.drain(..all.len().saturating_sub(most));
+        all.into_iter().map(|(_, e)| e).collect()
     }
 
     /// Note that our agent `name` is here, and what it says about itself.
@@ -1015,6 +1042,33 @@ pub mod tests {
         assert_eq!(talk("", mine, "claude"), ["do this", "done"]);
         assert_eq!(s.unread(&mine, "gsp1-me/claude", &mine, "claude"), 1);
         assert_eq!(s.last_entry(&mine, &View { ours: "", peer: mine, theirs: "claude" }).unwrap().body, "done");
+    }
+
+    #[test]
+    fn what_an_agent_has_not_read_comes_as_it_came() {
+        let s = store();
+        let keys = [2, 3].map(|n| MasterKey::from_bytes(&[n; 32]));
+        let me = [9; 32];
+        let hear = |k: &MasterKey, body: &str, ts: f64, to: &str| {
+            let seq = s.next_seq(&k.public().to_bytes(), &me);
+            s.append(&LogEntry::sign_as(k, me, seq, "chat", body, ts, "", to));
+        };
+        // The clock of the first goes back.
+        for (k, body, ts, to) in [(0, "read", 9.0, "claude"), (0, "one", 9.0, "claude"), (1, "two", 8.0, "claude"),
+                                  (0, "three", 1.0, "claude"), (0, "not for it", 1.0, "bot"), (1, "four", 9.0, "claude")] {
+            hear(&keys[k], body, ts, to);
+        }
+        let [a, b] = keys.map(|k| (k.public().to_bytes(), String::new()));
+        let mut wrote = s.writers_to(&me, "claude");
+        wrote.sort();
+        let mut both = vec![a.clone(), b.clone()];
+        both.sort();
+        assert_eq!(wrote, both);
+        let read = [(a.0, a.1.clone(), 1), (b.0, b.1.clone(), 0)];
+        let told = |most| s.told(&me, "claude", &read, most).into_iter().map(|e| e.body).collect::<Vec<_>>();
+        assert_eq!(told(1000), ["one", "two", "three", "four"]);
+        assert_eq!(told(2), ["three", "four"], "the newest, if it is too much");
+        assert_eq!(read.iter().map(|r| s.told_since(&me, "claude", r)).collect::<Vec<_>>(), [2, 2]);
     }
 
     #[test]

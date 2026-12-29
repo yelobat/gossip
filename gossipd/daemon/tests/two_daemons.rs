@@ -2402,8 +2402,82 @@ fn the_person_sees_what_an_agent_has_read() {
     assert_eq!(a.wait_row(&claude_id, |_| true)["listening"], false);
     claude.request("agent/update", json!({"doing": {"state": "waiting", "with": null}}));
     assert_eq!(a.wait_row(&claude_id, |_| true)["listening"], true);
+    // Of one that waits for somebody, that one alone gets an answer.
+    claude.request("agent/update", json!({"doing": {"state": "waiting", "with": format!("{a_id}/bot")}}));
+    assert_eq!(a.wait_row(&claude_id, |_| true)["listening"], false);
+    assert_eq!(bot.wait_row(&claude_id, |_| true)["listening"], true);
+    claude.request("agent/update", json!({"doing": {"state": "waiting", "with": a_id}}));
+    assert_eq!(a.wait_row(&claude_id, |_| true)["listening"], true);
     drop(claude);
     assert_eq!(state(&a.wait_row(&claude_id, |r| r["online"] == false)), (json!(false), json!(1), json!(last)));
+    a.shutdown();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// gossipd alone knows what an agent has not read, whatever became of whoever
+/// wrote it, and tells it when that changes other than by a message.
+#[test]
+fn an_agent_gets_what_it_has_not_read() {
+    let (base, mut a, mut b, _, _, _) = resume_pair("unread", &[]);
+    let a_id = a.node_id();
+    let own = |name: &str| format!("{a_id}/{name}");
+    let mut claude = Daemon::agent(&base.join("a"), "claude", json!({}));
+    let mut bot = Daemon::agent(&base.join("a"), "bot", json!({}));
+    b.wait_row(&own("claude"), |r| r["online"] == true);
+    let seq = |sent: &Value| sent["msg-id"].as_str().unwrap()[1..].parse::<u64>().unwrap();
+    let unread = |d: &mut Daemon, since: Value| -> Vec<String> {
+        let all = d.request("msg/unread", json!({"since": since}));
+        all.as_array().unwrap().iter().map(|m| m["body"].as_str().unwrap().to_string()).collect()
+    };
+
+    // A new one begins with what comes from now on.
+    let first = seq(&a.request("msg/send", json!({"to": own("claude"), "body": "old"})));
+    b.request("msg/send", json!({"to": own("claude"), "body": "old too"}));
+    claude.hears("old too");
+    assert_eq!(unread(&mut claude, Value::Null), [""; 0]);
+    let row = a.wait_row(&own("claude"), |_| true);
+    assert_eq!((&row["behind"], &row["read"]), (&json!(0), &json!({"upto": first, "ts": 0.0})));
+    bot.request("msg/send", json!({"to": own("claude"), "body": "from bot"}));
+    let second = seq(&a.request("msg/send", json!({"to": own("claude"), "body": "from me"})));
+    b.request("msg/send", json!({"to": own("claude"), "body": "from b"}));
+    claude.hears("from b");
+    // It has said what it read: this is too late.
+    assert_eq!(unread(&mut claude, json!({(&a_id): 99})), ["from bot", "from me", "from b"]);
+    assert_eq!(a.wait_row(&own("claude"), |_| true)["behind"], 3);
+
+    // It learns how far it had read before, as another session under its name
+    // may have been faster.
+    let mut read = |upto: u64| claude.request("agent/update", json!({"read": {(&a_id): upto}}))["was"].clone();
+    assert_eq!(read(second), json!({(&a_id): first}));
+    assert_eq!(read(first), json!({(&a_id): second}));
+
+    // One that is forgotten has still written that.
+    drop(bot);
+    a.wait_row(&own("bot"), |r| r["online"] == false);
+    a.request("contact/remove", json!({"id": own("bot")}));
+    assert_eq!(unread(&mut claude, Value::Null), ["from bot", "from b"]);
+
+    // What a group holds back it can read as soon as it may.
+    a.request("group/set", json!({"name": "api", "members": [own("claude")], "only": true}));
+    b.request("msg/send", json!({"to": own("claude"), "body": "held"}));
+    a.hears("held");
+    assert_eq!(unread(&mut claude, Value::Null), [""; 0]);
+    claude.told();
+    claude.stash.clear();
+    a.request("group/set", json!({"name": "api", "only": false}));
+    let told = claude.wait_notification(Duration::from_secs(5), |m, _| m == "msg/unread");
+    assert_eq!(told, json!({}), "why is the person's business");
+    assert_eq!(unread(&mut claude, Value::Null), ["from bot", "from b", "held"]);
+    assert_eq!(a.wait_row(&own("claude"), |_| true)["behind"], 3);
+
+    // An agent that kept count itself, until now.
+    let mut docs = Daemon::agent(&base.join("a"), "docs", json!({}));
+    let read = seq(&a.request("msg/send", json!({"to": own("docs"), "body": "page 1"})));
+    a.request("msg/send", json!({"to": own("docs"), "body": "page 2"}));
+    assert_eq!(unread(&mut docs, json!({(&a_id): read, "gsp1-x": "all"})), ["page 2"]);
+    // The person has another way to know.
+    assert_eq!(a.request_err("msg/unread", json!({}))["code"], -32601);
     a.shutdown();
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);

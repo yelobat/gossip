@@ -45,10 +45,14 @@ pub fn all(store: &Store) -> Vec<Group> {
 /// Whether a group keeps `a` and `b` apart. `me` is our account: the person
 /// may talk to everyone, and everyone to them.
 pub fn apart(store: &Store, me: &str, a: &str, b: &str) -> bool {
+    a != me && b != me && keep_apart(&all(store), me, a, b)
+}
+
+/// The same, for whoever asks about many.
+pub fn keep_apart(groups: &[Group], me: &str, a: &str, b: &str) -> bool {
     if a == me || b == me {
         return false;
     }
-    let groups = all(store);
     let binds = |who: &str, other: &str| {
         let holds = |g: &&Group| g.only && g.members.iter().any(|m| m == who) && !g.members.iter().any(|m| m == other);
         split(who).0 == me && groups.iter().any(|g| holds(&g))

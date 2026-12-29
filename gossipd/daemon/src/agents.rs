@@ -3,7 +3,7 @@
 //! Anyone in a conversation has an address: `gsp1-…` is the person, and
 //! `gsp1-…/claude` an agent of theirs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ pub fn may(method: &str) -> bool {
     matches!(
         method,
         "init" | "identity/get" | "status" | "agent/update" | "client/gone" | "msg/send" | "msg/history"
-            | "blob/send" | "contact/list" | "contact/addTicket" | "contact/makeTicket"
+            | "msg/unread" | "blob/send" | "contact/list" | "contact/addTicket" | "contact/makeTicket"
     )
 }
 
@@ -48,8 +48,10 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn listens(&self) -> bool {
-        self.listening || !self.doing.is_null()
+    /// Whether it would take in at once what `from` writes to it.
+    pub fn listens(&self, from: &str) -> bool {
+        let with = &self.doing["with"];
+        self.listening || !self.doing.is_null() && (with.is_null() || with == from)
     }
 }
 
@@ -118,10 +120,12 @@ pub fn reads(store: &Store, agent: &str) -> Option<HashMap<String, Read>> {
     serde_json::from_str(&store.meta_get(&reads_key(agent))?).ok()
 }
 
-fn has_read(store: &Store, agent: &str, said: &serde_json::Map<String, Value>) {
+/// `agent` has read this far. How far it had before, for each of them.
+fn has_read(store: &Store, agent: &str, said: &serde_json::Map<String, Value>) -> HashMap<String, u64> {
     let known = reads(store, agent);
     let ts = if known.is_some() { now_ts() } else { 0.0 };
     let mut all = known.unwrap_or_default();
+    let was = said.keys().filter_map(|from| Some((from.clone(), all.get(from)?.upto))).collect();
     for (from, upto) in said {
         let Some(upto) = upto.as_u64() else { continue };
         if all.get(from).is_none_or(|r| r.upto < upto) {
@@ -129,19 +133,46 @@ fn has_read(store: &Store, agent: &str, said: &serde_json::Map<String, Value>) {
         }
     }
     store.meta_set(&reads_key(agent), &serde_json::to_string(&all).unwrap_or_default());
+    was
+}
+
+/// Whose messages `agent` may read, and how far it has read them.
+fn writers(shared: &Shared, store: &Store, agent: &str, reads: &HashMap<String, Read>) -> Vec<([u8; 32], String, u64)> {
+    let (me, groups) = (address(&shared.my_id, agent), groups::all(store));
+    let known: HashSet<[u8; 32]> = store.contacts().iter().map(|c| c.master_pub).chain([shared.my_master]).collect();
+    let mut all = store.writers_to(&shared.my_master, agent);
+    all.retain(|(author, _)| known.contains(author));
+    let all = all.into_iter().filter_map(|(author, by)| {
+        let from = address(&account_of(&author), &by);
+        let upto = reads.get(&from).map_or(0, |r| r.upto);
+        (!groups::keep_apart(&groups, &shared.my_id, &me, &from)).then_some((author, by, upto))
+    });
+    all.collect()
 }
 
 /// How many messages `agent` could read and has not. `None` if it doesn't say
 /// what it reads.
 pub fn behind(shared: &Shared, store: &Store, agent: &str) -> Option<u64> {
-    let (reads, me) = (reads(store, agent)?, address(&shared.my_id, agent));
-    let new = store.writers_to(&shared.my_master, agent).into_iter().filter_map(|(author, by)| {
-        let account = if author == shared.my_master { shared.my_id.clone() } else { store.contact_by_master(&author)?.id };
-        let from = address(&account, &by);
-        let upto = reads.get(&from).map_or(0, |r| r.upto);
-        (!groups::apart(store, &shared.my_id, &me, &from)).then(|| store.told_since(&shared.my_master, agent, (&author, &by), upto))
-    });
-    Some(new.sum())
+    let writers = writers(shared, store, agent, &reads(store, agent)?);
+    Some(writers.iter().map(|w| store.told_since(&shared.my_master, agent, w)).sum())
+}
+
+/// Most messages an agent is given at once, the newest.
+const MOST_UNREAD: usize = 1000;
+
+/// These messages. An agent that never said what it read has read as far as
+/// `since` says, or else everything until now.
+pub fn unread(shared: &Shared, store: &Store, agent: &str, since: &Value) -> Vec<LogEntry> {
+    let begin = || {
+        let upto_now = || {
+            let all = store.writers_to(&shared.my_master, agent).into_iter();
+            all.map(|(author, by)| (address(&account_of(&author), &by), json!(store.frontier(&author, &shared.my_master)))).collect()
+        };
+        has_read(store, agent, &since.as_object().cloned().unwrap_or_else(upto_now));
+        reads(store, agent).unwrap_or_default()
+    };
+    let reads = reads(store, agent).unwrap_or_else(begin);
+    store.told(&shared.my_master, agent, &writers(shared, store, agent, &reads), MOST_UNREAD)
 }
 
 fn their_key(contact_id: &str) -> String {
@@ -159,11 +190,12 @@ pub fn joined(shared: &Arc<Shared>, client: u64, name: &str, params: &Value) {
     update(shared, client, params);
 }
 
-/// An agent tells more about itself, or what it is doing.
-pub fn update(shared: &Arc<Shared>, client: u64, params: &Value) {
+/// An agent tells more about itself, what it is doing, or how far it has read;
+/// how far it had read before is the answer to that.
+pub fn update(shared: &Arc<Shared>, client: u64, params: &Value) -> HashMap<String, u64> {
     let name = {
         let mut live = shared.agents.lock().unwrap();
-        let Some(l) = live.get_mut(&client) else { return };
+        let Some(l) = live.get_mut(&client) else { return HashMap::new() };
         if let Some(doing) = params.get("doing") {
             l.doing = doing.clone();
         }
@@ -172,15 +204,14 @@ pub fn update(shared: &Arc<Shared>, client: u64, params: &Value) {
         }
         l.agent.clone()
     };
-    {
+    let was = {
         let store = shared.store.lock().unwrap();
-        if let Some(said) = params["read"].as_object() {
-            has_read(&store, &name, said);
-        }
         let info = about(&store, &name).with(params);
         store.agent_set(&name, &serde_json::to_string(&info).unwrap_or_default(), now_ts());
-    }
+        params["read"].as_object().map(|said| has_read(&store, &name, said)).unwrap_or_default()
+    };
     changed(shared, &name);
+    was
 }
 
 /// `client` has disconnected.
@@ -342,13 +373,16 @@ pub fn name_of(shared: &Shared, store: &Store, address: &str) -> String {
     self::address(&person, agent)
 }
 
+/// Whose key this is. Not looked up: they may have been removed since.
+fn account_of(master: &[u8; 32]) -> String {
+    ed25519_dalek::VerifyingKey::from_bytes(master).map(|key| gossipd_core::identity::node_id(&key)).unwrap_or_default()
+}
+
 /// A message as every client gets it. `key` is unique, unlike `id`, which
 /// only is so between two accounts in one direction.
 pub fn message(shared: &Shared, store: &Store, e: &LogEntry) -> Value {
     let mine = e.author == shared.my_master;
-    // Not looked up: they may have been removed since.
-    let other = ed25519_dalek::VerifyingKey::from_bytes(if mine { &e.recipient } else { &e.author });
-    let other = other.map(|key| gossipd_core::identity::node_id(&key)).unwrap_or_default();
+    let other = account_of(if mine { &e.recipient } else { &e.author });
     let (from, to) = parties(shared, store, &other, mine, &e.by, &e.to);
     let held = groups::apart(store, &shared.my_id, &from, &to) && store.held(e);
     let mut msg = json!({
