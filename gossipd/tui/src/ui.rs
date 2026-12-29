@@ -673,9 +673,11 @@ fn sending(app: &App, pen: &mut Pen, form: &Form) -> Rect {
     let (t, w) = (pen.theme, app.size.0);
     // Names first: of a long path the end is what matters.
     let ends = |p: &String| {
-        let p = p.trim_end_matches(std::path::MAIN_SEPARATOR);
-        let (dir, name) = p.rsplit_once(std::path::MAIN_SEPARATOR).unwrap_or(("", p));
-        (text::tilde(dir), text::line(name))
+        // Not split at a separator by hand: Windows knows two.
+        let at = std::path::Path::new(p);
+        let dir = at.parent().map_or(String::new(), |d| d.display().to_string());
+        let name = at.file_name().map_or(p.clone(), |n| n.to_string_lossy().into_owned());
+        (text::tilde(&dir), text::line(&name))
     };
     let what = match (&form.paths[..], form.folder()) {
         ([], _) => "a file or folder".to_string(),

@@ -140,12 +140,9 @@ impl Form {
     }
 }
 
+/// `path` from the root on, without a separator at the end.
 fn full(path: &str) -> String {
-    let path = paths::expand(path).display().to_string();
-    match path.trim_end_matches(std::path::MAIN_SEPARATOR) {
-        "" => path,
-        short => short.to_string(),
-    }
+    paths::expand(path).components().as_path().display().to_string()
 }
 
 impl App {

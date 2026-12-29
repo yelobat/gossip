@@ -339,7 +339,7 @@ fn s_says_what_goes_to_whom_before_it_is_sent() {
     keys(&mut d, "s");
     d.sees("Send sam which file or folder?");
     d.key(KeyCode::Char('u'), KeyModifiers::CONTROL);
-    keys(&mut d, &format!("{folder}\n"));
+    keys(&mut d, &format!("{folder}/\n"));
     let (tag, _) = d.take("file/look").unwrap();
     d.go(Event::Reply(tag, Ok(json!({"files": 20, "size": 9_000_000, "kept": {"files": 12, "size": 3_000_000}}))));
     d.sees("Send tui/ to sam  12 files, 3.0 MB");
