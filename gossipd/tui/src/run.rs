@@ -83,6 +83,7 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
     app.still = args.still;
     app.flat = theme == Theme::Mono;
     app.agent_command = crate::agent_command(&args.data_dir);
+    app.mcp_missing = crate::mcp_missing();
     if let Ok(size) = terminal.size() {
         app.size = (size.width, size.height);
     }

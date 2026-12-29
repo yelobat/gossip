@@ -89,12 +89,25 @@ fn resolve_args() -> Args {
     a
 }
 
+/// The gossip-mcp next to this program.
+fn mcp_beside() -> Option<std::path::PathBuf> {
+    let beside = std::env::current_exe().ok()?.with_file_name(format!("gossip-mcp{}", std::env::consts::EXE_SUFFIX));
+    beside.is_file().then_some(beside)
+}
+
+/// Where gossip-mcp is, if it isn't on `PATH`: the plugin that wakes sessions
+/// knows only its name.
+fn mcp_missing() -> Option<String> {
+    let dirs = std::env::var_os("PATH").unwrap_or_default();
+    let name = format!("gossip-mcp{}", std::env::consts::EXE_SUFFIX);
+    let found = std::env::split_paths(&dirs).any(|d| d.join(&name).is_file());
+    (!found).then(|| mcp_beside().and_then(|p| Some(p.parent()?.display().to_string())).unwrap_or_default())
+}
+
 /// What gives a Claude Code session its place in this account.
 pub fn agent_command(data_dir: &str) -> String {
     let quote = |s: &str| if s.contains(char::is_whitespace) { format!("\"{s}\"") } else { s.to_string() };
-    let beside = std::env::current_exe().ok();
-    let beside = beside.map(|exe| exe.with_file_name(format!("gossip-mcp{}", std::env::consts::EXE_SUFFIX)));
-    let program = beside.filter(|p| p.is_file()).map_or("gossip-mcp".into(), |p| p.display().to_string());
+    let program = mcp_beside().map_or("gossip-mcp".into(), |p| p.display().to_string());
     let mut command = format!("claude mcp add gossip -- {}", quote(&program));
     if data_dir != gossip_client::default_data_dir() {
         let dir = std::path::absolute(data_dir).map_or(data_dir.into(), |d| d.display().to_string());

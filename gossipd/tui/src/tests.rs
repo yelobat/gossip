@@ -1130,6 +1130,66 @@ fn what_an_agent_waits_for_is_shown() {
     assert_eq!(d.app.next_frame(), None, "nobody is looking");
 }
 
+/// An agent that is there may still not be told that somebody wrote.
+#[test]
+fn whether_an_agent_is_told_and_has_read_is_shown() {
+    let people = |listening: Value, behind: u64, upto: u64, ts: f64| {
+        let mut list = with_agents();
+        (list[3]["listening"], list[3]["behind"], list[3]["read"]) = (listening, json!(behind), json!({"upto": upto, "ts": ts}));
+        list[3]["last"] = json!({"body": "and the codes", "kind": "chat", "ts": NOON, "mine": true, "delivered": true});
+        list
+    };
+    let mut d = Desk::new(people(json!(false), 2, 3, 0.0));
+    d.sees("0 of 1 agent listening, 2 of 2 people online");
+    d.enter("/to claude");
+    let tag = std::iter::from_fn(|| d.take("msg/history")).filter(|(_, p)| p["peer-id"] == "me/claude").last().unwrap().0;
+    let mine = |key: &str, body: &str| said(key, "me", "me/claude", body);
+    d.go(Event::Reply(tag, Ok(json!([mine("m3", "hello"), mine("m4", "the endpoint"), mine("m5", "and the codes")]))));
+    let s = d.screen();
+    let row = s.lines().find(|l| l.contains("◆ claude ") && l.contains("not listening")).unwrap_or_else(|| panic!("{s}"));
+    assert!(!row.contains(":"), "in place of the time: {row}");
+    d.sees("2 it hasn't read");
+    d.sees("◆ not listening");
+    d.sees("sees messages only when you use it  ·  the api");
+    d.sees("the endpoint  ”“ not read yet");
+    d.sees("and the codes  ”“ not read yet");
+    d.misses("hello  ”“ not");
+    d.sees("Nothing tells claude about new messages");
+    // What to do about it.
+    d.sees("F8 make it listen");
+    d.app.mcp_missing = Some("/opt/gossip".into());
+    d.key(KeyCode::F(8), NONE);
+    d.sees("claude plugin install gossip --marketplace yelobat/gossip");
+    d.sees("/opt/gossip");
+    assert_eq!(d.other, [Effect::Copy(crate::ui::PLUGIN.into())]);
+    d.key(KeyCode::Esc, NONE);
+
+    // Once it is told, and has read.
+    let ts = NOON + 60.0;
+    d.note("contact/changed", json!({"id": "me/claude"}));
+    d.answer("contact/list", people(json!(true), 0, 5, ts));
+    d.sees("1 of 1 agent listening");
+    d.sees("answers by itself  ·  the api");
+    d.sees(&format!("and the codes  ”“ read {}", crate::plain::hhmm(ts)));
+    for gone in ["not read", "hasn't read", "Nothing tells", "F8", "delivered"] {
+        d.misses(gone);
+    }
+    // It had read this before anyone noted when.
+    d.note("contact/changed", json!({"id": "me/claude"}));
+    d.answer("contact/list", people(json!(true), 0, 5, 0.0));
+    d.sees("and the codes  ”“ read");
+    d.misses("read 0");
+    // One that isn't there at all.
+    let mut list = people(json!(false), 2, 3, 0.0);
+    list[3]["online"] = json!(false);
+    d.note("contact/changed", json!({"id": "me/claude"}));
+    d.answer("contact/list", list);
+    d.sees("not running, last seen");
+    d.sees("2 it hasn't read");
+    d.sees("not read yet");
+    d.misses("F8");
+}
+
 #[test]
 fn a_file_for_an_agent_waits_on_its_page() {
     let mut d = Desk::new(with_agents());

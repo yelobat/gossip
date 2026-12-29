@@ -115,6 +115,20 @@ pub struct Agent {
     pub received: u64,
     /// It waits for a message, from this address or (empty) from anyone.
     pub waiting: Option<String>,
+    /// Whether it is told of new messages when it does nothing. `None`: this
+    /// gossipd doesn't know.
+    pub listening: Option<bool>,
+    /// The last message of ours that it has read, and when (0: not known).
+    pub read: Option<(u64, f64)>,
+    /// How many messages it has not read. `None`: it doesn't say.
+    pub behind: Option<u64>,
+}
+
+impl Agent {
+    /// How many wait for it although nothing tells it of them.
+    pub fn missed(&self) -> Option<u64> {
+        self.behind.filter(|n| *n > 0 && self.listening != Some(true))
+    }
 }
 
 /// An address is an account, and for an agent a slash and its name.
@@ -150,6 +164,8 @@ pub struct Person {
 
 #[derive(Clone)]
 pub struct Msg {
+    /// Its number among what one account wrote to another.
+    pub seq: u64,
     /// Unlike its number, unique.
     pub key: String,
     pub from: String,
@@ -314,6 +330,7 @@ pub enum Page {
     Help,
     Ticket,
     Agent,
+    Listen,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -445,6 +462,8 @@ pub struct App {
     pub ticket: Option<(String, Option<String>)>,
     /// What starts an agent of ours, for Claude Code.
     pub agent_command: String,
+    /// Where `gossip-mcp` is, if Claude Code would not find it by its name.
+    pub mcp_missing: Option<String>,
     /// What is typed while there is nobody to write to.
     loose: Edit,
     pub slash: usize,
@@ -488,6 +507,7 @@ impl App {
             everyone: None,
             ticket: None,
             agent_command: String::new(),
+            mcp_missing: None,
             loose: Edit::default(),
             slash: 0,
             quit_until: -1.0,
@@ -667,6 +687,11 @@ impl App {
         self.named(self.current.as_deref()?)
     }
 
+    /// An agent of ours is open that runs, but isn't told of new messages.
+    pub fn deaf(&self) -> bool {
+        self.person().is_some_and(|p| p.own && p.online && p.agent.as_ref().is_some_and(|a| a.listening == Some(false)))
+    }
+
     pub fn named(&self, id: &str) -> Option<&Person> {
         self.people.as_ref()?.iter().find(|p| p.id == id)
     }
@@ -704,6 +729,7 @@ impl App {
     fn msg(&self, m: &Value) -> Msg {
         let (from, to) = self.ends(m);
         Msg {
+            seq: s(m, "id").strip_prefix('m').and_then(|n| n.parse().ok()).unwrap_or(0),
             key: m["key"].as_str().map_or_else(|| format!("{from}:{}", s(m, "id")), str::to_string),
             from_name: text::line(&s(m, "from-name")),
             to_name: text::line(&s(m, "to-name")),
@@ -796,6 +822,7 @@ impl App {
         match page {
             Page::Ticket => self.ask_slow(Tag::Ticket, "contact/makeTicket", json!({})),
             Page::Agent => self.out.push(Effect::Copy(self.agent_command.clone())),
+            Page::Listen => self.out.push(Effect::Copy(ui::PLUGIN.into())),
             Page::Help => {}
         }
         self.show(Over::Page { page, up: 0 });
@@ -959,6 +986,7 @@ impl App {
         match k.code {
             KeyCode::F(n @ 2..=4) => self.answer_key(n),
             KeyCode::F(5) => self.ask_trust(),
+            KeyCode::F(8) if self.deaf() => self.page(Page::Listen),
             KeyCode::Up | KeyCode::Down if alt || ctrl => self.step(if k.code == KeyCode::Up { -1 } else { 1 }),
             KeyCode::PageUp => self.scroll(page),
             KeyCode::PageDown => self.scroll(-page),
@@ -1271,6 +1299,7 @@ impl App {
         add("Add someone".into(), "Ctrl+N".into(), Action::Add);
         add("My ticket".into(), "Ctrl+T".into(), Action::Page(Page::Ticket));
         add("Add an agent".into(), String::new(), Action::Page(Page::Agent));
+        add("Make agents answer by themselves".into(), String::new(), Action::Page(Page::Listen));
         add("Files, sent and received".into(), "F6 F6".into(), Action::Sent);
         add("Help".into(), "F1".into(), Action::Page(Page::Help));
         if let Some(p) = person.filter(|p| p.agent.is_none()) {
@@ -1606,6 +1635,9 @@ impl App {
                     seen: c["seen"].as_f64().unwrap_or(0.0),
                     sent: c["sent"].as_u64().unwrap_or(0),
                     received: c["received"].as_u64().unwrap_or(0),
+                    listening: c["listening"].as_bool(),
+                    read: c["read"]["upto"].as_u64().map(|upto| (upto, c["read"]["ts"].as_f64().unwrap_or(0.0))),
+                    behind: c["behind"].as_u64(),
                     waiting: (c["doing"]["state"] == "waiting").then(|| s(&c["doing"], "with")),
                 }),
                 last: l.is_object().then(|| Last {

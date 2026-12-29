@@ -253,6 +253,12 @@ fn conversation(app: &App, theme: Theme, width: u16, need: usize) -> Vec<Row> {
     };
     let newest_mine = talk.msgs.iter().rposition(|m| m.sent && m.kind != "note");
     let mut rows: Vec<Row> = Vec::new();
+    if let Some(p) = app.person().filter(|p| app.deaf() && p.agent.as_ref().is_some_and(|a| a.missed().is_some())) {
+        let say = format!("Nothing tells {} about new messages. It sees them the next time you use that session; F8 changes that.", p.name);
+        rows.push(blank());
+        rows.extend(para(&say, width, theme.warn()));
+        rows.reverse();
+    }
     for i in (0..talk.msgs.len()).rev() {
         if rows.len() >= need {
             break;
@@ -357,7 +363,14 @@ fn mark(app: &App, theme: Theme, m: &Msg, newest: bool, width: u16, rows: &mut V
         return;
     }
     let to = app.named(&m.to).or_else(|| app.named(account(&m.to)));
-    let (first, second, note) = if m.delivered {
+    // An agent of ours says how far it has read; nobody else does.
+    let agent = to.filter(|p| m.mine && p.own).and_then(|p| p.agent.as_ref()).filter(|a| a.behind.is_some());
+    let read = agent.map(|a| a.read.filter(|(upto, _)| *upto >= m.seq));
+    let (first, second, note) = if let Some(Some((_, ts))) = read {
+        (theme.strong(), theme.accent(), if ts > 0.0 { format!("read {}", plain::hhmm(ts)) } else { "read".into() })
+    } else if read.is_some() {
+        (theme.strong(), theme.accent(), "not read yet".into())
+    } else if m.delivered {
         (theme.strong(), theme.accent(), "delivered".to_string())
     } else if let Some(name) = outdated(app, &m.from, &m.to) {
         (theme.strong(), theme.line(), format!("waits until {name} updates gossip"))
@@ -371,8 +384,12 @@ fn mark(app: &App, theme: Theme, m: &Msg, newest: bool, width: u16, rows: &mut V
     // Without colour, a mark that isn't there yet must not be drawn at all.
     let second_mark = if m.delivered || matches!(theme, Theme::Full { .. }) { logo::SECOND } else { " " };
     let mut parts = vec![(logo::FIRST.to_string(), first), (second_mark.to_string(), second)];
-    if newest {
-        parts.push((format!(" {note}"), theme.dim()));
+    if newest || read == Some(None) {
+        let style = match agent {
+            Some(a) if read == Some(None) && a.listening != Some(true) => theme.warn(),
+            _ => theme.dim(),
+        };
+        parts.push((format!(" {note}"), style));
     }
     let size = |parts: &[(String, Style)]| parts.iter().map(|(s, _)| text::width(s)).sum::<usize>();
     let last = rows.last_mut().expect("a message has a body");
@@ -510,8 +527,10 @@ fn header(app: &App, pen: &mut Pen) {
     let mut say = format!("{} of {} online", people.clone().filter(|p| p.online).count(), people.count());
     let agents = all.iter().filter(|p| p.own);
     if agents.clone().next().is_some() {
-        let on = agents.filter(|p| p.online).count();
-        say = format!("{on} agent{} running, {}", if on == 1 { "" } else { "s" }, say.replace(" online", " people online"));
+        let on = agents.clone().filter(|p| p.online).count();
+        let told: Vec<bool> = agents.filter(|p| p.online).filter_map(|p| p.agent.as_ref()?.listening).collect();
+        let (of, what) = if told.is_empty() { (String::new(), "running") } else { (format!("{} of ", told.iter().filter(|t| **t).count()), "listening") };
+        say = format!("{of}{on} agent{} {what}, {}", if on == 1 { "" } else { "s" }, say.replace(" online", " people online"));
     }
     pen.end(w.saturating_sub(2), 1, &say, t.dim());
 }
@@ -682,19 +701,25 @@ fn person(app: &App, pen: &mut Pen, p: &Person, last: Option<&Last>, r: Rect) {
     let (glyph, style) = dot(app, t, p);
     pen.put(x, y, glyph, style, 1);
     let x = x + 2;
-    let ts = last.map_or(String::new(), |l| when(l.ts, app.clock));
-    let end = pen.end(right, y, &ts, t.dim()).saturating_sub(1);
+    let agent = p.agent.as_ref();
+    let end = match agent.and_then(|a| a.listening).filter(|_| p.own && p.online) {
+        Some(true) => pen.end(right, y, "listening", t.online()),
+        Some(false) => pen.end(right, y, "not listening", t.warn()),
+        None => pen.end(right, y, &last.map_or(String::new(), |l| when(l.ts, app.clock)), t.dim()),
+    };
+    let end = end.saturating_sub(1);
     let style = if p.online || p.unread > 0 { t.strong() } else { t.text() };
     whose(pen, (x, y), &p.name, p.agent.is_some() && p.name == p.real, style, end);
 
     let badge = (p.unread > 0).then(|| if p.unread > 99 { " 99+ ".into() } else { format!(" {} ", p.unread) });
     let end = right - badge.as_ref().map_or(0, |b| b.len() as u16 + 1);
     let k = app.k(p.wrote, 0.35);
-    let agent = p.agent.as_ref();
+    let missed = agent.and_then(|a| a.missed());
     let say = match last {
         _ if p.turned_away => vec![("hasn't added you back".into(), t.dim())],
         _ if p.undelivered > 0 && p.unread == 0 => vec![(format!("{} not delivered yet", p.undelivered), t.warn())],
         _ if p.online && agent.is_some_and(|a| a.waiting.is_some()) => vec![(waiting(app, p), t.text())],
+        _ if missed.is_some() && p.unread == 0 => vec![(format!("{} it hasn't read", missed.unwrap_or(0)), t.warn())],
         Some(l) => {
             let mut parts = if l.mine { vec![("You: ".into(), t.dim())] } else { Vec::new() };
             parts.push((text::line(&words(&l.kind, &l.body)), if p.unread > 0 { t.text() } else { t.dim() }));
@@ -754,6 +779,8 @@ fn state(app: &App, p: &Person) -> String {
             _ if !p.online && a.seen > 0.0 => format!("not running, last seen {}", last(a.seen)),
             _ if !p.online => "not running".into(),
             _ if a.waiting.is_some() => waiting(app, p),
+            _ if a.listening == Some(true) => "listening".into(),
+            _ if a.listening == Some(false) => "not listening".into(),
             Some(since) => format!("running since {}", last(since)),
             None => "running".into(),
         },
@@ -782,10 +809,14 @@ fn details(app: &App, p: &Person) -> String {
         }
         return parts.join("  ·  ");
     };
+    if p.own && p.online {
+        parts.extend(a.listening.map(|on| if on { "answers by itself" } else { "sees messages only when you use it" }.to_string()));
+    }
     parts.push(a.about.clone());
     if p.own {
         parts.push(text::tilde(&a.folder));
         parts.push(format!("{} sent, {} received", a.sent, a.received));
+        parts.extend(a.since.filter(|_| a.listening.is_some()).map(|since| format!("running since {}", when(since, app.clock))));
     }
     parts.retain(|s| !s.is_empty());
     parts.join("  ·  ")
@@ -1069,6 +1100,8 @@ fn keys(app: &App) -> Vec<(u16, &'static str, &'static str)> {
         &[("Ctrl+Y", "copy the code"), ("Tab", "next unread"), ("F6", "everyone"), ("Ctrl+K", "find"), ("F1", "help")]
     } else if app.person().is_none() {
         &[("Ctrl+T", "my ticket"), ("Ctrl+N", "add someone"), ("Ctrl+K", "find"), ("F1", "help")]
+    } else if app.deaf() {
+        &[("F8", "make it listen"), ("Tab", "next unread"), ("F5", "trust"), ("F6", "everyone"), ("Ctrl+K", "find"), ("F1", "help")]
     } else if app.person().is_some_and(|p| p.own) {
         &[("Tab", "next unread"), ("F5", "trust"), ("F6", "everyone"), ("Ctrl+K", "find"), ("Alt+↑ ↓", "next to this one"), ("Ctrl+T", "my ticket"), ("F1", "help")]
     } else {
@@ -1158,7 +1191,7 @@ fn overlay(app: &App, pen: &mut Pen, over: &Over, grown: f32) -> Option<(u16, u1
     match over {
         Over::Page { page, up } => {
             let rows = page_height(app, *page);
-            if matches!(page, Page::Ticket | Page::Agent) {
+            if matches!(page, Page::Ticket | Page::Agent | Page::Listen) {
                 // Nothing beside it, so that the mouse selects only that.
                 pen.clear(Rect { x: 0, width: w, ..panel_at(app, page_width(app), rows, grown) });
             }
@@ -1340,6 +1373,17 @@ pub fn page_overflow(app: &App, page: Page) -> usize {
     page_height(app, page).saturating_sub(app.size.1.saturating_sub(2) as usize)
 }
 
+/// Once on each computer: has Claude Code run `gossip-mcp listen` beside its
+/// sessions.
+pub const PLUGIN: &str = "claude plugin install gossip --marketplace yelobat/gossip";
+
+fn copied(app: &App) -> &'static str {
+    match app.copied {
+        Some(false) => "Could not copy it: select it with the mouse instead.",
+        _ => "Copied, if your terminal allows it. If not, select it with the mouse.",
+    }
+}
+
 fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
     let mut rows = Vec::new();
     match page {
@@ -1364,21 +1408,35 @@ fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
                 rows.extend(para(w, width, t.warn()));
             }
         }
+        Page::Listen => {
+            rows.push(row([("Make agents answer by themselves", t.strong())]));
+            rows.extend(para("Do this once on this computer. From then on, messages wake every Claude Code session here that uses gossip, also one that you resume.", width, t.dim()));
+            rows.push(blank());
+            rows.extend(pieces(PLUGIN, width, t.accent()));
+            rows.push(blank());
+            rows.extend(para(copied(app), width, t.text()));
+            if let Some(dir) = &app.mcp_missing {
+                let to = if dir.is_empty() { "the folder it is in".into() } else { text::tilde(dir) };
+                rows.push(blank());
+                rows.extend(para(&format!("It runs gossip-mcp, which isn't on your PATH now. Add {to} to it first."), width, t.warn()));
+            }
+            rows.push(blank());
+            rows.extend(para("Then start the session again. What you wrote waits for it.", width, t.text()));
+        }
         Page::Agent => {
             rows.push(row([("Add an agent", t.strong())]));
             rows.extend(para("Run this in the folder where it works. Claude Code sessions there then write from your account, under the name of that folder, and everything they say and hear is shown here.", width, t.dim()));
             rows.push(blank());
             rows.extend(pieces(&app.agent_command, width, t.accent()));
             rows.push(blank());
-            let copied = match app.copied {
-                Some(false) => "Could not copy it: select it with the mouse instead.",
-                _ => "Copied, if your terminal allows it. If not, select it with the mouse.",
-            };
-            rows.extend(para(copied, width, t.text()));
+            rows.extend(para(copied(app), width, t.text()));
             rows.push(blank());
             for (what, why) in [("--name reviewer", "calls it something else"), ("--about \"the api\"", "says what it does, here and to your contacts")] {
                 rows.push(row([(&format!("{what:<20}"), t.accent()), (why, t.text())]));
             }
+            rows.push(blank());
+            rows.extend(para("So that messages wake it, also run this, once on this computer:", width, t.text()));
+            rows.extend(pieces(PLUGIN, width, t.accent()));
         }
         Page::Help => {
             rows.push(row([("Keys", t.strong())]));
@@ -1416,6 +1474,7 @@ const KEYS: &[(&str, &str)] = &[
     ("F2, F3, F4", "a file for you: save, save elsewhere, decline"),
     ("Ctrl+Y", "copy the last code or link; again: the one before"),
     ("F5", "let someone give an agent of yours work, for a while"),
+    ("F8", "make an agent answer by itself, if it doesn't"),
     ("F5 with the files", "unpack packages from this device, or not"),
     ("Ctrl+N", "add someone"),
     ("Ctrl+T", "show and copy your ticket"),
