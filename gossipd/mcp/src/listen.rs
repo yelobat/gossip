@@ -156,7 +156,7 @@ fn attend(ctx: &Arc<Ctx>, stream: TcpStream, secret: &str) -> Option<()> {
     let news = ctx.clone();
     std::thread::spawn(move || announce(&news.inbox, PATIENCE, |n| writeln!(to, "{n}").is_ok()));
     // It says nothing more: this ends when it does.
-    (&stream).read(&mut [0]).ok();
+    std::io::copy(&mut &stream, &mut std::io::sink()).ok();
     stream.shutdown(std::net::Shutdown::Both).ok();
     listeners(ctx, |n| n - 1);
     Some(())
