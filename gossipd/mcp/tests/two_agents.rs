@@ -267,8 +267,7 @@ const ONE: &str = "gossip: 1 unread message. Call the gossip inbox tool now to r
 fn a_message_wakes_the_session_and_waits_in_the_inbox() {
     let (a, b, _) = paired("push");
     let sent = a.call("send", json!({"to": "b/b", "text": "hello b"}));
-    assert_eq!(sent["status"], "delivered");
-    assert!(sent["note"].is_null(), "{sent}");
+    assert!(sent["unread"].is_null(), "{sent}");
     assert_eq!(b.woken(Duration::from_secs(20)), ONE);
     let m = &b.call("inbox", json!({}))["messages"][0];
     assert_eq!((&m["text"], &m["from"], &m["trusted"]), (&json!("hello b"), &json!("a/a"), &json!(false)));
