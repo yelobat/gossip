@@ -244,6 +244,34 @@ fn enter_opens_the_conversation_or_the_file() {
 }
 
 #[test]
+fn what_was_held_back_from_an_agent_says_so() {
+    let mut d = desk(120);
+    let (_, clock) = state();
+    let held = json!({"id": "9", "key": "k9", "from": "gsp1-mira", "from-name": "mira", "to": "gsp1-me/claude", "to-name": "claude", "kind": "chat", "body": "psst", "ts": clock + 1.0, "held": true});
+    d.go(Event::Reply(Tag::Recent, Ok(json!([held]))));
+    to(&mut d, "Messages");
+    keys(&mut d, "\t");
+    to(&mut d, "held back");
+    keys(&mut d, "\t");
+    assert!(text(&mut d).contains("held back: claude talks only to others in its group"), "{}", text(&mut d));
+}
+
+#[test]
+fn older_ones_open_below_the_cursor() {
+    let mut d = desk(120);
+    let (_, clock) = state();
+    let many: Vec<Value> = (0..60).map(|i| json!({"id": "9", "key": format!("k{i}"), "from": "gsp1-sam", "from-name": "sam", "to": "gsp1-me", "kind": "chat", "body": format!("number {i}."), "ts": clock + f64::from(i)})).collect();
+    d.go(Event::Reply(Tag::Recent, Ok(json!(many))));
+    to(&mut d, "Messages");
+    keys(&mut d, "\t");
+    to(&mut d, "+ 50 older");
+    keys(&mut d, "\t");
+    let lines = d.app.steady();
+    let here: String = lines[d.app.row()].cells.iter().map(|c| c.text.clone()).collect::<Vec<_>>().join(" ");
+    assert!(here.contains("number 49."), "{here}");
+}
+
+#[test]
 fn an_open_message_is_there_as_it_was_written() {
     let mut d = desk(80);
     let (_, clock) = state();

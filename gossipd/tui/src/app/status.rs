@@ -225,7 +225,14 @@ impl App {
     fn fold(&mut self, lines: &[Line]) {
         let Some(l) = lines.get(self.status.row) else { return };
         if let On::More(section) = &l.on {
-            return self.older(section.clone());
+            self.older(section.clone());
+            // On to the first that is new here, unless it has yet to come.
+            if let Some(before) = self.status.row.checked_sub(1).map(|r| lines[r].id.clone()) {
+                (self.status.at, self.status.sub) = (before.clone(), 0);
+                let lines = self.steady();
+                self.step(&lines, 1, |l| stands(l) && l.id != before);
+            }
+            return;
         }
         let (id, on) = (l.id.clone(), l.on.clone());
         let open = !self.status.open(&id);
@@ -256,7 +263,6 @@ impl App {
             "s:files" => (self.files.iter().filter(|f| !f.under_way() && f.state != "asked" && self.keeps_file(f)).count(), self.files_all),
             _ => (self.messages().len(), self.recent_all || self.found.is_some()),
         };
-        // The cursor goes to the first that is new.
         self.status.shown.insert(section.clone(), few + 4 * FEW);
         if few + 4 * FEW > have && !all && !self.cut_off() {
             if section == "s:files" { self.older_files() } else { self.older_messages() }

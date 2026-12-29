@@ -561,9 +561,9 @@ pub struct Fate {
     pub bad: bool,
 }
 
-/// What became of a message that was sent from here.
+/// What became of a message that was sent from here, or was held back here.
 pub fn fate(app: &App, m: &Msg) -> Option<Fate> {
-    if !m.sent || matches!(m.kind.as_str(), "file-declined" | "note") {
+    if !(m.sent || m.held) || matches!(m.kind.as_str(), "file-declined" | "note") {
         return None;
     }
     let ok = |short, long: String| Some(Fate { short, long, bad: false });
