@@ -29,6 +29,8 @@ pub use trust::Grant;
 const PAGE: u32 = 200;
 /// So many messages of all conversations are asked for at once.
 const RECENT: u32 = 200;
+/// gossipd gives no more at once.
+pub const MOST: u32 = 1000;
 
 pub enum Event {
     Key(KeyEvent),
@@ -797,11 +799,16 @@ impl App {
     }
 
     fn answer(&mut self, id: String, accept: bool, dir: &str) {
+        if self.cut_off() {
+            return;
+        }
+        let name = self.offers().find(|o| o.offer == id).map_or("it", |o| &o.name);
+        let tag = if accept { Tag::Quiet } else { Tag::Done(format!("Declined {name}")) };
         let mut params = json!({"id": id, "accept": accept});
         if !dir.is_empty() {
             params["dir"] = json!(paths::expand(dir));
         }
-        self.ask(Tag::Quiet, "file/respond", params);
+        self.ask(tag, "file/respond", params);
     }
 
     /// F2, F3, F4. With no offer in view, go to one first instead.
@@ -1164,6 +1171,7 @@ impl App {
                 }
                 self.ask(Tag::Quiet, "file/respond", json!({"id": id, "accept": true, "unpack": unpack}));
             }
+            Action::Labels if self.labels.is_empty() => self.say("There are no labels any more"),
             Action::Labels => self.show(self.all_labels()),
             Action::ChangeLabel(name) => self.show(self.change_label(&name)),
             Action::Group(name, ids) => {
@@ -1510,7 +1518,7 @@ impl App {
             Tag::Added => {
                 let (id, name) = (s(&v, "id"), text::line(&s(&v, "name")));
                 self.stale = true;
-                self.status.at = format!("p:{id}");
+                self.status.next = Some(format!("p:{id}"));
                 match v["warning"].as_str() {
                     Some(w) => self.warn(format!("Added {name}. {w}")),
                     None => self.say(format!("Added {name}. Messages arrive once they have added you too.")),

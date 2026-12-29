@@ -307,12 +307,27 @@ fn reach(args: &Args) -> Result<(Client, Receiver<Notification>, Value), String>
     Ok((client, notes, init))
 }
 
-/// Open the folder that has `path` in it, in the system's file manager. macOS
-/// is asked to point at it: to open a folder there can mean to run it.
+/// Whether `path` is only looked at or listened to, going by its name, as the
+/// system does. Files come from others: opening one must not run it.
+fn harmless(path: &str) -> bool {
+    const KINDS: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "pdf", "txt", "md", "log", "csv", "json", "toml", "yaml",
+        "yml", "diff", "patch", "mp3", "ogg", "opus", "flac", "wav", "m4a", "mp4", "mkv", "webm", "mov",
+    ];
+    let kind = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
+    KINDS.contains(&&*kind.to_lowercase())
+}
+
+/// Open `path` with the system's program for it, or else the folder that has
+/// it. macOS is asked to point at it: to open a folder there can mean to run it.
 fn show(path: &str) {
-    let folder = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(path));
+    let at = std::path::Path::new(path);
     let mut c = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" });
-    if cfg!(target_os = "macos") { c.args(["-R", path]) } else { c.arg(folder) };
+    match at.is_file() && harmless(path) {
+        true => c.arg(path),
+        false if cfg!(target_os = "macos") => c.args(["-R", path]),
+        false => c.arg(at.parent().unwrap_or(at)),
+    };
     let started = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     if let Ok(mut child) = started {
         std::thread::spawn(move || child.wait());
@@ -349,6 +364,18 @@ fn copy(what: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Files come from others: only what is looked at or listened to is
+    /// opened, and of what may run its folder.
+    #[test]
+    fn what_can_run_is_not_opened() {
+        for name in ["board.jpg", "a b.PNG", "notes.txt", "totals.csv", "plan.pdf", "talk.mp4"] {
+            assert!(harmless(&format!("/srv/in/{name}")), "{name}");
+        }
+        for name in ["setup.exe", "run.sh", "x.desktop", "page.html", "picture.svg", "sheet.xlsm", "board.jpg.exe", "png", ".png", "folder", "tool.jar", "a.lnk"] {
+            assert!(!harmless(&format!("/srv/in/{name}")), "{name}");
+        }
+    }
 
     #[test]
     fn keys_that_come_all_at_once_are_a_paste() {

@@ -24,7 +24,9 @@
            value))
 
 (defun ut-note (method &rest params)
-  (gossip--dispatch-notification nil method params))
+  (gossip--dispatch-notification nil method params)
+  ;; What it changes is drawn a moment later.
+  (when (bound-and-true-p gossip-status--timer) (gossip-status--draw)))
 
 (defun ut-people (&rest people)
   "Let the daemon list PEOPLE, whatever made us ask."

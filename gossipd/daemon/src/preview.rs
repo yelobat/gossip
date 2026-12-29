@@ -41,6 +41,10 @@ fn shrink(path: &Path, (width, height): (u32, u32), on: Option<[u8; 3]>) -> Resu
     limits.max_alloc = Some(MOST_MEMORY);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(odd)?;
+    // `from_decoder` doesn't look at the limit.
+    if decoder.total_bytes() > MOST_MEMORY {
+        return Err("the picture is too large".into());
+    }
     // How the camera was held.
     let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let picture = DynamicImage::from_decoder(decoder).map_err(odd)?;
@@ -133,6 +137,15 @@ mod tests {
         crc.update(&liar[12..29]);
         liar[29..33].copy_from_slice(&crc.sum().to_be_bytes());
         std::fs::write(dir.join("liar"), liar).unwrap();
+        // Within the limit for each side, but 324 MB.
+        let mut vast = whole.clone();
+        vast[16..20].copy_from_slice(&9_000u32.to_be_bytes());
+        vast[20..24].copy_from_slice(&9_000u32.to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(&vast[12..29]);
+        vast[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+        std::fs::write(dir.join("vast"), vast).unwrap();
+        assert_eq!(shrink(&dir.join("vast"), (20, 20), None).unwrap_err(), "the picture is too large");
         let mut large = whole;
         large.resize(MOST_BYTES as usize + 1, 0);
         std::fs::write(dir.join("large"), large).unwrap();

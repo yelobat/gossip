@@ -373,7 +373,173 @@ fn a_and_d_answer_a_file() {
     assert_eq!((&answer["id"], &answer["accept"]), (&json!("o1"), &json!(true)));
     assert_eq!(d.take("config/setContactFilePolicy").unwrap().1, json!({"id": "gsp1-mira", "policy": "accept"}));
     keys(&mut d, "d");
+    let (tag, params) = d.take("file/respond").unwrap();
+    assert_eq!(params, json!({"id": "o1", "accept": false}));
+    d.go(Event::Reply(tag, Ok(json!({}))));
+    d.sees("Declined totals.csv");
+}
+
+#[test]
+fn d_declines_nothing_that_was_not_pointed_at() {
+    let mut d = desk(120);
+    to(&mut d, "sam person");
+    // The menu says which file it is about.
+    keys(&mut d, "d");
+    assert!(d.asked.is_empty(), "{:?}", d.asked);
+    d.sees("totals.csv, 5.1 kB, from mira");
+    keys(&mut d, "d");
     assert_eq!(d.take("file/respond").unwrap().1, json!({"id": "o1", "accept": false}));
+    // Several that are marked are declined together.
+    let mut files = state().0["file/recent"].clone();
+    let mut two = files.as_array().unwrap().iter().find(|f| f["offer-id"] == "o1").unwrap().clone();
+    (two["key"], two["offer-id"], two["body"]) = (json!("gsp1-mira>gsp1-me:99"), json!("o2"), json!("more.csv"));
+    files.as_array_mut().unwrap().push(two);
+    d.go(Event::Reply(Tag::Files, Ok(files)));
+    for name in ["totals.csv", "more.csv"] {
+        to(&mut d, name);
+        keys(&mut d, "m");
+    }
+    keys(&mut d, "d");
+    let mut ids: Vec<Value> = std::iter::from_fn(|| d.take("file/respond")).map(|(_, p)| p["id"].clone()).collect();
+    ids.sort_by_key(|v| v.to_string());
+    assert_eq!(ids, ["o1", "o2"]);
+    // Without a connection it says so.
+    d.go(Event::Lost);
+    to(&mut d, "totals.csv");
+    keys(&mut d, "d");
+    assert!(d.asked.is_empty(), "{:?}", d.asked);
+    d.sees("Not connected right now");
+}
+
+#[test]
+fn no_key_acts_on_something_else_when_what_was_marked_is_gone() {
+    let mut d = desk(120);
+    to(&mut d, "offsite photos/");
+    keys(&mut d, "m");
+    let mut files = state().0["file/recent"].clone();
+    files.as_array_mut().unwrap().iter_mut().find(|f| f["body"].as_str().unwrap().starts_with("offsite")).unwrap()["state"] = json!("here");
+    d.go(Event::Reply(Tag::Files, Ok(files)));
+    to(&mut d, "release.tar.gz");
+    keys(&mut d, "x");
+    assert!(d.asked.is_empty(), "{:?}", d.asked);
+    d.sees("What you marked is not on the page any more");
+    // Having heard it, they mean this line.
+    keys(&mut d, "x");
+    assert_eq!(d.take("transfer/stop").unwrap().1, json!({"id": "t1"}));
+}
+
+/// Someone who uses Emacs may press Alt+x here.
+#[test]
+fn with_alt_a_letter_is_no_key() {
+    let mut d = desk(120);
+    to(&mut d, "release.tar.gz");
+    d.key(KeyCode::Char('x'), ALT);
+    assert!(d.asked.is_empty(), "{:?}", d.asked);
+}
+
+#[test]
+fn everyone_who_gets_it_is_named_before_it_is_sent() {
+    let mut d = desk(80);
+    let mut list = state().0["contact/list"].clone();
+    let sam = list.as_array().unwrap().iter().find(|p| p["id"] == "gsp1-sam").unwrap().clone();
+    let names: Vec<String> = (10..24).map(|i| format!("guest{i}")).collect();
+    for name in &names {
+        let mut p = sam.clone();
+        (p["id"], p["name"]) = (json!(format!("gsp1-{name}")), json!(name));
+        list.as_array_mut().unwrap().push(p);
+    }
+    d.go(Event::Reply(Tag::People, Ok(list)));
+    for name in &names {
+        to(&mut d, name);
+        keys(&mut d, "m");
+    }
+    keys(&mut d, "r");
+    let said = d.screen();
+    let title = &said[said.rfind("To guest").expect("a title")..];
+    assert!(names.iter().all(|n| title.contains(&n[..])), "{title}");
+    d.key(KeyCode::Esc, NONE);
+    keys(&mut d, "s");
+    d.key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    keys(&mut d, concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml\n"));
+    let said = d.screen();
+    let title = &said[said.rfind("Send Cargo.toml").expect("a title")..said.rfind("choose another file").unwrap()];
+    assert!(names.iter().all(|n| title.contains(&n[..])), "{title}");
+}
+
+#[test]
+fn what_is_older_is_not_hidden_when_only_some_is_shown() {
+    let mut d = desk(120);
+    let (_, clock) = state();
+    let between: Value = (0..200).map(|i| json!({"id": i, "key": format!("k{i}"), "from": "gsp1-me/claude", "to": "gsp1-me/docs", "kind": "chat", "body": format!("number {i}"), "ts": clock - 200.0 + i as f64})).collect();
+    let files: Value = (0..200).map(|i| json!({"key": format!("f{i}"), "mine": false, "from": "gsp1-mira", "from-name": "mira", "to": "gsp1-me", "kind": "file", "body": format!("file {i}.txt"), "ts": clock - i as f64, "state": "here", "size": 5, "paths": ["/srv/in/x"]})).collect();
+    d.go(Event::Reply(Tag::People, Ok(json!([{"id": "gsp1-zoe", "name": "zoe", "kind": "person", "online": true, "unread": 0}]))));
+    d.go(Event::Reply(Tag::Recent, Ok(between)));
+    d.go(Event::Reply(Tag::Files, Ok(files.clone())));
+    keys(&mut d, "/zoe\n");
+    // There may be some, and they are asked for.
+    d.sees("Files (0+)");
+    d.sees("Messages (0+)");
+    let (tag, params) = d.take("file/recent").unwrap();
+    assert_eq!(params, json!({"limit": 1000}));
+    d.go(Event::Reply(tag, Ok(files)));
+    d.misses("Files (0");
+    to(&mut d, "+ older");
+    keys(&mut d, "\t");
+    assert_eq!(d.take("msg/recent").unwrap().1["before"], "k0");
+    // Of what was searched for there may be more, too.
+    keys(&mut d, "//number\n");
+    let (tag, params) = d.take("msg/search").unwrap();
+    assert_eq!(params["limit"], 1000);
+    let hits: Value = (0..1000).map(|i| json!({"id": i, "key": format!("h{i}"), "from": "gsp1-sam", "to": "gsp1-me", "kind": "chat", "body": format!("number {i}"), "ts": clock - i as f64})).collect();
+    d.go(Event::Reply(tag, Ok(hits)));
+    d.sees("Messages (1000+)");
+}
+
+#[test]
+fn who_was_added_is_where_the_cursor_is() {
+    let mut d = desk(120);
+    to(&mut d, "sam person");
+    d.go(Event::Reply(Tag::Added, Ok(json!({"id": "gsp1-zoe", "name": "zoe"}))));
+    assert!(here(&mut d).contains("sam"));
+    let mut list = state().0["contact/list"].clone();
+    let mut zoe = list.as_array().unwrap().iter().find(|p| p["id"] == "gsp1-sam").unwrap().clone();
+    (zoe["id"], zoe["name"]) = (json!("gsp1-zoe"), json!("zoe"));
+    list.as_array_mut().unwrap().push(zoe);
+    d.go(Event::Reply(Tag::People, Ok(list)));
+    assert!(here(&mut d).contains("zoe"), "{}", here(&mut d));
+}
+
+#[test]
+fn no_menu_is_empty() {
+    let mut d = desk(120);
+    to(&mut d, "sam person");
+    keys(&mut d, "l");
+    d.go(Event::Note("label/changed".into(), json!({"labels": [], "on": {}})));
+    keys(&mut d, "=");
+    d.sees("There are no labels any more");
+    keys(&mut d, "\n");
+}
+
+#[test]
+fn a_picture_that_arrives_while_its_line_is_open_is_shown() {
+    let mut d = desk(120);
+    let mut files = state().0["file/recent"].clone();
+    let board = |files: &mut Value, state: &str, paths: Value| {
+        let f = files.as_array_mut().unwrap().iter_mut().find(|f| f["body"] == "board.jpg").unwrap();
+        (f["state"], f["paths"]) = (json!(state), paths);
+    };
+    board(&mut files, "arriving", json!([]));
+    d.go(Event::Reply(Tag::Files, Ok(files.clone())));
+    to(&mut d, "Files");
+    keys(&mut d, "\t");
+    to(&mut d, "board.jpg");
+    keys(&mut d, "\t");
+    assert!(d.take("file/preview").is_none());
+    board(&mut files, "here", json!(["/srv/in/board.jpg"]));
+    d.go(Event::Reply(Tag::Files, Ok(files.clone())));
+    assert_eq!(d.take("file/preview").unwrap().1["key"], "gsp1-mira>gsp1-me:3");
+    d.go(Event::Reply(Tag::Files, Ok(files)));
+    assert!(d.take("file/preview").is_none(), "once");
 }
 
 #[test]

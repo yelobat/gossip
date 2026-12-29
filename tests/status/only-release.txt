@@ -1,6 +1,6 @@
 Account   luke, on this computer
 Network   2 online: 1 direct, 1 through a relay
-Showing   release  / shows everything again
+Showing   label release  / shows everything again
 
 ▾ Needs you (1)
   mira                  offers a file   totals.csv, 5.1 kB, for claude                                            14:03

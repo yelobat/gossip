@@ -21,6 +21,7 @@
 (defconst gossip-status--name "*gossip*")
 (defconst gossip-status--few 10 "So many files or messages are shown at first.")
 (defconst gossip-status--many 200 "So many files or messages are asked for at once.")
+(defconst gossip-status--most 1000 "The daemon gives no more at once.")
 
 (defvar gossip-status-functions nil
   "Functions that add more sections at the end of the page.
@@ -33,11 +34,11 @@ They call `gossip-status--head' and `gossip-status--put'.")
 (defvar gossip-status--labels nil "Alist of the labels there are to their colours.")
 (defvar gossip-status--labelled nil "Alist of addresses, and of keys of files, to their labels.")
 (defvar gossip-status--files nil "What was sent and received, the newest first.")
-(defvar gossip-status--files-all nil "Whether there are no older ones.")
+(defvar gossip-status--files-all t "Whether there are no older ones.")
 (defvar gossip-status--files-limit gossip-status--many)
 (defvar gossip-status--files-asked nil "Whether they were asked for; `again' if something happened since.")
 (defvar gossip-status--recent nil "Messages of all conversations, the newest first.")
-(defvar gossip-status--recent-all nil "Whether there are no older ones.")
+(defvar gossip-status--recent-all t "Whether there are no older ones.")
 (defvar gossip-status--older-asked nil)
 (defvar gossip-status--said nil "Alist of addresses to the last messages with them.")
 (defvar gossip-status--inside nil "Alist of keys of packages to what is in them.")
@@ -46,8 +47,8 @@ They call `gossip-status--head' and `gossip-status--put'.")
 (defun gossip-status--forget ()
   "Forget what a daemon said."
   (setq gossip-status--me "" gossip-status--groups nil gossip-status--labels nil gossip-status--labelled nil
-        gossip-status--files nil gossip-status--files-all nil gossip-status--files-limit gossip-status--many
-        gossip-status--files-asked nil gossip-status--recent nil gossip-status--recent-all nil
+        gossip-status--files nil gossip-status--files-all t gossip-status--files-limit gossip-status--many
+        gossip-status--files-asked nil gossip-status--recent nil gossip-status--recent-all t
         gossip-status--older-asked nil gossip-status--said nil gossip-status--inside nil gossip-status--pictures nil))
 
 (defun gossip-status--fetch ()
@@ -131,7 +132,7 @@ They call `gossip-status--head' and `gossip-status--put'.")
   "Take FILES as what was sent and received, the newest last."
   (let ((old gossip-status--files) (again (eq gossip-status--files-asked 'again)))
     (setq gossip-status--files (nreverse (mapcar #'gossip-status--file files))
-          gossip-status--files-all (or (< (length files) gossip-status--files-limit) (>= (length files) 1000))
+          gossip-status--files-all (or (< (length files) gossip-status--files-limit) (>= (length files) gossip-status--most))
           gossip-status--files-asked nil
           gossip-ui--offers (mapcar (lambda (f) (append (list :id (plist-get f :offer-id)) f)) (gossip-status--offers)))
     (dolist (f gossip-status--files)
@@ -139,6 +140,14 @@ They call `gossip-status--head' and `gossip-status--put'.")
         (plist-put f :moments (plist-get (gossip-status--file-with (plist-get f :key) old) :moments))
         (gossip-status--at f (or (plist-get f :so-far) 0))))
     (gossip-ui--draw-everything)
+    ;; Where a line was open before the file came, there is something to see now.
+    (when-let* ((buffer (get-buffer gossip-status--name)))
+      (with-current-buffer buffer
+        (dolist (f gossip-status--files)
+          (let ((key (plist-get f :key)))
+            (when (and (gossip-status--open-p (concat "f:" key)) (gossip-status--place-of f)
+                       (not (gossip-status--place-of (gossip-status--file-with key old))))
+              (gossip-status--look-at key))))))
     (when again (gossip-status--ask-files))))
 
 (defun gossip-status--file (f)
@@ -236,7 +245,7 @@ They call `gossip-status--head' and `gossip-status--put'.")
               (and (string-prefix-p "msg/" name) (equal (plist-get params :kind) "file")))
       (unless (or (memq method '(file/packing transfer/progress)) (gossip-status--moved method params))
         (gossip-status--ask-files)))
-    (gossip-status--draw))
+    (gossip-status--draw-soon))
   nil)
 
 (add-hook 'gossip-notification-functions #'gossip-status--hear)
@@ -250,6 +259,7 @@ KIND is `label', `group', `person' or `words'.")
 (defvar-local gossip-status--fold nil "Alist of what was opened or closed by hand to whether it is open.")
 (defvar-local gossip-status--shown nil "Alist of sections to how many of theirs are shown.")
 (defvar-local gossip-status--marked nil "What is marked.")
+(defvar-local gossip-status--lost nil "Whether all that was marked is gone, and whoever marked it wasn't told.")
 (defvar-local gossip-status--whole nil "How the page was before only some of it was shown.")
 (defvar-local gossip-status--drawn nil "The lines that are there now.")
 (defvar-local gossip-status--starts nil "Hash table of what is there to (START . LINES).")
@@ -433,8 +443,8 @@ Return whether it is open."
         (gossip-status--put nil nil nil 0 '(col 10 "Showing" gossip-dim-face)
                             `(run ,(pcase kind
                                      ('person (gossip-ui--called what what))
-                                     ('words (format "what has \"%s\" in it" what))
-                                     (_ what))
+                                     ((or 'label 'group) (format "%s %s" kind what))
+                                     (_ (format "what has \"%s\" in it" what)))
                                   ,(if (eq kind 'label) (gossip-status--label-face what) 'bold))
                             '(run "/ shows everything again" gossip-dim-face))))
     (when (and live gossip-ui--listed (null gossip-ui--people))
@@ -576,9 +586,11 @@ Return whether it is open."
 
 (defun gossip-status--message-lines ()
   "Add the messages."
-  (let ((all (or gossip-status--recent-all (eq (car gossip-status--only) 'words)))
-        (list (gossip-status--messages)) (few (gossip-status--so-many "s:messages")))
-    (when (and list (gossip-status--head "s:messages" "Messages" (format "%d%s" (length list) (if all "" "+"))))
+  (let* ((list (gossip-status--messages)) (few (gossip-status--so-many "s:messages"))
+         (words (eq (car gossip-status--only) 'words)) (all (or gossip-status--recent-all words))
+         (more (if words (>= (length list) gossip-status--most) (not all))))
+    ;; What is left out while there may be older ones would seem not to exist.
+    (when (and (or list (not all)) (gossip-status--head "s:messages" "Messages" (format "%d%s" (length list) (if more "+" ""))))
       (dolist (m (seq-take list few))
         (let* ((key (gossip-ui--key m)) (id (concat "m:" key)) (open (gossip-status--open-p id)) (kind (or (plist-get m :kind) "chat")))
           (apply #'gossip-status--put id (cons 'message key) (if open 'open 'closed) 2 (gossip-status--message m))
@@ -622,7 +634,7 @@ Return whether it is open."
   "Add the section ID: TITLE, and FILES as far as they are shown."
   (let* ((moving (equal id "s:transfers")) (all (or moving gossip-status--files-all)) (wide (>= gossip-status--width 80))
          (files (seq-filter #'gossip-status--keeps-file files)) (few (if moving (length files) (gossip-status--so-many id))))
-    (when (and files (gossip-status--head id title (format "%d%s" (length files) (if all "" "+"))))
+    (when (and (or files (not all)) (gossip-status--head id title (format "%d%s" (length files) (if all "" "+"))))
       (dolist (f (seq-take files few))
         (let* ((has (gossip-status--on (plist-get f :key))) (label (or (caar has) "")) (size (or (plist-get f :size) 0)))
           (gossip-status--file-line
@@ -722,8 +734,13 @@ Return whether it is open."
 
 ;;; Drawing it, with the cursor and all windows staying where they were
 
+(defvar gossip-status--timer nil "What will draw the page again, if something changed.")
+
 (defun gossip-status--draw (&rest _)
   "Draw the page again, if there is one and it is not the same."
+  (when gossip-status--timer
+    (cancel-timer gossip-status--timer)
+    (setq gossip-status--timer nil))
   (when-let* ((buffer (get-buffer gossip-status--name)))
     (with-current-buffer buffer
       (condition-case err
@@ -731,6 +748,11 @@ Return whether it is open."
             (unless (equal lines gossip-status--drawn)
               (gossip-status--show lines)))
         (error (message "gossip: cannot draw this: %s" (error-message-string err)))))))
+
+(defun gossip-status--draw-soon ()
+  "Draw the page again in a moment, once for all that happens until then."
+  (unless gossip-status--timer
+    (setq gossip-status--timer (run-with-timer 0.1 nil #'gossip-status--draw))))
 
 (defun gossip-status--show (lines)
   "Show LINES instead of what is there."
@@ -753,8 +775,10 @@ Return whether it is open."
         (insert "\n")
         (put-text-property start (point) 'gossip-line line)))
     (set-buffer-modified-p nil)
-    (setq gossip-status--drawn lines
-          gossip-status--marked (seq-filter (lambda (id) (gethash id gossip-status--starts)) gossip-status--marked))
+    (setq gossip-status--drawn lines)
+    (let ((left (seq-filter (lambda (id) (gethash id gossip-status--starts)) gossip-status--marked)))
+      (when (and gossip-status--marked (null left)) (setq gossip-status--lost t))
+      (setq gossip-status--marked left))
     (pcase-dolist (`(,place . ,move) places)
       (funcall move (gossip-status--find place old)))
     (when hl-line-mode (hl-line-highlight))))
@@ -968,7 +992,7 @@ the section itself."
     (gossip-status--step 1 (lambda () (and (gossip-status--stands-p) (not (equal before (gossip-status--line-id (gossip-status--here)))))))
     (cond ((<= few have))
           ((and files (not gossip-status--files-all))
-           (setq gossip-status--files-limit (min 1000 (* 2 gossip-status--files-limit)))
+           (setq gossip-status--files-limit (min gossip-status--most (* 2 gossip-status--files-limit)))
            (gossip-status--ask-files))
           ((not (or files gossip-status--recent-all (eq (car gossip-status--only) 'words)))
            (gossip-status--ask-older)))))
@@ -1012,6 +1036,10 @@ the section itself."
 
 (defun gossip-status--chosen ()
   "What is marked, or else what the cursor is on."
+  ;; They mean what they marked, not what the cursor happens to be on.
+  (when gossip-status--lost
+    (setq gossip-status--lost nil)
+    (user-error "What you marked is not on the page any more"))
   (delq nil
         (if gossip-status--marked
             (seq-uniq (cl-loop for l in gossip-status--drawn
@@ -1044,15 +1072,16 @@ the section itself."
   "The files in ON."
   (delq nil (mapcar (lambda (on) (and (eq (car on) 'file) (gossip-status--file-with (cdr on)))) on)))
 
-(defun gossip-status--join (names)
-  "NAMES in words, or as many as are read at a glance."
-  (let ((names (if (length> names 6) (append (seq-take names 5) (list (format "%d more" (- (length names) 5)))) names)))
+(defun gossip-status--join (names &optional all)
+  "NAMES in words: ALL, or as many as are read at a glance."
+  (let ((names (if (and (not all) (length> names 6)) (append (seq-take names 5) (list (format "%d more" (- (length names) 5)))) names)))
     (if (cdr names) (format "%s and %s" (string-join (butlast names) ", ") (car (last names)))
       (or (car names) ""))))
 
-(defun gossip-status--names (ids)
-  "What those with IDS, people or files, are called."
-  (gossip-status--join (mapcar (lambda (id) (or (plist-get (gossip-status--file-with id) :name) (gossip-ui--called id id))) ids)))
+(defun gossip-status--names (ids &optional all)
+  "What those with IDS, people or files, are called.
+ALL of them are named where something goes to them: that can't be taken back."
+  (gossip-status--join (mapcar (lambda (id) (or (plist-get (gossip-status--file-with id) :name) (gossip-ui--called id id))) ids) all))
 
 (defun gossip-status--do (method params &optional said)
   "Ask the daemon for METHOD with PARAMS, and say SAID once it is done."
@@ -1066,6 +1095,7 @@ the section itself."
   (let* ((line (gossip-status--here)) (id (and line (gossip-status--line-id line))))
     (when (and id (memq (car (gossip-status--line-on line)) '(person file message)))
       (setq gossip-status--marked (append (remove id gossip-status--marked) (and yes (list id))))
+      (when yes (setq gossip-status--lost nil))
       (gossip-status--draw)
       (gossip-status--step 1 (lambda () (and (gossip-status--stands-p) (not (equal id (gossip-status--line-id (gossip-status--here))))))))))
 
@@ -1082,7 +1112,7 @@ the section itself."
 (defun gossip-status-unmark-all ()
   "Have nothing marked."
   (interactive nil gossip-status-mode)
-  (setq gossip-status--marked nil)
+  (setq gossip-status--marked nil gossip-status--lost nil)
   (gossip-status--draw))
 
 ;; Looking and writing
@@ -1107,8 +1137,10 @@ the section itself."
 Each gets an ordinary message, and isn't told about the others."
   (interactive nil gossip-status-mode)
   (let* ((to (gossip-status--somebody (gossip-status--chosen)))
-         (body (string-trim (read-string (format "To %s: " (gossip-status--names to))))))
+         (body (string-trim (read-string (format "To %s: " (gossip-status--names to t))))))
     (unless (string-empty-p body)
+      (setq gossip-status--marked nil)
+      (gossip-status--draw)
       (dolist (id to)
         (gossip-status--do 'msg/send (list :to id :kind "chat" :body body))))))
 
@@ -1168,12 +1200,16 @@ If that is what is shown, show everything again."
                 (when-let* ((p (seq-find (lambda (p) (funcall named (gossip-ui--name p))) gossip-ui--people))) (cons 'person (plist-get p :id)))
                 (cons 'words typed)))
       (gossip-status--draw)
+      ;; What they look for may be older than what is here.
+      (unless gossip-status--files-all
+        (setq gossip-status--files-limit gossip-status--most)
+        (gossip-status--ask-files))
       (goto-char (point-min))
       (when-let* ((window (get-buffer-window))) (set-window-start window (point)))
       (gossip-status--step 1 #'gossip-status--stands-p)
       (when (eq (car gossip-status--only) 'words)
         (let ((only gossip-status--only) (buffer (current-buffer)))
-          (gossip-ui--ask 'msg/search (list :text typed :limit gossip-status--many)
+          (gossip-ui--ask 'msg/search (list :text typed :limit gossip-status--most)
                           (lambda (messages)
                             (when (buffer-live-p buffer)
                               (with-current-buffer buffer
@@ -1196,9 +1232,20 @@ If that is what is shown, show everything again."
   (gossip-status--accepting (gossip-status--offer)))
 
 (defun gossip-status-decline ()
-  "Decline the file that is offered; its sender is told."
+  "Decline the file at point, or those that are marked; their senders are told.
+Anywhere else, ask about the oldest one."
   (interactive nil gossip-status-mode)
-  (gossip-status--do 'file/respond (list :id (plist-get (gossip-status--offer) :offer-id) :accept :json-false)))
+  (if-let* ((files (seq-filter (lambda (f) (gossip-status--state-p f "asked")) (gossip-status--files-in (gossip-status--chosen)))))
+      (progn
+        (mapc #'gossip-status--decline files)
+        (setq gossip-status--marked nil)
+        (gossip-status--draw))
+    ;; The menu says which file it is.
+    (gossip-status--accepting (gossip-status--offer))))
+
+(defun gossip-status--decline (f)
+  "Decline F, which is offered."
+  (gossip-status--do 'file/respond (list :id (plist-get f :offer-id) :accept :json-false) (format "Declined %s" (plist-get f :name))))
 
 (defun gossip-status--accepting (f)
   "Ask what to do with F, which is offered."
@@ -1220,7 +1267,7 @@ If that is what is shown, show everything again."
         ,(lambda ()
            (gossip-status--do 'config/setContactFilePolicy (list :id with :policy "accept") (format "Files from %s are saved without asking" from))
            (funcall yes nil)))
-       ("d" "Decline it" "they are told" ,(lambda () (gossip-status--do 'file/respond (list :id id :accept :json-false))))))))
+       ("d" "Decline it" "they are told" ,(lambda () (gossip-status--decline f)))))))
 
 (defun gossip-status-pause ()
   "Hold back what you are sending, or let it go on."
@@ -1230,7 +1277,9 @@ If that is what is shown, show everything again."
 (defun gossip-status-stop ()
   "Stop sending something, for good."
   (interactive nil gossip-status-mode)
-  (gossip-status--hold (lambda (_) 'transfer/stop)))
+  (gossip-status--hold (lambda (_) 'transfer/stop))
+  (setq gossip-status--marked nil)
+  (gossip-status--draw))
 
 (defun gossip-status--hold (does)
   "Ask for what DOES says about each file that is chosen and ours to hold back."
@@ -1283,7 +1332,7 @@ If that is what is shown, show everything again."
          (away (seq-remove (lambda (id) (gossip-ui--true (plist-get (gossip-ui--person id) :online))) to)))
     (concat (format "Send %s to %s"
                     (gossip-status--join (mapcar (lambda (p) (gossip-ui--line (concat (file-name-nondirectory p) (if (gossip-status--folder form) "/" "")))) paths))
-                    (if to (gossip-status--names to) "nobody yet"))
+                    (if to (gossip-status--names to t) "nobody yet"))
             (when files (format "  %d file%s, %s" files (if (= files 1) "" "s") (gossip-ui--size (plist-get about :size))))
             "\nin " (gossip-ui--line (abbreviate-file-name (or (file-name-directory (car paths)) "")))
             (when away (format "\n%s %s it once back" (gossip-status--names away)
@@ -1354,6 +1403,7 @@ If that is what is shown, show everything again."
 
 (defun gossip-status--all-labels ()
   "Choose a label, and what to do with it."
+  (unless gossip-status--labels (user-error "There are no labels any more"))
   (gossip-ui--choose "Which label?"
                      (mapcar (lambda (l) (list nil (car l) "" (lambda () (gossip-status--change-label (car l))) (gossip-status--label-face (car l))))
                              gossip-status--labels)))
@@ -1426,7 +1476,7 @@ If that is what is shown, show everything again."
      (format "%s: %s" name (gossip-status--names here))
      `(("w" "Write to all of them" ""
         ,(lambda ()
-           (let ((body (string-trim (read-string (format "To %s: " (gossip-status--names here))))))
+           (let ((body (string-trim (read-string (format "To %s: " (gossip-status--names here t))))))
              (unless (string-empty-p body)
                (dolist (id here) (gossip-status--do 'msg/send (list :to id :kind "chat" :body body)))))))
        ;; It can only hold agents of ours.

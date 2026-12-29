@@ -4,7 +4,7 @@
 
 use gossip_client::serde_json::Value;
 
-use crate::app::{account, words, App, File, Msg, Only, Person};
+use crate::app::{account, words, App, File, Msg, Only, Person, MOST};
 use crate::text;
 use crate::ui::when;
 
@@ -170,8 +170,8 @@ impl<'a> Page<'a> {
         self.put("", On::Nothing, None, network);
         if let Some(only) = &app.status.only {
             let (what, ink) = match only {
-                Only::Label(l) => (l.clone(), app.labels.iter().find(|(name, _)| name == l).map_or(Ink::Text, |(_, c)| Ink::Label(*c))),
-                Only::Group(g) => (g.clone(), Ink::Strong),
+                Only::Label(l) => (format!("label {l}"), app.labels.iter().find(|(name, _)| name == l).map_or(Ink::Text, |(_, c)| Ink::Label(*c))),
+                Only::Group(g) => (format!("group {g}"), Ink::Strong),
                 Only::Person(id) => (app.called(id, id).into(), Ink::Strong),
                 Only::Words(w) => (format!("what has \"{w}\" in it"), Ink::Strong),
             };
@@ -363,8 +363,11 @@ impl<'a> Page<'a> {
     fn messages(&mut self) {
         let app = self.app;
         let list = app.messages();
-        let count = format!("{}{}", list.len(), if app.recent_all || app.found.is_some() { "" } else { "+" });
-        if list.is_empty() || !self.head("s:messages", "Messages", &count, "") {
+        let all = app.recent_all || app.found.is_some();
+        let full = app.found.as_ref().is_some_and(|f| f.len() >= MOST as usize);
+        let count = format!("{}{}", list.len(), if all && !full { "" } else { "+" });
+        // What is left out while there may be older ones would seem not to exist.
+        if (list.is_empty() && all) || !self.head("s:messages", "Messages", &count, "") {
             return;
         }
         let few = app.status.shown("s:messages");
@@ -387,7 +390,7 @@ impl<'a> Page<'a> {
                 self.more(row);
             }
         }
-        self.rest(list.len().saturating_sub(few), app.recent_all || app.found.is_some());
+        self.rest(list.len().saturating_sub(few), all);
     }
 
     /// How many more there are.
@@ -409,7 +412,7 @@ impl<'a> Page<'a> {
         let moving = id == "s:transfers";
         let all = moving || app.files_all;
         let count = format!("{}{}", list.len(), if all { "" } else { "+" });
-        if list.is_empty() || !self.head(id, title, &count, "") {
+        if (list.is_empty() && all) || !self.head(id, title, &count, "") {
             return;
         }
         let few = if moving { usize::MAX } else { app.status.shown(id) };

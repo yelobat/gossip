@@ -168,7 +168,7 @@ impl App {
     }
 
     pub(super) fn older_files(&mut self) {
-        self.files_limit = (self.files_limit.max(MANY) * 2).min(1000);
+        self.files_limit = (self.files_limit.max(MANY) * 2).min(MOST);
         self.ask_files();
     }
 
@@ -201,7 +201,7 @@ impl App {
     pub(super) fn set_files(&mut self, v: &Value) {
         let mut list: Vec<File> = v.as_array().into_iter().flatten().rev().map(|v| self.read_file(v)).collect();
         self.files_asked = false;
-        self.files_all = list.len() < self.files_limit.max(MANY) as usize || list.len() >= 1000;
+        self.files_all = list.len() < self.files_limit.max(MANY) as usize || list.len() >= MOST as usize;
         for new in &mut list {
             if let Some(old) = self.files.iter_mut().find(|o| o.key == new.key) {
                 new.moments = std::mem::take(&mut old.moments);
@@ -210,7 +210,12 @@ impl App {
                 new.at(self.now, new.so_far);
             }
         }
+        // Of these there is something to see now.
+        let open = |f: &&File| f.here().is_some() && self.status.open(&format!("f:{}", f.key));
+        let new = list.iter().filter(open).filter(|f| self.file(&f.key).is_some_and(|old| old.here().is_none()));
+        let new: Vec<String> = new.map(|f| f.key.clone()).collect();
         self.files = list;
+        new.iter().for_each(|key| self.look_at(key));
         if self.files_stale {
             self.ask_files();
         }
@@ -327,6 +332,9 @@ impl App {
             Some(why) if !did => self.say(why),
             None if !did => self.say("Choose a transfer first"),
             _ => {}
+        }
+        if did && key == 'x' {
+            self.status.marked.clear();
         }
     }
 

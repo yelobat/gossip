@@ -123,7 +123,8 @@ page, with a line for each person, agent, file and message:
 Tab opens and closes what the cursor is on. An agent shows where it runs, whether
 messages wake it, who may give it work, and what was said last; a file shows
 where it is, what is inside a package, and pictures if the terminal can. Enter
-opens the conversation, or the file.
+opens the conversation, or the file. Of a file that could run, such as a program
+or a web page, the terminal opens the folder instead.
 
 | | |
 |---|---|
@@ -133,7 +134,7 @@ opens the conversation, or the file.
 | m u U | mark a line; unmark it; unmark all |
 | r | write to them: each gets an ordinary message, and isn't told who else did |
 | s | send a file or folder, or the files you marked |
-| a d | accept or decline a file you are offered |
+| a d | accept a file you are offered; decline it, or all you marked |
 | z x | pause something you send, or let it go on; stop it |
 | l | labels, for people, agents and files; only you see them |
 | M | move to a group; on the name of a group, change it |
@@ -167,9 +168,6 @@ lines instead of drawing a screen, for scripts and screen readers; that is also
 what you get in a pipe.
 
 `/agent` shows the command that adds an agent.
-
-`--still` turns off the animations. `--plain` prints lines instead of drawing a
-screen, for scripts and screen readers; that is also what you get in a pipe.
 
 To set up Emacs (28.1 or later):
 

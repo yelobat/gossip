@@ -614,7 +614,7 @@ fn overlay(app: &App, pen: &mut Pen, over: &Over) -> (u16, Option<(u16, u16)>) {
         Over::Ask { what, edit, pick, pasted } => {
             let list = if what.takes_path() { paths::complete(&edit.text) } else { Vec::new() };
             let (title, about) = asking(app, what);
-            let mut rows = vec![row([(&title, t.head())])];
+            let mut rows: Vec<Row> = para(&title, w, t.head()).collect();
             rows.extend(para(&about, w, t.dim()));
             let height = list.len().min(8).min((h as usize).saturating_sub(rows.len() + 5));
             let hint = match (pasted, what) {
@@ -683,9 +683,11 @@ fn sending(app: &App, pen: &mut Pen, form: &Form) -> Rect {
         (more, _) => join(&more.iter().map(|p| ends(p).1).collect::<Vec<_>>(), 60),
     };
     let place = form.paths.first().map_or(String::new(), |p| ends(p).0);
-    let whom = if form.to.is_empty() { "to nobody yet".into() } else { format!("to {}", app.names(&form.to, 60)) };
+    let mut whom = if form.to.is_empty() { "to nobody yet".into() } else { format!("to {}", app.names(&form.to, usize::MAX)) };
+    let many: Vec<Row> = if text::width(&whom) > 60 { para(&std::mem::take(&mut whom), w, t.strong()).collect() } else { Vec::new() };
     let amount = form.amount().map_or(String::new(), |(n, size)| format!("{n} {}, {}", if n == 1 { "file" } else { "files" }, text::size(size)));
     let mut rows = vec![row([("Send ", t.head()), (&text::clip(&what, 60), t.strong()), (" ", t.text()), (&whom, if form.to.is_empty() { t.dim() } else { t.strong() }), ("  ", t.text()), (&amount, t.dim())])];
+    rows.extend(many);
     if !place.is_empty() {
         rows.push(row([("in ", t.dim()), (&text::clip(&place, w.saturating_sub(4) as usize), t.dim())]));
     }
@@ -773,7 +775,8 @@ fn asking(app: &App, what: &What) -> (String, String) {
         What::Name { .. } => ("What do you call them?".into(), "Only you see this. Leave it empty to use the name they chose."),
         What::SendFile { to } if to.is_empty() => ("Send which file or folder?".into(), "Type where it is, or drop it on this window. Next you choose who gets it."),
         What::SendFile { to } => (format!("Send {} which file or folder?", app.names(to, 60)), "Type where it is, or drop it on this window."),
-        What::Tell { to } if to.len() > 1 => (format!("To {}", app.names(to, 80)), "Each gets it as an ordinary message. They aren't told about each other."),
+        // All of them, however many: it can't be taken back.
+        What::Tell { to } if to.len() > 1 => (format!("To {}", app.names(to, usize::MAX)), "Each gets it as an ordinary message. They aren't told about each other."),
         What::Tell { to } => (format!("To {}", app.names(to, 80)), ""),
         What::Only => ("Show only".into(), "A label, a group or somebody by name, or messages and files with these words."),
         What::MyName => ("What are you called?".into(), "Your contacts see this name."),
@@ -901,11 +904,11 @@ fn page_rows(app: &App, t: Theme, page: Page, width: u16) -> Vec<Row> {
 const STATUS_HELP: &[(&str, &str)] = &[
     ("n p, ↑ ↓", "next and previous line; with Alt: section"),
     ("Tab, Shift+Tab", "open or close this; everything"),
-    ("Enter", "open the conversation, or the file with its program"),
+    ("Enter", "open the conversation or the file; the folder of what could run"),
     ("m u U", "mark this line; unmark it; unmark all"),
     ("s", "send files: these, or to these"),
     ("r", "write to whoever the line is about, or to all marked"),
-    ("a d", "accept an offered file; decline it"),
+    ("a d", "accept an offered file; decline it, or those marked"),
     ("z x", "pause a transfer, or go on; stop it"),
     ("l", "labels"),
     ("M", "move to a group; on the name of a group: change it"),

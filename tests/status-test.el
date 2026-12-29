@@ -230,7 +230,7 @@
     (ut-type "a") (gossip-ui--pick "s")
     (should (equal (plist-get (nth 1 (ut-take 'file/respond)) :accept) t))
     (should (equal (nth 1 (ut-take 'config/setContactFilePolicy)) '(:id "gsp1-mira" :policy "accept")))
-    (ut-type "d")
+    (st-to "offers a file") (ut-type "d")
     (should (equal (nth 1 (ut-take 'file/respond)) '(:id "o1" :accept :json-false)))
     (ut-note 'file/answered :id "o1")
     (ut-misses "offers a file")
@@ -424,6 +424,119 @@
       (gossip-status--draw)
       (should-not (string-match-p "^▾ Needs you (9)" (ut-text)))
       (should-not (string-match-p "[\e\u202e\u061c]" (ut-text))))))
+
+;; What a key acts on is what was pointed at.
+
+(defun st-files (change)
+  "The files of the shared state, each changed by CHANGE."
+  (let ((files (append (plist-get (st-state) :file/recent) nil)))
+    (dolist (f files) (funcall change f))
+    files))
+
+(ert-deftest st-d-declines-nothing-that-was-not-pointed-at ()
+  (st-with 120
+    (st-to "sam person") (ut-type "d")
+    (should-not ut-asked)
+    (should (string-match-p "totals.csv, 5.1 kB, from mira" (gossip-ui--menu-title)))
+    (gossip-ui--pick "d")
+    (should (equal (nth 1 (ut-take 'file/respond)) '(:id "o1" :accept :json-false)))
+    ;; Several that are marked are declined together.
+    (let* ((files (st-files #'ignore)) (two (copy-sequence (seq-find (lambda (f) (equal (plist-get f :offer-id) "o1")) files))))
+      (setq two (plist-put (plist-put (plist-put two :key "gsp1-mira>gsp1-me:99") :offer-id "o2") :body "more.csv"))
+      (gossip-status--set-files (vconcat files (list two))))
+    (dolist (name '("totals.csv" "more.csv")) (st-to name) (ut-type "m"))
+    (ut-type "d")
+    (should (equal (sort (cl-loop for r = (ut-take 'file/respond) while r collect (plist-get (nth 1 r) :id)) #'string<) '("o1" "o2")))
+    (should-not gossip-status--marked)))
+
+(ert-deftest st-no-key-acts-on-something-else-when-what-was-marked-is-gone ()
+  (st-with 120
+    (st-to "offsite photos/") (ut-type "m")
+    (gossip-status--set-files (vconcat (st-files (lambda (f) (when (string-prefix-p "offsite" (plist-get f :body)) (plist-put f :state "here"))))))
+    (st-to "release.tar.gz")
+    (should (string-match-p "What you marked" (cadr (should-error (ut-type "x") :type 'user-error))))
+    (should-not ut-asked)
+    ;; Having heard it, they mean this line.
+    (ut-type "x")
+    (should (equal (nth 1 (ut-take 'transfer/stop)) '(:id "t1")))))
+
+(ert-deftest st-everyone-who-gets-it-is-named-before-it-is-sent ()
+  (st-with 80
+    (let* ((list (append (plist-get (st-state) :contact/list) nil)) (sam (seq-find (lambda (p) (equal (plist-get p :id) "gsp1-sam")) list))
+           (names (cl-loop for i from 10 below 24 collect (format "guest%d" i))) all)
+      (gossip-ui--set-people (vconcat list (mapcar (lambda (n) (plist-put (plist-put (copy-sequence sam) :id (concat "gsp1-" n)) :name n)) names)))
+      (dolist (n names) (st-to n) (ut-type "m"))
+      (setq all (gossip-status--who (gossip-status--chosen)))
+      (should (string-match-p "to guest10, .*guest18, .* and guest23" (gossip-status--form-title (list :paths '("/srv/in/x") :to all))))
+      (st-answers "hello"
+        (ut-type "r")
+        (dolist (n names) (should (string-search n (car prompts)))))
+      (should (= (length ut-asked) (length names)))
+      ;; Done with them, as after sending a file.
+      (should-not gossip-status--marked)
+      (setq ut-asked nil)
+      (setq gossip-status--groups (list (list :name "all" :members all)))
+      (gossip-status--draw)
+      (st-to "all (14)") (ut-type "M")
+      (st-answers "hello"
+        (gossip-ui--pick "w")
+        (dolist (n names) (should (string-search n (car prompts))))))))
+
+(ert-deftest st-what-is-older-is-not-hidden-when-only-some-is-shown ()
+  (st-with 120
+    (gossip-ui--set-people (vector (list :id "gsp1-zoe" :name "zoe" :kind "person" :online t :unread 0)))
+    (gossip-status--set-recent
+     (vconcat (cl-loop for i below 200 collect (list :id i :key (format "k%d" i) :from "gsp1-me/claude" :to "gsp1-me/docs" :kind "chat"
+                                                     :body (format "number %d" i) :ts (+ ut-now -200 i)))))
+    (let ((files (vconcat (cl-loop for i below 200 collect (list :key (format "f%d" i) :mine :json-false :from "gsp1-mira" :from-name "mira" :to "gsp1-me" :kind "file"
+                                                                 :body (format "file %d.txt" i) :ts (- ut-now i) :state "here" :size 5 :paths ["/srv/in/x"]))))
+          (hits (vconcat (cl-loop for i below 1000 collect (list :id i :key (format "h%d" i) :from "gsp1-sam" :to "gsp1-me" :kind "chat"
+                                                                 :body (format "number %d" i) :ts (- ut-now i))))))
+      (gossip-status--set-files files)
+      (setq ut-asked nil)
+      (st-answers "zoe" (ut-type "/"))
+      ;; There may be some, and they are asked for.
+      (ut-sees "Files (0+)")
+      (ut-sees "Messages (0+)")
+      (let ((asked (ut-take 'file/recent)))
+        (should (equal (nth 1 asked) '(:limit 1000)))
+        (funcall (nth 2 asked) files))
+      (ut-misses "Files (0")
+      (st-to "+ older") (ut-type "TAB")
+      (should (equal (plist-get (nth 1 (ut-take 'msg/recent)) :before) "k0"))
+      ;; Of what was searched for there may be more, too.
+      (ut-type "/")
+      (st-answers "number" (ut-type "/"))
+      (let ((asked (ut-take 'msg/search)))
+        (should (equal (plist-get (nth 1 asked) :limit) 1000))
+        (funcall (nth 2 asked) hits))
+      (ut-sees "Messages (1000+)"))))
+
+(ert-deftest st-a-picture-that-arrives-while-its-line-is-open-is-shown ()
+  (st-with 120
+    (cl-letf (((symbol-function 'gossip-ui--graphic-p) (lambda () t)))
+      (cl-flet ((board (state paths)
+                  (gossip-status--set-files
+                   (vconcat (st-files (lambda (f) (when (equal (plist-get f :body) "board.jpg") (plist-put (plist-put f :state state) :paths paths))))))))
+        (board "arriving" [])
+        (st-to "board.jpg") (ut-type "TAB")
+        (should-not (ut-take 'file/preview))
+        (board "here" ["/srv/in/board.jpg"])
+        (should (equal (plist-get (nth 1 (ut-take 'file/preview)) :key) "gsp1-mira>gsp1-me:3"))
+        (board "here" ["/srv/in/board.jpg"])
+        (should-not (ut-take 'file/preview))))))
+
+(ert-deftest st-much-that-happens-at-once-is-drawn-once ()
+  (st-with 120
+    (let* ((times 0) (page (symbol-function 'gossip-status--page)))
+      (cl-letf (((symbol-function 'gossip-status--page) (lambda () (cl-incf times) (funcall page))))
+        (dotimes (i 50)
+          (gossip--dispatch-notification nil 'msg/received
+                                         (list :id (format "n%d" i) :key (format "n%d" i) :from "gsp1-sam" :from-name "sam" :to "gsp1-me" :kind "chat"
+                                               :body (format "burst %d" i) :ts ut-now)))
+        (with-timeout (5) (while (zerop times) (accept-process-output nil 0.05)))
+        (should (= times 1)))
+      (ut-sees "Messages (56)"))))
 
 (ert-deftest st-the-old-screens-lead-here ()
   (dolist (old '(gossip-everyone gossip-transfers)) (should (commandp old)))

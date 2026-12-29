@@ -23,6 +23,10 @@ pub struct Status {
     pub at: String,
     pub sub: usize,
     pub marked: BTreeSet<String>,
+    /// All that was marked is gone, and whoever marked it doesn't know yet.
+    lost: bool,
+    /// Where to go as soon as it is there.
+    pub(super) next: Option<String>,
     /// What was opened or closed by hand.
     fold: HashMap<String, bool>,
     shown: HashMap<String, usize>,
@@ -116,6 +120,9 @@ impl App {
         let lines = page::lines(self, self.size.0);
         let s = &mut self.status;
         let there = |id: &String| lines.iter().any(|l| l.id == *id && stands(l));
+        if let Some(id) = s.next.take_if(|id| there(id)) {
+            (s.at, s.sub) = (id, 0);
+        }
         let moved = !there(&s.at);
         if moved {
             s.sub = 0;
@@ -139,7 +146,9 @@ impl App {
         let row = first + s.sub;
         s.top = (s.top + row).saturating_sub(s.row);
         s.row = row;
+        let any = !s.marked.is_empty();
         s.marked.retain(|id| there(id));
+        s.lost |= any && s.marked.is_empty();
         s.seen.clear();
         for l in lines.iter().filter(|l| stands(l)) {
             if s.seen.last().is_none_or(|(id, _)| *id != l.id) {
@@ -292,7 +301,12 @@ impl App {
         let only = label.or_else(group).or_else(person).unwrap_or_else(|| Only::Words(typed.into()));
         if let Only::Words(words) = &only {
             self.found = Some(Vec::new());
-            self.ask(Tag::Found(words.clone()), "msg/search", json!({"text": words, "limit": RECENT}));
+            self.ask(Tag::Found(words.clone()), "msg/search", json!({"text": words, "limit": MOST}));
+        }
+        // What they look for may be older than what is here.
+        if !self.files_all && self.linked {
+            self.files_limit = MOST;
+            self.ask_files();
         }
         let whole = std::mem::take(&mut self.status);
         self.status = Status { only: Some(only), whole: Some(Box::new(whole)), ..Default::default() };
@@ -312,6 +326,7 @@ impl App {
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let section = |l: &Line| matches!(l.on, On::Section(_));
         let page = (self.size.1 as isize - 4).max(1);
+        self.status.next = None;
         match k.code {
             KeyCode::Char('n') | KeyCode::Down if alt => return self.step(&lines, 1, section),
             KeyCode::Char('p') | KeyCode::Up if alt => return self.step(&lines, -1, section),
@@ -328,6 +343,12 @@ impl App {
                 return;
             }
             KeyCode::F(8) => return self.page(Page::Listen),
+            // Alt+x means something else to whoever presses it.
+            KeyCode::Char(_) if alt => return,
+            // They mean what they marked, not what the cursor happens to be on.
+            KeyCode::Char(c) if !"muU/g?q".contains(c) && std::mem::take(&mut self.status.lost) => {
+                return self.say("What you marked is not on the page any more");
+            }
             _ => {}
         }
         let on = self.chosen(&lines);
@@ -337,6 +358,7 @@ impl App {
             KeyCode::Char('m') => {
                 if let Some(l) = lines.get(self.row()).filter(|l| matches!(l.on, On::Person(_) | On::File(_) | On::Message(_))) {
                     self.status.marked.insert(l.id.clone());
+                    self.status.lost = false;
                     let id = l.id.clone();
                     self.step(&lines, 1, |l| stands(l) && l.id != id);
                 }
@@ -348,21 +370,27 @@ impl App {
                     self.step(&lines, 1, |l| stands(l) && l.id != id);
                 }
             }
-            KeyCode::Char('U') => self.status.marked.clear(),
+            KeyCode::Char('U') => {
+                self.status.marked.clear();
+                self.status.lost = false;
+            }
             KeyCode::Char('s') => self.start_sending(&on, &files),
             KeyCode::Char('r') => {
                 if let Some(to) = self.somebody(&on) {
                     self.prompt(What::Tell { to });
                 }
             }
-            KeyCode::Char(c @ ('a' | 'd')) => match self.first_offer(&files) {
-                Some(f) if c == 'a' => {
+            KeyCode::Char('d') if files.iter().any(|key| self.file(key).is_some_and(|f| f.state == "asked")) => {
+                let asked = files.iter().filter_map(|key| self.file(key)).filter(|f| f.state == "asked");
+                let ids: Vec<String> = asked.map(|f| f.offer.clone()).collect();
+                self.status.marked.clear();
+                ids.into_iter().for_each(|id| self.answer(id, false, ""));
+            }
+            // The menu says which file it is: they may not have pointed at one.
+            KeyCode::Char('a' | 'd') => match self.first_offer(&files) {
+                Some(f) => {
                     let menu = self.accepting(f);
                     self.show(menu);
-                }
-                Some(f) => {
-                    let id = f.offer.clone();
-                    self.answer(id, false, "");
                 }
                 None => self.say("No file is waiting for an answer"),
             },
