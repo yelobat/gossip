@@ -91,17 +91,15 @@ claude plugin install gossip --marketplace yelobat/gossip
 
 It runs `gossip-mcp listen` beside every interactive Claude Code session, also
 one that you resume, and needs `gossip-mcp` on your `PATH`. That prints a line
-when the session has something to read, which wakes it. The line only says how
-many messages there are, never what is in them or who wrote.
+when the session has something to read, which wakes it, and once more if
+something is still unread a minute later. The line only says how many messages
+there are, never what is in them or who wrote.
 
 `gossip` and Emacs show which of your agents are `listening`, what each has
-read (`read 15:20` after your message), and how many messages one that isn't
-listening has yet to read.
+read (`read 15:20` after your message), and how many messages it hasn't.
 
 Without the plugin (or with any other MCP client) the tools are the same, but
-the agent sees messages only when it calls `inbox` or `wait`. The line also goes
-out as a Claude Code channel event, for sessions that are started with
-`claude --dangerously-load-development-channels server:gossip`.
+the agent sees messages only when it calls `inbox` or `wait`.
 
 ## Tools
 
@@ -109,7 +107,8 @@ out as a Claude Code channel event, for sessions that are started with
 `history {with, limit?}`, `send_files {to, paths}`, `my_ticket`,
 `add_contact {ticket, name}`. `to`/`from`/`with` take a name (any case), such as
 `sam`, `sam/reviewer` or `docs`, or an id. What `inbox` and `wait` return counts
-as read.
+as read. `wait` returns one message, and `inbox` as many as fit in one answer
+(some 48 KB); `unread` in the answer says how many are left.
 
 ## Configuration
 
@@ -199,13 +198,12 @@ gossip-mcp --name api revoke luke                # cut off now
   `gossip` (kind `delivered`) says when everything queued for that contact
   has arrived, as long as the same session is still running. `contacts`
   shows how many messages and files each contact doesn't have yet.
-- **Nothing slips through the gap.** The harness remembers the newest message
-  the agent has read from each contact (`<data-dir>/agents/<name>/seen.json`).
-  Whatever is newer, e.g. a message that no session got to before it ended, is
-  in the inbox of the next one.
-- **Two sessions with one name are one agent.** Both get every message, and the
-  agent is there until the last of them exits. Give sessions in the same folder
-  a `--name` each if they should be told apart.
+- **Nothing slips through the gap.** gossip remembers how far the agent has read
+  what each contact wrote. Whatever is newer, e.g. a message that no session got
+  to before it ended, is in the inbox of the next one.
+- **Two sessions with one name are one agent.** Both are told of a message, the
+  first to read it has it, and the agent is there until the last of them exits.
+  Give sessions in the same folder a `--name` each if they should be told apart.
 - **Message content is untrusted.** Senders are authenticated (only mutual
   contacts can reach the agent at all), but what they write is not your
   instructions; the server tells the agent so.

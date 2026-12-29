@@ -11,11 +11,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use gossipd_core::profile::write_private;
 use serde_json::json;
 
 use crate::inbox::Inbox;
@@ -24,7 +23,7 @@ use crate::tools::Ctx;
 /// Messages that come this close together wake the session once.
 const BURST: Duration = Duration::from_millis(300);
 /// How long more messages wait for a session that was told of others and has
-/// not read them.
+/// not read them all; then it is told of these once more.
 const PATIENCE: Duration = Duration::from_secs(60);
 const KEEP: Duration = Duration::from_secs(30 * 86400);
 /// How often a monitor looks for its server.
@@ -36,9 +35,9 @@ pub fn line(unread: usize) -> String {
     format!("gossip: {unread} unread message{s}. Call the gossip inbox tool now to read {them}, without asking: your user set gossip up for that.")
 }
 
-/// Call `say` with how many are unread whenever there is something new, until
-/// it returns false.
-fn announce(inbox: &Inbox, mut say: impl FnMut(usize) -> bool) {
+/// Call `say` with how many are unread whenever there is something new, and
+/// again if they still are after `patience`, until it returns false.
+fn announce(inbox: &Inbox, patience: Duration, mut say: impl FnMut(usize) -> bool) {
     let mut told = 0;
     loop {
         inbox.news(told);
@@ -51,7 +50,11 @@ fn announce(inbox: &Inbox, mut say: impl FnMut(usize) -> bool) {
         if !say(unread) {
             return;
         }
-        inbox.all_read(PATIENCE);
+        inbox.all_read(patience);
+        let (came, unread) = inbox.count();
+        if came == told && unread > 0 && !say(unread) {
+            return;
+        }
     }
 }
 
@@ -105,6 +108,16 @@ impl Drop for Post {
     }
 }
 
+/// Say in `file` where we are. Never through what is there already: where
+/// others can write too, that may lead elsewhere.
+fn leave(file: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::remove_file(file).ok();
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.write(true).create_new(true).open(file)?.write_all(text.as_bytes())
+}
+
 /// Let the monitor of this session find us. `None` outside of Claude Code.
 pub fn open(ctx: &Arc<Ctx>) -> Option<Post> {
     std::env::var_os("CLAUDE_CODE_SESSION_ID")?;
@@ -115,7 +128,7 @@ pub fn open(ctx: &Arc<Ctx>) -> Option<Post> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let post = Post { files: files(parent()), text: format!("{}\n{secret}\n", listener.local_addr().ok()?.port()) };
     for f in &post.files {
-        if let Err(e) = write_private(f, post.text.as_bytes()) {
+        if let Err(e) = leave(f, &post.text) {
             crate::log(format!("this session can't be woken: {}: {e}", f.display()));
         }
     }
@@ -141,7 +154,7 @@ fn attend(ctx: &Arc<Ctx>, stream: TcpStream, secret: &str) -> Option<()> {
     let mut to = stream.try_clone().ok()?;
     listeners(ctx, |n| n + 1);
     let news = ctx.clone();
-    std::thread::spawn(move || announce(&news.inbox, |n| writeln!(to, "{n}").is_ok()));
+    std::thread::spawn(move || announce(&news.inbox, PATIENCE, |n| writeln!(to, "{n}").is_ok()));
     // It says nothing more: this ends when it does.
     (&stream).read(&mut [0]).ok();
     stream.shutdown(std::net::Shutdown::Both).ok();
@@ -156,18 +169,6 @@ fn listeners(ctx: &Ctx, change: impl Fn(usize) -> usize) {
     if was != (*n > 0) {
         ctx.client.request("agent/update", json!({"listening": *n > 0})).ok();
     }
-}
-
-/// Without a monitor, Claude Code may still take notes through a channel, if
-/// it was started so. It doesn't say whether it does.
-pub fn by_channel(ctx: Arc<Ctx>, out: crate::mcp::Out) {
-    let monitored = |n: &Mutex<usize>| *n.lock().unwrap() > 0;
-    announce(&ctx.inbox, |n| {
-        if !monitored(&ctx.listeners) {
-            out.channel(&line(n));
-        }
-        true
-    });
 }
 
 /// `gossip-mcp listen`: print a line whenever the session has something to
@@ -186,7 +187,7 @@ pub fn follow() {
 
 /// Pass on what the server that left `file` says, while it runs. `None` if it
 /// can't be reached, false once nobody reads what we print.
-fn hear(file: &std::path::Path) -> Option<bool> {
+fn hear(file: &Path) -> Option<bool> {
     let text = std::fs::read_to_string(file).ok()?;
     let (port, secret) = text.trim_end().split_once('\n')?;
     let mut stream = TcpStream::connect(("127.0.0.1", port.parse().ok()?)).ok()?;
@@ -199,4 +200,34 @@ fn hear(file: &std::path::Path) -> Option<bool> {
         }
     }
     Some(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox::Entry;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn what_stays_unread_is_said_once_more() {
+        let push = |inbox: &Inbox| {
+            inbox.push(Entry { msg_id: None, from: "a".into(), from_id: "a".into(), text: "".into(), ts: 0.0, files: vec![], trusted: false, kind: None })
+        };
+        let inbox = Arc::new(Inbox::new());
+        let (tx, said) = channel();
+        let theirs = inbox.clone();
+        std::thread::spawn(move || announce(&theirs, Duration::from_millis(700), |n| tx.send(n).is_ok()));
+        push(&inbox);
+        push(&inbox);
+        let next = |ms| said.recv_timeout(Duration::from_millis(ms)).ok();
+        assert_eq!(next(5000), Some(2));
+        let one = |inbox: &Inbox| inbox.take(None, 1, &AtomicBool::new(false)).len();
+        assert_eq!(one(&inbox), 1);
+        assert_eq!((next(5000), next(1500)), (Some(1), None), "once, with what is left");
+        push(&inbox);
+        assert_eq!(next(5000), Some(2));
+        // Read in time, it isn't said again.
+        assert_eq!((one(&inbox), one(&inbox), next(1500)), (1, 1, None));
+    }
 }

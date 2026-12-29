@@ -1,10 +1,13 @@
 //! The MCP tools: contact lookup, schemas, and mapping onto daemon RPCs.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::inbox::{Entry, Inbox};
+use crate::inbox::{seq_of, Entry, Inbox};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Contact {
@@ -48,7 +51,7 @@ pub fn tool_list() -> Value {
         tool("contacts", "List everyone you can write to: your local user, their other agents on this computer (kind \"agent\", yours true), their contacts (kind \"person\"), and those people's agents (named person/agent). Says what each agent is for, whether each is online, how many of your messages and files they don't have yet (undelivered), and anything in the way.", json!({}), &[]),
         tool("send", "Send a chat message to a person or an agent (name or id). To reach an agent use its full name, such as sam/reviewer; sam alone is the person. status is \"delivered\" once their gossip has it, else \"queued\" with a note saying why; then gossip keeps trying, and you get a message from \"gossip\" when it arrives. No need to send it again.",
              json!({"to": who("contact name or id"), "text": {"type": "string"}}), &["to", "text"]),
-        tool("inbox", "Return all unread messages, optionally only from one contact. They count as read then, which your local user can see, so answer them or do what they need.",
+        tool("inbox", "Return the unread messages, optionally only from one contact. They count as read then, which your local user can see, so do what they need, and answer those that ask for something; the others need no answer. If there are more than fit, unread says how many: call it again.",
              json!({"from": who("only from this contact (name or id)")}), &[]),
         tool("wait", "Block until there is an unread message (or the timeout passes) and return it. It counts as read then.",
              json!({"timeout_secs": {"type": "number", "minimum": 1, "maximum": 600, "default": 60},
@@ -69,9 +72,12 @@ pub struct Ctx {
     pub me: String,
     pub inbox: Inbox,
     pub outbox: crate::outbox::Outbox,
-    pub seen: crate::seen::Seen,
+    /// Messages that gossip has dealt with itself, by who wrote them, until
+    /// they can be marked as read: once all before them is. Locked by whoever
+    /// hands out messages, as older ones have to be marked before newer ones.
+    pub dealt_with: Mutex<HashMap<String, u64>>,
     /// Monitors that would wake this session (see `listen`).
-    pub listeners: std::sync::Mutex<usize>,
+    pub listeners: Mutex<usize>,
     /// Re-checked whenever messages are handed out: trust may have ended
     /// (or never applied) since they arrived.
     pub trust: crate::trust::TrustFile,
@@ -117,18 +123,28 @@ impl Ctx {
         self.me.split('/').next().unwrap_or_default()
     }
 
-    /// The agent has these now. They don't come again, and its person sees
-    /// that it has read them.
-    pub fn has_read<'a>(&self, messages: impl Iterator<Item = (&'a str, u64)>) {
-        let mut read = serde_json::Map::new();
-        for (from, seq) in messages {
-            if self.seen.mark(from, seq) {
-                read.insert(from.into(), json!(seq));
+    /// What `take` takes from the inbox, for the agent. It has read that then,
+    /// and its person sees so. Another session under our name may have been
+    /// faster: what it has read is left out.
+    pub fn read(&self, take: impl FnOnce(&Inbox) -> Vec<Entry>) -> Vec<Entry> {
+        let mut dealt_with = self.dealt_with.lock().unwrap();
+        let mut entries = take(&self.inbox);
+        let mut upto: HashMap<String, u64> = HashMap::new();
+        // In the order they were written, so the last one counts.
+        upto.extend(entries.iter().filter_map(Entry::mark));
+        dealt_with.retain(|from, seq| {
+            let waits = self.inbox.unread(Some(from)) > 0;
+            if !waits {
+                let read = upto.entry(from.clone()).or_default();
+                *read = (*read).max(*seq);
             }
+            waits
+        });
+        if !upto.is_empty() {
+            let known = self.client.request("agent/update", json!({"read": upto})).unwrap_or_default();
+            entries.retain(|e| e.mark().is_none_or(|(from, seq)| known["was"][&from].as_u64().is_none_or(|was| seq > was)));
         }
-        if !read.is_empty() {
-            self.client.request("agent/update", json!({"read": read})).ok();
-        }
+        entries
     }
 }
 
@@ -174,8 +190,15 @@ fn optional_from(ctx: &Ctx, args: &Value) -> Result<Option<String>, String> {
     }
 }
 
+/// Says that there are unread messages, if there are.
+fn say_unread(ctx: &Ctx, answer: &mut Value) {
+    let unread = ctx.inbox.unread(None);
+    if unread > 0 {
+        answer["unread"] = json!(crate::listen::line(unread));
+    }
+}
+
 fn messages(ctx: &Ctx, entries: Vec<Entry>) -> Value {
-    ctx.has_read(entries.iter().filter_map(|e| Some((e.from_id.as_str(), e.seq()?))));
     let grants = ctx.trust.load();
     let now = crate::now();
     let checked = entries.into_iter().map(|mut e| {
@@ -184,11 +207,14 @@ fn messages(ctx: &Ctx, entries: Vec<Entry>) -> Value {
         }
         e.to_json()
     });
-    json!({"messages": checked.collect::<Vec<_>>()})
+    let mut answer = json!({"messages": checked.collect::<Vec<_>>()});
+    say_unread(ctx, &mut answer);
+    answer
 }
 
 /// Runs one tool. Ok = JSON to return as text content; Err = tool error text.
-pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
+/// Once `cancelled`, nobody looks at either.
+pub fn call(ctx: &Ctx, name: &str, args: &Value, cancelled: &AtomicBool) -> Result<Value, String> {
     match name {
         "contacts" => {
             let list = ctx.client.request("contact/list", json!({}))?;
@@ -228,7 +254,7 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
             let to = who(ctx, args, "to")?;
             let text = args["text"].as_str().ok_or("missing text")?;
             let r = ctx.client.request("msg/send", json!({"to": to.id, "kind": "chat", "body": text}))?;
-            let seq = r["msg-id"].as_str().and_then(crate::seen::seq_of).unwrap_or(u64::MAX);
+            let seq = r["msg-id"].as_str().and_then(seq_of).unwrap_or(u64::MAX);
             let wait = if r["status"] == "sent" { CONFIRM_WAIT } else { Duration::ZERO };
             let there = r["status"] == "delivered" || ctx.outbox.confirm(&to.id, seq, wait);
             let row = contact_row(ctx, &to.id);
@@ -241,26 +267,33 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
                 sent["note"] = json!(format!("{} isn't told of new messages; it sees this when it next looks", to.name));
             }
             // Whoever answers without having looked would never know.
-            let unread = ctx.inbox.unread(None);
-            if unread > 0 {
-                sent["unread"] = json!(crate::listen::line(unread));
-            }
+            say_unread(ctx, &mut sent);
             Ok(sent)
         }
-        "inbox" => Ok(messages(ctx, ctx.inbox.take_unread(optional_from(ctx, args)?.as_deref()))),
+        "inbox" => {
+            let from = optional_from(ctx, args)?;
+            Ok(messages(ctx, ctx.read(|inbox| inbox.take(from.as_deref(), usize::MAX, cancelled))))
+        }
         "wait" => {
             let from = optional_from(ctx, args)?;
             let secs = match &args["timeout_secs"] {
                 Value::Null => 60.0,
                 v => v.as_f64().ok_or("timeout_secs must be a number of seconds")?,
             };
-            let wait = Duration::from_secs_f64(secs.clamp(1.0, 600.0));
+            let end = Instant::now() + Duration::from_secs_f64(secs.clamp(1.0, 600.0));
             // The person sees what their agent is up to.
             let doing = |d: Value| ctx.client.request("agent/update", json!({"doing": d})).ok();
             doing(json!({"state": "waiting", "with": from}));
-            let got = ctx.inbox.wait(wait, from.as_deref());
+            let got = loop {
+                let left = end.saturating_duration_since(Instant::now());
+                let there = ctx.inbox.wait(left, from.as_deref(), cancelled);
+                let got = ctx.read(|inbox| inbox.take(from.as_deref(), 1, cancelled));
+                if !there || !got.is_empty() {
+                    break got;
+                }
+            };
             doing(Value::Null);
-            Ok(messages(ctx, got.into_iter().collect()))
+            Ok(messages(ctx, got))
         }
         "history" => {
             let with = who(ctx, args, "with")?;
@@ -343,6 +376,70 @@ mod tests {
         assert!(contact_conflict(&cs, "gsp1-a", "luke-old").unwrap().contains("already a contact as luke"));
         assert!(contact_conflict(&cs, "gsp1-c", "BOB").unwrap().contains("already used by"));
         assert_eq!(contact_conflict(&cs, "gsp1-c", "carol"), None);
+    }
+
+    /// A slow gossipd that keeps the marks of one agent.
+    fn gossipd(dir: &std::path::Path) -> gossip_client::Client {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let control = dir.join("gossip.port");
+        std::fs::write(&control, format!("{}\ntoken\n", listener.local_addr().unwrap().port())).unwrap();
+        std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let (mut decoder, mut buf, mut read) = (gossipd_core::frame::FrameDecoder::new(), [0; 4096], json!({}));
+            while let Ok(n @ 1..) = std::io::Read::read(&mut stream, &mut buf) {
+                decoder.feed(&buf[..n]);
+                while let Ok(Some(body)) = decoder.next_frame() {
+                    let asked: Value = serde_json::from_slice(&body).unwrap();
+                    if asked["id"].is_null() {
+                        continue; // the login
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    let was = read.clone();
+                    for (from, upto) in asked["params"]["read"].as_object().into_iter().flatten() {
+                        read[from] = json!(upto.as_u64().max(read[from].as_u64()));
+                    }
+                    let answer = json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"was": was}});
+                    std::io::Write::write_all(&mut stream, &gossipd_core::frame::encode_frame(answer.to_string().as_bytes())).unwrap();
+                }
+            }
+        });
+        gossip_client::Client::connect(control.to_str().unwrap()).unwrap().0
+    }
+
+    /// What another session has read is left out; that mustn't happen to what
+    /// two calls of this one take at the same time.
+    #[test]
+    fn everything_comes_once_however_many_ask() {
+        let dir = std::env::temp_dir().join(format!("gossip-mcp-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = Ctx {
+            client: gossipd(&dir),
+            me: "gsp1-me/b".into(),
+            inbox: Inbox::new(),
+            outbox: Default::default(),
+            dealt_with: Default::default(),
+            listeners: Default::default(),
+            trust: crate::trust::TrustFile::new(&dir),
+        };
+        ctx.client.request("agent/update", json!({"read": {"gsp1-a": 5}})).unwrap();
+        for n in 1..=100 {
+            let msg_id = Some(format!("gsp1-a/m{n}"));
+            ctx.inbox.push(Entry { msg_id, from: "a".into(), from_id: "gsp1-a".into(), text: n.to_string(), ts: 0.0, files: vec![], trusted: false, kind: None });
+        }
+        let wait = || {
+            let mut mine = vec![];
+            while let Some(m) = call(&ctx, "wait", &json!({"timeout_secs": 1}), &AtomicBool::new(false)).unwrap()["messages"][0]["text"].as_str() {
+                mine.push(m.parse::<u32>().unwrap());
+            }
+            mine
+        };
+        let mut took: Vec<u32> = std::thread::scope(|s| {
+            let asking: Vec<_> = (0..8).map(|_| s.spawn(wait)).collect();
+            asking.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        took.sort();
+        assert_eq!(took, (6..=100).collect::<Vec<_>>());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

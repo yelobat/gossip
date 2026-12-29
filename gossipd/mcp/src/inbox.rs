@@ -1,5 +1,7 @@
-//! Unread messages received since this harness started.
+//! What this session has not read yet.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -12,6 +14,18 @@ pub const MAX_TEXT: usize = 16 * 1024;
 /// Most unread entries kept; the oldest go first. A session may never read its
 /// inbox, and a chatty contact shouldn't grow it forever.
 pub const MAX_ENTRIES: usize = 1000;
+
+/// Most that is handed out at once (bytes of JSON). It counts as read then,
+/// and Claude Code cuts what is much longer.
+const MAX_REPLY: usize = 48 * 1024;
+
+/// A message: who wrote it, and its number among what they wrote to us.
+pub type Mark = (String, u64);
+
+/// Daemon message ids are `m<seq>`, numbered per sender and recipient.
+pub fn seq_of(msg_id: &str) -> Option<u64> {
+    msg_id.strip_prefix('m')?.parse().ok()
+}
 
 pub fn cap(text: &str) -> String {
     if text.len() <= MAX_TEXT {
@@ -43,9 +57,10 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Its number among what this contact wrote; only chat messages have one.
-    pub fn seq(&self) -> Option<u64> {
-        crate::seen::seq_of(self.msg_id.as_deref()?.rsplit('/').next()?)
+    /// Only chat messages have one.
+    pub fn mark(&self) -> Option<Mark> {
+        let (from, id) = self.msg_id.as_deref()?.rsplit_once('/')?;
+        Some((from.into(), seq_of(id)?))
     }
 
     pub fn to_json(&self) -> Value {
@@ -71,9 +86,8 @@ impl Entry {
 struct State {
     /// Unread, oldest first.
     entries: Vec<Entry>,
-    /// How many ever came, and how often waiting was called off.
+    /// How many ever came.
     came: u64,
-    stops: u64,
 }
 
 #[derive(Default)]
@@ -105,33 +119,49 @@ impl Inbox {
         self.state.lock().unwrap().entries.iter().filter(|e| is_from(e, from_id)).count()
     }
 
-    /// All unread (optionally only `from_id`), oldest first; they are read then.
-    pub fn take_unread(&self, from_id: Option<&str>) -> Vec<Entry> {
+    /// Drop the messages that are none of `unread`, and say which.
+    pub fn keep(&self, unread: &HashSet<Mark>) -> Vec<Mark> {
         let mut s = self.state.lock().unwrap();
-        let (taken, left) = std::mem::take(&mut s.entries).into_iter().partition(|e| is_from(e, from_id));
+        let (left, gone): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut s.entries).into_iter().partition(|e| e.mark().is_none_or(|m| unread.contains(&m)));
         s.entries = left;
+        self.changed.notify_all();
+        gone.iter().filter_map(Entry::mark).collect()
+    }
+
+    /// The oldest unread (of `from_id` only, if given), at most `most` and as
+    /// many as fit in one answer. Nothing for a call that was `cancelled`.
+    pub fn take(&self, from_id: Option<&str>, most: usize, cancelled: &AtomicBool) -> Vec<Entry> {
+        let mut s = self.state.lock().unwrap();
+        let (mut taken, mut size, mut at) = (vec![], 0, 0);
+        while !cancelled.load(Ordering::SeqCst) && taken.len() < most && at < s.entries.len() {
+            if !is_from(&s.entries[at], from_id) {
+                at += 1;
+                continue;
+            }
+            size += s.entries[at].to_json().to_string().len();
+            if size > MAX_REPLY && !taken.is_empty() {
+                break;
+            }
+            taken.push(s.entries.remove(at));
+        }
         self.changed.notify_all();
         taken
     }
 
-    /// Oldest unread matching `from_id`, waiting up to `timeout`; it is read
-    /// then. `None` also if `stop_waits` was called meanwhile.
-    pub fn wait(&self, timeout: Duration, from_id: Option<&str>) -> Option<Entry> {
+    /// Blocks until something is unread (from `from_id`), for `timeout` at
+    /// most. False if nothing is, or if the call was `cancelled` (see `wake`).
+    pub fn wait(&self, timeout: Duration, from_id: Option<&str>, cancelled: &AtomicBool) -> bool {
+        let off = || cancelled.load(Ordering::SeqCst);
+        let nothing = |s: &State| !s.entries.iter().any(|e| is_from(e, from_id));
         let s = self.state.lock().unwrap();
-        let stops = s.stops;
-        let nothing = |s: &mut State| s.stops == stops && !s.entries.iter().any(|e| is_from(e, from_id));
-        let (mut s, _) = self.changed.wait_timeout_while(s, timeout, nothing).unwrap();
-        if s.stops != stops {
-            return None;
-        }
-        let at = s.entries.iter().position(|e| is_from(e, from_id))?;
-        self.changed.notify_all();
-        Some(s.entries.remove(at))
+        let (s, _) = self.changed.wait_timeout_while(s, timeout, |s| !off() && nothing(s)).unwrap();
+        !off() && !nothing(&s)
     }
 
-    /// Whoever called `wait` no longer looks at the answer.
-    pub fn stop_waits(&self) {
-        self.state.lock().unwrap().stops += 1;
+    /// Some call was cancelled: whoever waits looks whether it was theirs.
+    pub fn wake(&self) {
+        let _state = self.state.lock().unwrap();
         self.changed.notify_all();
     }
 
@@ -161,64 +191,88 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    static GO: AtomicBool = AtomicBool::new(false);
+
     fn e(id: &str, text: &str) -> Entry {
         Entry { msg_id: None, from: id.into(), from_id: id.into(), text: text.into(), ts: 0.0, files: vec![], trusted: false, kind: None }
     }
 
-    #[test]
-    fn take_unread_marks_read() {
+    fn take(i: &Inbox, from: Option<&str>) -> Vec<String> {
+        i.take(from, usize::MAX, &GO).into_iter().map(|e| e.text).collect()
+    }
+
+    fn inbox(all: &[(&str, &str)]) -> Arc<Inbox> {
         let i = Inbox::new();
-        i.push(e("a", "1"));
-        i.push(e("b", "2"));
-        assert_eq!(i.take_unread(None).len(), 2);
-        assert!(i.take_unread(None).is_empty());
+        all.iter().for_each(|(id, text)| i.push(e(id, text)));
+        Arc::new(i)
     }
 
     #[test]
-    fn take_unread_filters_sender() {
-        let i = Inbox::new();
-        i.push(e("a", "1"));
-        i.push(e("b", "2"));
-        assert_eq!(i.take_unread(Some("b"))[0].text, "2");
-        assert_eq!(i.take_unread(None)[0].text, "1");
+    fn what_is_taken_is_read() {
+        let i = inbox(&[("a", "1"), ("b", "2"), ("a", "3"), ("a", "4")]);
+        assert_eq!(take(&i, Some("b")), ["2"]);
+        assert_eq!(i.take(None, 1, &GO)[0].text, "1");
+        assert_eq!(i.unread(None), 2);
+        assert_eq!(take(&i, None), ["3", "4"]);
+        assert_eq!((take(&i, None).len(), i.unread(None)), (0, 0));
     }
 
     #[test]
-    fn wait_returns_existing_immediately() {
-        let i = Inbox::new();
-        i.push(e("a", "1"));
-        assert_eq!(i.wait(Duration::from_secs(5), None).unwrap().text, "1");
+    fn no_more_is_taken_than_fits_in_an_answer() {
+        let long = "x".repeat(MAX_REPLY / 2 - 200);
+        let i = inbox(&[("a", &long), ("b", &long), ("a", &long), ("a", "short"), ("a", &"\u{1}".repeat(MAX_REPLY))]);
+        assert_eq!(take(&i, None).len(), 2);
+        assert_eq!(take(&i, None), [long.as_str(), "short"], "in order, so what comes later waits too");
+        assert_eq!(take(&i, None).len(), 1, "at least one, however long");
     }
 
     #[test]
-    fn wait_wakes_on_push_from_other_thread() {
-        let i = Arc::new(Inbox::new());
+    fn what_is_not_unread_any_more_goes() {
+        let i = Inbox::new();
+        for id in ["gsp1-a/m1", "gsp1-a/bot/m1", "gsp1-a/m2"] {
+            i.push(Entry { msg_id: Some(id.into()), ..e("a", id) });
+        }
+        i.push(e("", "a note"));
+        let gone = i.keep(&HashSet::from([("gsp1-a/bot".to_string(), 1), ("gsp1-a".to_string(), 2)]));
+        assert_eq!(gone, [("gsp1-a".to_string(), 1)]);
+        assert_eq!(take(&i, None), ["gsp1-a/bot/m1", "gsp1-a/m2", "a note"]);
+    }
+
+    #[test]
+    fn wait_ends_when_something_comes_or_the_time_is_over() {
+        let i = inbox(&[("a", "1")]);
+        assert!(i.wait(Duration::from_secs(5), None, &GO));
         let j = i.clone();
-        let t = std::thread::spawn(move || j.wait(Duration::from_secs(5), Some("b")));
+        let t = std::thread::spawn(move || j.wait(Duration::from_secs(5), Some("b"), &GO));
         std::thread::sleep(Duration::from_millis(100));
         i.push(e("a", "ignored"));
+        assert!(!t.is_finished());
         i.push(e("b", "hit"));
-        assert_eq!(t.join().unwrap().unwrap().text, "hit");
-        assert_eq!(i.take_unread(None)[0].text, "ignored");
-    }
-
-    #[test]
-    fn wait_times_out() {
-        let i = Inbox::new();
+        assert!(t.join().unwrap());
         let t0 = Instant::now();
-        assert!(i.wait(Duration::from_millis(200), None).is_none());
+        assert!(!i.wait(Duration::from_millis(200), Some("c"), &GO));
         assert!(t0.elapsed() >= Duration::from_millis(200));
     }
 
     #[test]
-    fn read_entries_are_dropped() {
-        let i = Inbox::new();
+    fn a_cancelled_call_takes_nothing() {
+        let i = inbox(&[]);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (j, c) = (i.clone(), cancelled.clone());
+        let t = std::thread::spawn(move || (j.wait(Duration::from_secs(20), None, &c), j.take(None, 1, &c)));
+        std::thread::sleep(Duration::from_millis(100));
+        cancelled.store(true, Ordering::SeqCst);
+        i.wake();
+        assert_eq!(t.join().unwrap(), (false, vec![]));
         i.push(e("a", "1"));
-        i.push(e("b", "2"));
-        i.take_unread(Some("a"));
-        assert_eq!(i.unread(None), 1);
-        i.wait(Duration::from_millis(10), None);
-        assert_eq!(i.unread(None), 0);
+        assert!(!i.wait(Duration::from_secs(20), None, &cancelled), "also when it was before it began");
+        assert!(i.take(None, 1, &cancelled).is_empty());
+        assert!(i.wait(Duration::ZERO, None, &GO), "others aren't");
+    }
+
+    #[test]
+    fn numbers_of_messages() {
+        assert_eq!((seq_of("m0007"), seq_of("m12345"), seq_of("x1")), (Some(7), Some(12345), None));
     }
 
     #[test]
@@ -237,19 +291,7 @@ mod tests {
             i.push(e("a", &n.to_string()));
         }
         assert_eq!(i.unread(None), MAX_ENTRIES);
-        assert_eq!(i.take_unread(None)[0].text, "10");
-    }
-
-    #[test]
-    fn a_wait_that_was_called_off_takes_nothing() {
-        let i = Arc::new(Inbox::new());
-        let j = i.clone();
-        let t = std::thread::spawn(move || j.wait(Duration::from_secs(20), None));
-        std::thread::sleep(Duration::from_millis(100));
-        i.stop_waits();
-        i.push(e("a", "1"));
-        assert_eq!(t.join().unwrap(), None);
-        assert_eq!(i.wait(Duration::ZERO, None).unwrap().text, "1", "one that begins later isn't");
+        assert_eq!(take(&i, None)[0], "10");
     }
 
     #[test]
@@ -263,7 +305,7 @@ mod tests {
             j.news(1);
             j.count()
         });
-        i.take_unread(None);
+        take(&i, None);
         i.all_read(Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(50));
         assert!(!t.is_finished());
