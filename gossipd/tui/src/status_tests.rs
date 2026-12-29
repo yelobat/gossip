@@ -330,7 +330,9 @@ fn s_says_what_goes_to_whom_before_it_is_sent() {
     keys(&mut d, "bm");
     d.sees("to sam");
     keys(&mut d, "\n");
-    assert_eq!(d.take("blob/send").unwrap().1, json!({"to": "gsp1-sam", "path": "/srv/in/board.jpg"}));
+    // With a drive before it on Windows.
+    let full = |p: &str| std::path::absolute(p).unwrap().display().to_string();
+    assert_eq!(d.take("blob/send").unwrap().1, json!({"to": "gsp1-sam", "path": full("/srv/in/board.jpg")}));
     assert!(d.take("blob/send").is_none());
 
     // A folder goes as one package, without what git leaves out.
@@ -348,7 +350,7 @@ fn s_says_what_goes_to_whom_before_it_is_sent() {
     d.sees("20 files, 9.0 MB");
     keys(&mut d, "\n");
     let (tag, params) = d.take("file/pack").unwrap();
-    assert_eq!(params, json!({"path": folder, "ignored": false}));
+    assert_eq!(params, json!({"path": full(&folder), "ignored": false}));
     assert!(d.take("blob/send").is_none());
     d.go(Event::Reply(tag, Ok(json!({"path": "/tmp/tui.tar.gz"}))));
     assert_eq!(d.take("blob/send").unwrap().1, json!({"to": "gsp1-sam", "path": "/tmp/tui.tar.gz"}));
