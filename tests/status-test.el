@@ -302,6 +302,15 @@
         (funcall (nth 2 asked) hit)
         (should (equal (ut-text) before))))))
 
+(ert-deftest st-words-to-look-for-can-have-spaces ()
+  (st-with 120
+    (goto-char (point-max))
+    (set-window-start nil (line-beginning-position))
+    (ut-type "/ f i v e SPC c ? RET")
+    (ut-sees "what has \"five c?\" in it")
+    ;; What is left is seen from the top.
+    (should (= (window-start) (point-min)))))
+
 (ert-deftest st-the-other-keys-do-what-the-list-of-keys-says ()
   (st-with 120
     (st-to "sam person") (ut-type "y")

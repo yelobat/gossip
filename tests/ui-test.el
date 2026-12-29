@@ -450,6 +450,15 @@
       (should (= 3 (ut-times "  not read yet")))
       (ut-misses "Make it listen"))))
 
+(ert-deftest ut-what-is-new-elsewhere-is-in-view-however-much-there-is-to-say ()
+  (ut-with
+    (cl-letf (((symbol-function 'gossip-ui--width) (lambda () 90)))
+      (ut-agents :folder (concat "/work/" (make-string 200 ?x)))
+      (ut-open "me/claude")
+      (gossip-ui--set-people (vconcat (mapcar (lambda (p) (if (equal (plist-get p :id) "mira") (append '(:unread 1) p) p)) gossip-ui--people)))
+      (should (string-match-p "the api · /work/x+….*mira wrote to you" (gossip-ui--header)))
+      (should (<= (string-width (gossip-ui--header)) 90)))))
+
 (ert-deftest ut-an-agents-conversations-can-be-followed ()
   (ut-with
     (ut-agents)

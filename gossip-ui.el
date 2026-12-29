@@ -645,28 +645,33 @@ One that is still being loaded is left alone unless EVEN-NEW."
 
 (defun gossip-ui--header ()
   "The header line of a conversation."
-  (let ((person (gossip-ui--person gossip--chat-peer-id)) (talk (gossip-talks--overheard)))
+  (let* ((person (gossip-ui--person gossip--chat-peer-id)) (talk (gossip-talks--overheard))
+         (left (concat " "
+                       (propertize (cond (talk (gossip-talks--title gossip--chat-peer-id))
+                                         (person (gossip-ui--full-name person))
+                                         (t (gossip-ui--line gossip--chat-peer-name)))
+                                   'face 'gossip-peer-face)
+                       "  "
+                       (cond ((not (gossip--live-p)) (propertize "not connected" 'face 'gossip-warn-face))
+                             (talk (gossip-ui--dim (gossip-talks--states talk)))
+                             (person (gossip-ui--dim (gossip-ui--state person))))
+                       (mapconcat (lambda (s) (concat "  " (propertize s 'face 'gossip-accent-face)))
+                                  (if talk (gossip-talks--trusted (plist-get talk :with) (gossip-talks--address (plist-get talk :as)))
+                                    (gossip-talks--trusted gossip--chat-peer-id))
+                                  "")))
+         (new (if-let* ((new (gossip-ui--elsewhere)))
+                  (gossip-ui--right (propertize (concat new (if (and talk (gossip-talks--both-ours-p talk)) " " "  TAB "))
+                                                'face 'gossip-accent-face))
+                ""))
+         ;; The rest gets the room that is left.
+         (room (- (gossip-ui--width) (string-width left) (string-width new) 4)))
     ;; A % in here would be read as a mode line construct.
     (replace-regexp-in-string
      "%" "%%"
-     (concat " "
-             (propertize (cond (talk (gossip-talks--title gossip--chat-peer-id))
-                               (person (gossip-ui--full-name person))
-                               (t (gossip-ui--line gossip--chat-peer-name)))
-                         'face 'gossip-peer-face)
-             "  "
-             (cond ((not (gossip--live-p)) (propertize "not connected" 'face 'gossip-warn-face))
-                   (talk (gossip-ui--dim (gossip-talks--states talk)))
-                   (person (gossip-ui--dim (gossip-ui--state person))))
-             (mapconcat (lambda (s) (concat "  " (propertize s 'face 'gossip-accent-face)))
-                        (if talk (gossip-talks--trusted (plist-get talk :with) (gossip-talks--address (plist-get talk :as)))
-                          (gossip-talks--trusted gossip--chat-peer-id))
-                        "")
-             (if (or talk (gossip-ui--human-p person)) ""
-               (gossip-ui--dim (concat "  " (gossip-ui--details person))))
-             (when-let* ((new (gossip-ui--elsewhere)))
-               (gossip-ui--right (propertize (concat new (if (and talk (gossip-talks--both-ours-p talk)) " " "  TAB "))
-                                            'face 'gossip-accent-face)))))))
+     (concat left
+             (if (or talk (gossip-ui--human-p person) (< room 1)) ""
+               (gossip-ui--dim (concat "  " (truncate-string-to-width (gossip-ui--details person) room nil nil "…"))))
+             new))))
 
 (defun gossip-ui--details (agent)
   "What tells AGENT from others."

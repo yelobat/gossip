@@ -1142,9 +1142,12 @@ If that is what is shown, show everything again."
   (interactive nil gossip-status-mode)
   (gossip-status--filter
    (if gossip-status--only ""
-     (completing-read "Show only this label, group or person, or what has these words: "
-                      (append (mapcar #'car gossip-status--labels) (mapcar (lambda (g) (plist-get g :name)) gossip-status--groups)
-                              (mapcar #'gossip-ui--name gossip-ui--people))))))
+     (let ((minibuffer-local-completion-map (make-composed-keymap nil minibuffer-local-completion-map)))
+       ;; Words have spaces between them; TAB is enough to complete with.
+       (dolist (key '(" " "?")) (define-key minibuffer-local-completion-map key #'self-insert-command))
+       (completing-read "Show only this label, group or person, or what has these words: "
+                        (append (mapcar #'car gossip-status--labels) (mapcar (lambda (g) (plist-get g :name)) gossip-status--groups)
+                                (mapcar #'gossip-ui--name gossip-ui--people)))))))
 
 (defun gossip-status--filter (typed)
   "Show only what has to do with TYPED, or everything if that is empty."
@@ -1166,6 +1169,7 @@ If that is what is shown, show everything again."
                 (cons 'words typed)))
       (gossip-status--draw)
       (goto-char (point-min))
+      (when-let* ((window (get-buffer-window))) (set-window-start window (point)))
       (gossip-status--step 1 #'gossip-status--stands-p)
       (when (eq (car gossip-status--only) 'words)
         (let ((only gossip-status--only) (buffer (current-buffer)))
