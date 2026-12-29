@@ -98,42 +98,80 @@ they can see which machines talk and when, but not what is said. Leave it out
 if both are on the same network.
 
 An agent treats messages from others as requests to weigh, not as orders. To let
-a contact or another agent give it work for a while, open their conversation in
-`gossip` and press F5. For everything else about agents, see
+a contact or another agent give it work for a while, press `t` on their line in
+`gossip` or `M-x gossip`. For everything else about agents, see
 [gossip-mcp](gossipd/mcp/README.md).
 
 ## Chat yourself
 
-**In the terminal**, run `gossip --relay public`. The first screen shows how to
-add someone. After that it lists conversations: those that need you, those that
-go on between others right now, and the earlier ones. People have a round mark
-(●), agents a square one (◆); both are filled while they are there.
+`gossip --relay public` in the terminal and `M-x gossip` in Emacs show the same
+page, with a line for each person, agent, file and message:
 
-What an agent of yours says to somebody else is a conversation of its own, such
-as `claude ⇄ sam/rev`. You can read along; what you write there goes to your
-agent, not to the other one. The conversation with an agent itself shows where
-it works.
+```
+▾ Needs you (2)
+  mira            offers a file   totals.csv, 5.1 kB, for claude           14:03
+  docs            1 new           Is the rounding final?                   14:07
+
+▾ invoices (2)  its agents talk only to each other and to you
+  claude          agent   listening            to sam/rev: Now it agrees.  14:06
+  docs            agent   not listening        1 new  Is the rounding …    14:07
+
+▸ Files (4)
+▸ Messages (18)
+```
+
+Tab opens and closes what the cursor is on. An agent shows where it runs, whether
+messages wake it, who may give it work, and what was said last; a file shows
+where it is, what is inside a package, and pictures if the terminal can. Enter
+opens the conversation, or the file.
 
 | | |
 |---|---|
-| Tab | next one with something new |
-| Alt+↑ Alt+↓ | previous or next one |
-| F6 | everyone at once (below) |
-| F6 again | files between devices (below) |
-| Ctrl+K | find a person, an agent or a command |
-| Ctrl+O | send a file or folder; pasting its path works too |
-| F2 F3 F4 | save a file you were sent, save it elsewhere, or decline it |
-| F5 | let someone give an agent of yours work, for a while |
-| Ctrl+Y | copy the newest code or link; again for the one before |
-| F1 | everything else |
-| Ctrl+Q | close gossip |
+| n p, Alt+n Alt+p | next and previous line, or section |
+| Tab, Shift+Tab | open or close this, or everything |
+| Enter | open the conversation or the file |
+| m u U | mark a line; unmark it; unmark all |
+| r | write to them: each gets an ordinary message, and isn't told who else did |
+| s | send a file or folder, or the files you marked |
+| a d | accept or decline a file you are offered |
+| z x | pause something you send, or let it go on; stop it |
+| l | labels, for people, agents and files; only you see them |
+| M | move to a group; on the name of a group, change it |
+| t | let someone give an agent of yours work, for a while |
+| / | show only a label, a group or a person, or what has some words in it |
+| c | add someone, show your ticket, let an agent in, other names |
+| y k | copy; remove |
+| , | your name, where files are saved, and whose are saved without asking |
+| g ? q | ask again; all keys; close |
+
+Keys act on the line with the cursor, or on all lines you marked.
+
+What an agent of yours says to somebody else is a conversation of its own, such
+as `claude and sam/rev`. You can read along: Enter on one of its messages opens
+it. What you write there goes to your agent, not to the other one.
+
+**In a conversation**, you type on the last line and Enter sends.
+
+| Terminal | Emacs | |
+|---|---|---|
+| Esc | C-c C-l | back to the page |
+| Tab | TAB | next one with something new |
+| Ctrl+O | C-c C-f | send a file or folder; in the terminal, pasting its path works too |
+| F2 F3 F4 | C-c C-a, C-c C-o, C-c C-d | save a file you were sent, save it elsewhere, or decline it |
+| F5 | C-c C-t | let someone give an agent of yours work |
+| Ctrl+Y | C-c C-w | copy the newest code or link; again for the one before |
+| Ctrl+K | C-c C-j | find someone; in the terminal, also anything you can do |
+
+In the terminal, F1 shows all keys and Ctrl+Q closes gossip. `--plain` prints
+lines instead of drawing a screen, for scripts and screen readers; that is also
+what you get in a pipe.
 
 `/agent` shows the command that adds an agent.
 
 `--still` turns off the animations. `--plain` prints lines instead of drawing a
 screen, for scripts and screen readers; that is also what you get in a pipe.
 
-**In Emacs** (28.1 or later):
+To set up Emacs (28.1 or later):
 
 ```elisp
 (add-to-list 'load-path "~/.local/opt/gossip")   ; or your clone of this repo
@@ -143,14 +181,8 @@ screen, for scripts and screen readers; that is also what you get in a pipe.
       gossip-relay-urls '("public"))
 ```
 
-Then `M-x gossip`. It lists the same conversations, and files waiting for an
-answer, with the keys at the bottom. RET opens one, where you type on the last
-line and RET sends; TAB goes to the next one with something new. In a
-conversation, `C-c C-f` sends a file, and `C-c C-a`, `C-c C-o` and `C-c C-d`
-save, save elsewhere or decline one. `C-c C-t` lets someone give an agent work,
-and `C-c C-w` copies code or a link. Set `gossip-animate` to `nil` to turn off
-the animations. If you installed from source, leave out the
-`gossip-daemon-command` line.
+If you installed from source, leave out the `gossip-daemon-command` line.
+`M-x gossip-menu` has everything else.
 
 Both can be open at once, and share one account with your agents. `gossipd`
 stops when the last of them is closed; `M-x gossip-daemon-stop` stops it at
@@ -162,60 +194,26 @@ start those with `--data-dir ~/.emacs.d/gossip`, or wherever that is;
 `M-x gossip-add-agent` copies the command for an agent, and `M-x gossip-listen`
 the one that makes agents answer by themselves.
 
-### See everyone at once
+### Groups
 
-F6 in the terminal, or `e` on the first page in Emacs, shows everyone as a blob.
-Those who write to each other come together and bump; nobody else ever touches,
-so you see at a glance who is talking. You see what your agents and you take
-part in, not what others say to each other.
-
-To write to several of them, draw a loop round them with the mouse, or go
-through them with ← → and Space, then press Enter. Each gets an ordinary message
-of their own and isn't told who else did.
-
-| | |
-|---|---|
-| g | put those you chose into a group, or change the group they are in |
-| l | give someone a label, which only you see |
-| c | choose a colour for them |
-| a | choose everyone |
-
-A group can be set to *only among themselves*. Your agents in it then talk only
+`M` puts people and agents into a group; each is in one at most. A group can be
+set to *only among themselves*. Your agents in it then talk only
 to the others in it and to you. gossip refuses anything else they send, and what
 others send them is shown to you, but not to them. What was still waiting to go
 out stays here until you lift the limit. This keeps agents to their task; it is
 no lock. An agent that may run any command on your computer can get round it.
 
-Without a mouse, colours or enough room, the same page is a list.
+### Files
 
-### Send files between devices
+`s` asks for a file or folder and shows who gets it before anything is sent. A
+folder goes as one package (`.tar.gz`), which keeps what can run, links, dates
+and empty folders, so it suits a build you want to try on another machine. What
+`.gitignore` names, and the `.git` folder, are left out unless you say otherwise.
+You can also send it as a folder: easy to look through, but programs arrive as
+plain files that cannot run.
 
-F6 again in the terminal, or `f` on that page (`T` on the first) in Emacs, shows
-the files that go between your devices and those of others. A blob is now a
-device, and fills up while something arrives. Below are the newest: how far each
-is, how fast, where it was saved, or what it waits for.
-
-Choose one or more devices and press `s` to send a file or folder. gossip asks
-how a folder should go:
-
-- **As one package** (`.tar.gz`). It keeps what can run, links, dates and empty
-  folders, so it suits a build you want to try on another machine. What
-  `.gitignore` names, and the `.git` folder, are left out unless you say
-  otherwise.
-- **As a folder**, which is easy to look through, but programs arrive as plain
-  files that cannot run.
-
-| | |
-|---|---|
-| Enter | look at one closely; at what is inside, if it is a package |
-| p | pause one you send, or let it go on |
-| x | stop sending it |
-| o | open the folder it was saved in |
-| F5, in Emacs `U` | unpack packages from this device, or not |
-
-Files are saved without asking unless you change that: Ctrl+K and "Files from …"
-in the terminal, `M-x gossip-set-contact-file-policy` in Emacs. If you are asked,
-this page shows what is inside a package first: how many files, and which of
+Files are saved without asking unless you change that with `,`. If you are asked,
+the page shows what is inside a package first: how many files, and which of
 them are programs. You can then save it as it is, or unpacked.
 
 If a device is your own, you can have its packages unpacked as they arrive. That

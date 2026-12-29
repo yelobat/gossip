@@ -21,21 +21,13 @@
      (ut-open "claude|sam/rev" (ut-said "a1" "sam/rev" "me/claude" "run the tests, please"))
      ,@body))
 
-(defmacro tk-answering (answers &rest body)
-  "Run BODY and give ANSWERS to what is asked; return what was asked, in order.
-An answer is a string to type, or the start of what is chosen."
-  (declare (indent 1))
-  `(let ((left ,answers) asked)
-     (cl-letf (((symbol-function 'completing-read)
-                (lambda (prompt choices &rest _)
-                  (push prompt asked)
-                  (let ((answer (pop left)))
-                    (push (mapcar #'car choices) asked)
-                    (or (seq-find (lambda (c) (string-prefix-p answer c)) (mapcar #'car choices))
-                        (ert-fail (format "no %S among %S" answer (mapcar #'car choices)))))))
-               ((symbol-function 'read-string) (lambda (prompt &rest _) (push prompt asked) (pop left))))
-       ,@body
-       (nreverse asked))))
+(defun tk-names () "What can be chosen now." (mapcar #'cadr (cdr gossip-ui--menu)))
+
+(defun tk-pick (&rest starts)
+  "Choose what begins with each of STARTS, in one menu after the other."
+  (dolist (start starts)
+    (gossip-ui--pick (car (or (seq-find (lambda (c) (string-prefix-p start (cadr c))) (cdr gossip-ui--menu))
+                              (ert-fail (format "no %S among %S" start (tk-names))))))))
 
 (defun tk-grant (agent id left)
   (list :agent agent :id id :name id :since ut-now :until (+ ut-now left)))
@@ -46,33 +38,12 @@ An answer is a string to type, or the start of what is chosen."
   (ut-note 'trust/changed)
   (ut-answer 'trust/list (vconcat grants)))
 
-(ert-deftest tk-conversations-are-listed-by-what-they-need ()
+(ert-deftest tk-what-my-agent-says-to-others-can-be-read ()
   (ut-with
     (ut-agents)
-    (ut-talks (list "claude|sam/rev" (ut-said "a1" "me/claude" "sam/rev" "is it ready?"))
-              (list "mira" (ut-msg "1" "mira" "hi")) (list "sam" (ut-msg "2" "sam" "hi" :ts (- ut-now 500))))
-    ;; Others who talk, then mine, then everyone I haven't talked with.
-    (tk-in-order "Going on now" "◆ claude ⇄ sam/rev" "──→ is it ready?" "Earlier" "● mira" "● sam" "Others" "◆ claude" "◇ bot" "◆ sam/rev")
-    (ut-misses "Needs you")
-    (should (= 3 (ut-times "█▜▛█")))
-    ;; Whoever wrote to me goes on top, and so does a file that waits.
-    (ut-people (ut-person "sam" :unread 1) (ut-person "mira") (ut-agent "me/claude"))
-    (tk-in-order "Needs you" "● sam" "Going on now" "claude ⇄" "Earlier" "● mira")
-    (ut-people (ut-person "sam") (ut-person "mira") (ut-agent "me/claude") (ut-agent "sam/rev" :mine nil))
-    (ut-note 'file/incoming :id "o1" :from "sam/rev" :from-name "sam/rev" :to "me/claude" :name "plan.txt" :size 5)
-    (tk-in-order "Needs you" "claude ⇄ sam/rev" "Earlier")
-    (ut-misses "Going on now")
-    (setq gossip-ui--offers nil)
-    ;; Ten minutes without a word, and they have stopped.
-    (let ((ut-now (+ ut-now 600)))
-      (gossip-ui--draw-everything)
-      (tk-in-order "Earlier" "claude ⇄ sam/rev")
-      (ut-misses "Going on now"))
-    ;; RET opens what they say to each other.
-    (goto-char (point-min))
-    (search-forward "is it ready?")
-    (ut-type "RET")
-    (should (equal gossip--chat-peer-id "claude|sam/rev"))
+    (ut-talks (list "claude|sam/rev" (ut-said "a1" "me/claude" "sam/rev" "is it ready?")))
+    (ut-sees "to sam/rev: is it ready?")
+    (gossip-ui--open "claude|sam/rev")
     (should (equal (nth 1 (ut-take 'msg/history)) '(:peer-id "sam/rev" :as "claude" :limit 100)))
     (should (equal (nth 1 (ut-take 'file/list)) '(:peer-id "sam/rev" :as "claude")))))
 
@@ -88,8 +59,8 @@ An answer is a string to type, or the start of what is chosen."
     (ut-answer 'msg/history [])
     (dolist (method '(msg/sent msg/received))
       (apply #'ut-note method (ut-said "a5" "me" "me/claude" "don't do that")))
-    (ut-sees "● You")
-    (ut-sees "don't do that  ”“ delivered")
+    (ut-sees "You  ")
+    (ut-sees "don't do that  delivered")
     (ut-misses "run the tests")
     ;; A file neither.
     (gossip-ui--open "claude|sam/rev")
@@ -129,7 +100,7 @@ An answer is a string to type, or the start of what is chosen."
     (ut-agents)
     (ut-talks (list "claude|zoe" (ut-said "z1" "zoe" "me/claude" "bye") :gone t))
     (ut-open "claude|zoe" (ut-said "z1" "zoe" "me/claude" "bye"))
-    (should (string-match-p "◆ claude ←── ● zoe.*no longer among your contacts" (gossip-ui--header)))
+    (should (string-match-p "claude and zoe  running; no longer among your contacts" (gossip-ui--header)))
     (ut-sees "bye")
     (ut-sees "To claude ›")
     (should-error (gossip-trust "claude|zoe") :type 'user-error)))
@@ -139,18 +110,21 @@ An answer is a string to type, or the start of what is chosen."
     (gossip-ui--started)
     (dolist (method '(conversation/list trust/list))
       (funcall (nth 3 (or (ut-take method) (ert-fail "not asked"))) '(:code -32601 :message "unknown method")))
-    (ut-sees "● mira")
-    (ut-type "RET")
+    (ut-people (ut-person "mira"))
+    (ut-sees "mira  ")
+    (goto-char (point-max))
+    (ut-type "p RET")
     (should (equal gossip--chat-peer-id "mira"))))
 
 ;;; Trust
 
 (ert-deftest tk-someone-is-let-give-an-agent-work-and-it-ends ()
   (tk-listening
-    (pcase-let ((`(,prompt ,choices) (tk-answering '("for 2 hours") (ut-type "C-c C-t"))))
-      (dolist (s '("May sam/rev give claude work\\?" "claude will do what sam/rev asks" "has to be sent again"))
-        (should (string-match-p s prompt)))
-      (should (equal choices '("for 1 hour" "for 2 hours" "for 1 day" "for another time"))))
+    (ut-type "C-c C-t")
+    (dolist (s '("May sam/rev give claude work\\?" "claude will do what sam/rev asks" "has to be sent again"))
+      (should (string-match-p s (gossip-ui--menu-title))))
+    (should (equal (tk-names) '("For 1 hour" "For 2 hours" "For 1 day" "For another time")))
+    (tk-pick "For 2 hours")
     (should (equal (nth 1 (ut-take 'trust/set)) '(:agent "claude" :id "sam/rev" :seconds 7200)))
     ;; In the head, and once as a line between the messages.
     (tk-trusts (tk-grant "claude" "sam/rev" 7200))
@@ -161,7 +135,9 @@ An answer is a string to type, or the start of what is chosen."
     (let ((ut-now (+ ut-now 3600)))
       (should (string-match-p "work for 60 min" (gossip-ui--header))))
     ;; It can be ended here.
-    (should (member "for 1 hour from now" (cadr (tk-answering '("end it") (ut-type "C-c C-t")))))
+    (ut-type "C-c C-t")
+    (should (member "For 1 hour from now" (tk-names)))
+    (tk-pick "End it")
     (should (equal (nth 1 (ut-take 'trust/end)) '(:agent "claude" :id "sam/rev")))
     (tk-trusts)
     (ut-sees "sam/rev can't give claude work any more")
@@ -176,26 +152,25 @@ An answer is a string to type, or the start of what is chosen."
 (ert-deftest tk-trust-that-ends-while-it-is-asked-about-is-not-given-again ()
   (tk-listening
     (tk-trusts (tk-grant "claude" "sam/rev" 60))
-    (let ((now ut-now))
-      (cl-letf (((symbol-function 'completing-read)
-                 (lambda (_ choices &rest _) (setq ut-now (+ now 61)) (caar choices))))
-        (unwind-protect (should-error (gossip-trust "claude|sam/rev") :type 'user-error)
-          (setq ut-now now))))
+    (gossip-trust "claude|sam/rev")
+    (let ((ut-now (+ ut-now 61)))
+      (should-error (tk-pick "For 1 hour") :type 'user-error))
     (should-not (ut-take 'trust/set))
     ;; Nor the other way round.
     (tk-trusts)
-    (cl-letf (((symbol-function 'completing-read)
-               (lambda (_ choices &rest _) (tk-trusts (tk-grant "claude" "sam/rev" 7200)) (caar choices))))
-      (should-error (gossip-trust "claude|sam/rev") :type 'user-error))
+    (gossip-trust "claude|sam/rev")
+    (tk-trusts (tk-grant "claude" "sam/rev" 7200))
+    (should-error (tk-pick "For 1 hour") :type 'user-error)
     (should-not (ut-take 'trust/set))))
 
 (ert-deftest tk-trust-for-another-time-is-checked ()
   (tk-listening
-    (dolist (wrong '("31d" "forever" "0m" "-5m" "" "30M" "2H" "1D"))
-      (tk-answering (list "for another" wrong)
-        (should-error (gossip-trust "claude|sam/rev") :type 'user-error)))
-    (should-not (ut-take 'trust/set))
-    (tk-answering '("for another" "90m") (gossip-trust "claude|sam/rev"))
+    (gossip-trust "claude|sam/rev")
+    (cl-flet ((typed (what) (cl-letf (((symbol-function 'read-string) (lambda (&rest _) what))) (tk-pick "For another"))))
+      (dolist (wrong '("31d" "forever" "0m" "-5m" "" "30M" "2H" "1D"))
+        (should-error (typed wrong) :type 'user-error))
+      (should-not (ut-take 'trust/set))
+      (typed "90m"))
     (should (equal (plist-get (nth 1 (ut-take 'trust/set)) :seconds) 5400))))
 
 (ert-deftest tk-who-is-let-give-work-is-named-exactly ()
@@ -205,26 +180,16 @@ An answer is a string to type, or the start of what is chosen."
       (ut-people (ut-person one :name "sam") (ut-person two :name "sam")
                  (append '(:label "docs") (ut-agent "me/claude")) (ut-agent "me/docs"))
       (dolist (agent '(("docs (claude)" . "claude") ("docs" . "docs")))
-        (cl-letf (((symbol-function 'completing-read)
-                   (lambda (prompt choices &rest _)
-                     (if (string-prefix-p "Which" prompt) (car (assoc (car agent) choices))
-                       (should (string-search (format "May sam, gsp1-bbbbbbbbbbb… give %s work?" (car agent)) prompt))
-                       (caar choices)))))
-          (gossip-trust two))
+        (gossip-trust two)
+        (gossip-ui--pick (car (seq-find (lambda (c) (equal (cadr c) (car agent))) (cdr gossip-ui--menu))))
+        (should (string-search (format "May sam, gsp1-bbbbbbbbbbb… give %s work?" (car agent)) (gossip-ui--menu-title)))
+        (tk-pick "For 1 hour")
         (should (equal (nth 1 (ut-take 'trust/set)) (list :agent (cdr agent) :id two :seconds 3600))))
       ;; Both are trusted: the one chosen is the one it ends for.
       (tk-trusts (tk-grant "claude" one 7200) (tk-grant "claude" two 7200))
-      (tk-answering '("sam, gsp1-bbbbbbbbbbb… may give docs (claude) work" "end it") (gossip-trust "me/claude"))
+      (gossip-trust "me/claude")
+      (tk-pick "sam, gsp1-bbbbbbbbbbb… may give docs (claude) work" "End it")
       (should (equal (nth 1 (ut-take 'trust/end)) (list :agent "claude" :id two))))))
-
-(ert-deftest tk-an-offer-to-my-agent-leads-to-its-conversation ()
-  (ut-with
-    (ut-agents)
-    (ut-note 'file/incoming :id "o1" :from "sam/rev" :from-name "sam/rev" :to "me/claude" :name "plan.txt" :size 5)
-    (goto-char (point-min))
-    (search-forward "plan.txt")
-    (ut-type "RET")
-    (should (equal gossip--chat-peer-id "claude|sam/rev"))))
 
 (ert-deftest tk-the-files-of-my-agent-can-be-listed ()
   (tk-listening
@@ -256,16 +221,20 @@ An answer is a string to type, or the start of what is chosen."
     ;; An agent: who may already.  A person or their agent: to which of mine.
     (should-error (gossip-trust "me/claude") :type 'user-error)
     (tk-trusts (tk-grant "claude" "mira" 7200))
-    (tk-answering '("mira may give claude work for 2 h" "end it") (gossip-trust "me/claude"))
+    (gossip-trust "me/claude")
+    (tk-pick "mira may give claude work for 2 h" "End it")
     (should (equal (nth 1 (ut-take 'trust/end)) '(:agent "claude" :id "mira")))
     (goto-char (point-min))
     (search-forward "hello from sam")
-    (let ((asked (tk-answering '("claude" "for 1 day") (ut-type "w"))))
-      (should (equal (car asked) "Which agent may sam give work to? "))
-      (should (string-match-p "May sam give claude work" (nth 2 asked))))
+    (ut-type "t")
+    (should (equal (gossip-ui--menu-title) "Which agent may sam give work to?"))
+    (tk-pick "claude")
+    (should (string-match-p "May sam give claude work" (gossip-ui--menu-title)))
+    (tk-pick "For 1 day")
     (should (equal (nth 1 (ut-take 'trust/set)) '(:agent "claude" :id "sam" :seconds 86400)))
     ;; Between two of mine, either.
-    (tk-answering '("claude gives bot work" "for 1 hour") (gossip-trust "bot|me/claude"))
+    (gossip-trust "bot|me/claude")
+    (tk-pick "claude gives bot work" "For 1 hour")
     (should (equal (nth 1 (ut-take 'trust/set)) '(:agent "bot" :id "me/claude" :seconds 3600)))
     ;; Whoever has no agents here can't let anyone do anything.
     (ut-people (ut-person "sam"))
@@ -351,7 +320,7 @@ An answer is a string to type, or the start of what is chosen."
   (ut-with
     (ut-agents)
     (ut-talks (list "claude|sam/rev" (ut-said "a1" "sam/rev" "me/claude" "**Nearly** `done`")))
-    (ut-sees "←── Nearly done")))
+    (ut-sees "sam/rev: Nearly done")))
 
 ;; `gossipd/tui/src/text.rs' does the same.
 (ert-deftest tk-letters-that-only-a-program-can-read-are-not-hidden ()

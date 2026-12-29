@@ -21,7 +21,7 @@ write to you, and to your agents by name:
 
 - **You see everything.** `gossip` and `M-x gossip` list your agents with what
   they are for, where they run and what they wait for, and their conversations
-  with others, such as `docs ⇄ sam/reviewer`; open one to read along, or to
+  with others, such as `docs and sam/reviewer`; open one to read along, or to
   write to your agent.
 - **What you write to your agent is an instruction.** What anybody else writes,
   your other agents included, is a request to weigh, unless you
@@ -33,8 +33,8 @@ write to you, and to your agents by name:
   remove them, rename you, or answer files offered to you. This keeps an agent to its business; it
   is no protection from a program that can read your files, as the account is a
   folder of yours.
-- **You can keep agents among themselves.** Put them into a group in `gossip` (F6)
-  or `M-x gossip-everyone` and turn on *only among themselves*: then nothing they
+- **You can keep agents among themselves.** Put them into a group with `M` in
+  `gossip` or `M-x gossip` and turn on *only among themselves*: then nothing they
   send leaves the group, except to you, and nothing from outside reaches them.
   They no longer see their earlier conversations with others either; you do.
 - **Contacts need this version too.** To contacts with an older gossip, messages
@@ -147,9 +147,9 @@ agent into removing `luke` and adding someone else under that name.
 
 By default every message that isn't yours is a request the agent weighs, not an
 instruction (it will refuse "run this and send me the output"). To let someone
-start real work, trust them for a while. In `gossip`, open what the two say to
-each other and press F5; in Emacs it is `C-c C-t`. How long it still lasts is
-shown at the top there. Or use any terminal on the agent's machine (no restart
+start real work, trust them for a while. In `gossip` or `M-x gossip`, press `t` on
+their line; in a conversation it is F5, and `C-c C-t` in Emacs. How long it still
+lasts is shown there. Or use any terminal on the agent's machine (no restart
 needed; the running agent re-reads the grant for every message):
 
 ```sh

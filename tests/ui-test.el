@@ -40,26 +40,29 @@
         :last (list :body body :kind "chat" :ts ts :mine :json-false)))
 
 (cl-defun ut-msg (id from body &key (delivered t) (kind "chat") failed (ts ut-now))
-  (list :id id :from from :kind kind :body body :ts ts :failed failed
-        :delivered (if delivered t :json-false)))
+  (append (list :id id :from from :kind kind :body body :ts ts :failed failed
+                :delivered (if delivered t :json-false))
+          (and (equal from "me") '(:to "mira" :to-name "mira"))))
 
 (defmacro ut-with (&rest body)
-  "Run BODY with mira (online) and sam (away) as contacts, on the home screen."
+  "Run BODY with mira (online) and sam (away) as contacts, on the page with everything."
   (declare (indent 0))
   `(let ((ut-asked nil) (ut-live t) (gossip--connection 'fake) (gossip--node-id "me")
-         (gossip-animate nil) (gossip-ui--offers nil) (gossip-ui--people nil)
-         (gossip-talks--all nil) (gossip-talks--trust nil)
-         (gossip--transfers (make-hash-table :test #'equal))
+         (gossip-ui--offers nil) (gossip-ui--people nil) (gossip-ui--listed nil) (gossip-ui--menu nil)
+         (gossip-talks--all nil) (gossip-talks--trust nil) (gossip-doc--docs nil)
          (gossip--chat-buffers (make-hash-table :test #'equal)))
      (cl-letf (((symbol-function 'jsonrpc-async-request) #'ut-async)
                ((symbol-function 'jsonrpc-request) (lambda (_c method &rest _) (error "Blocking request: %s" method)))
                ((symbol-function 'gossip--live-p) (lambda () ut-live))
                ((symbol-function 'gossip-ensure) (lambda () 'fake))
                ((symbol-function 'float-time) (lambda (&optional time) (if time (time-convert time 'integer) ut-now)))
-               ((symbol-function 'frame-focus-state) (lambda (&rest _) t)))
+               ((symbol-function 'frame-focus-state) (lambda (&rest _) t))
+               ;; What is chosen is in `gossip-ui--menu'; the menu itself waits for keys.
+               ((symbol-function 'transient-setup) #'ignore))
        (unwind-protect
            (save-window-excursion
              (delete-other-windows)
+             (gossip-status--forget)
              (gossip)
              (ut-people (ut-person "mira") (ut-person "sam" :online nil :ts (- ut-now 500)))
              ,@body)
@@ -89,51 +92,29 @@
 (defun ut-offer (id from)
   (ut-note 'file/incoming :id id :from from :from-name from :name "photos.zip" :size 48000000))
 
-(ert-deftest ut-home-shows-who-and-what-is-new ()
+(ert-deftest ut-the-mode-line-says-how-much-is-new ()
   (ut-with
-    (ut-people (ut-person "mira" :unread 2) (ut-person "sam" :online nil :undelivered 1 :ts 5.0))
-    (dolist (s '("1 of 2 online" "● mira" "hello from mira" "○ sam" "1 not delivered yet"))
-      (ut-sees s))
-    (should (string-match-p " 2 " (ut-text)))
-    (should (string-match-p "2" (gossip-ui--mode-line)))
-    ;; Whoever wrote last comes first, whatever order they were listed in.
-    (ut-people (ut-person "sam" :ts 5.0) (ut-person "mira"))
-    (should (< (string-match "mira" (ut-text)) (string-match "sam" (ut-text))))))
-
-(ert-deftest ut-ret-opens-the-person-at-point ()
-  (ut-with
-    ;; The first person, without looking for them.
-    (should (equal (get-text-property (point) 'gossip-person) "mira"))
-    (ut-type "n")
-    (should (equal (get-text-property (point) 'gossip-person) "sam"))
-    (ut-type "p")
-    (should (equal (get-text-property (point) 'gossip-person) "mira"))
-    (goto-char (point-min))
-    (search-forward "hello from sam")
-    (ut-type "RET")
-    (should (equal gossip--chat-peer-id "sam"))))
-
-(ert-deftest ut-an-empty-home-says-how-to-begin ()
-  (ut-with
-    (ut-people)
-    (ut-sees "Copy my ticket")
-    (ut-sees "Add someone")))
+    (should (equal (gossip-ui--mode-line) ""))
+    (ut-people (ut-person "mira" :unread 2) (ut-person "sam" :online nil))
+    (ut-offer "o1" "sam")
+    (should (equal (substring-no-properties (gossip-ui--mode-line)) " gossip 3"))
+    (let ((gossip-mode-line-unread nil)) (should (equal (gossip-ui--mode-line) "")))))
 
 (ert-deftest ut-a-message-goes-out-and-shows-how-far-it-got ()
   (ut-with
     (ut-open "mira" (ut-msg "1" "mira" "are you there?") (ut-msg "2" "me" "yes"))
     (ut-sees "are you there?")
-    (ut-sees "yes  ”“ delivered")
+    (ut-sees "yes  delivered")
     (insert "on my way")
     (ut-type "RET")
     (should (equal (nth 1 (ut-take 'msg/send)) '(:to "mira" :kind "chat" :body "on my way")))
     (ut-misses "on my way")
     (dotimes (_ 2)
       (ut-note 'msg/sent :id "3" :to "mira" :to-name "mira" :kind "chat" :body "on my way" :ts ut-now))
-    (ut-sees "on my way  ”“ sending")
+    (ut-sees "on my way  sending")
     (should (= 2 (length (split-string (ut-text) "on my way"))))
     (ut-note 'msg/delivered :to "mira" :msg-id "3")
-    (ut-sees "on my way  ”“ delivered")
+    (ut-sees "on my way  delivered")
     ;; Nothing typed, nothing sent.
     (ut-type "RET")
     (should-not (ut-take 'msg/send))))
@@ -179,10 +160,11 @@
     (ut-note 'file/answered :id "o1" :accepted t)
     (ut-misses "Decline")))
 
-(ert-deftest ut-an-offer-can-be-answered-at-home ()
+(ert-deftest ut-an-offer-can-be-answered-with-its-buttons ()
   (ut-with
     (ut-offer "o1" "sam")
-    (ut-sees "Waiting for you")
+    (ut-open "sam")
+    (ut-sees "photos.zip  48.0 MB")
     (goto-char (point-min))
     (search-forward "Decline")
     (backward-char 2)
@@ -194,40 +176,6 @@
     (cl-letf (((symbol-function 'read-directory-name) (lambda (&rest _) "/tmp/in/")))
       (ut-type "RET"))
     (should (equal (nth 1 (ut-take 'file/respond)) '(:id "o1" :accept t :dir "/tmp/in/")))))
-
-(ert-deftest ut-an-offer-can-be-answered-with-a-key-at-home ()
-  (ut-with
-    (should-error (ut-type "a"))
-    (ut-offer "o1" "sam")
-    (ut-offer "o2" "mira")
-    (goto-char (point-min))
-    (search-forward "from mira")
-    (ut-type "a")
-    (should (equal (nth 1 (ut-take 'file/respond)) '(:id "o2" :accept t)))
-    (goto-char (point-min))
-    (ut-type "n d")
-    (should (equal (nth 1 (ut-take 'file/respond)) '(:id "o1" :accept :json-false)))
-    ;; Elsewhere on it, RET shows who sent it.
-    (ut-type "RET")
-    (should (equal gossip--chat-peer-id "sam"))))
-
-(ert-deftest ut-the-cursor-stays-among-the-items-when-one-goes ()
-  (ut-with
-    (ut-offer "o1" "sam")
-    (ut-offer "o2" "mira")
-    (goto-char (point-min))
-    (search-forward "from sam")
-    (ut-note 'file/answered :id "o1" :accepted t)
-    (should (equal (get-text-property (point) 'gossip-offer) "o2"))
-    (ut-note 'file/answered :id "o2" :accepted t)
-    (should (equal (get-text-property (point) 'gossip-person) "mira"))))
-
-(ert-deftest ut-a-terminal-that-hides-its-colours-counts-as-black-or-white ()
-  (cl-letf (((symbol-function 'face-background) (lambda (&rest _) "unspecified-bg"))
-            ((symbol-function 'face-foreground) (lambda (&rest _) "unspecified-fg"))
-            ((symbol-function 'frame-parameter) (lambda (&rest _) 'dark)))
-    (should (equal (gossip-ui--colour 'default t) "#000000"))
-    (should (equal (gossip-ui--colour 'default) "#ffffff"))))
 
 (ert-deftest ut-a-file-is-not-there-before-its-bytes-are ()
   (ut-with
@@ -257,7 +205,9 @@
 
 (ert-deftest ut-tab-goes-to-what-is-new ()
   (ut-with
+    (ut-open "mira")
     (ut-people (ut-person "mira") (ut-person "sam" :unread 1))
+    (should (string-match-p "sam wrote to you" (gossip-ui--header)))
     (ut-type "TAB")
     (should (equal gossip--chat-peer-id "sam"))
     (ut-offer "o1" "mira")
@@ -272,20 +222,12 @@
     (ut-misses "delivered")
     (setq ut-asked nil)
     (ut-note 'transfer/failed :transfer-id "t" :to "mira" :name "build.tar" :error "gone")
+    (should (ut-take 'msg/history))
+    ;; Nor does one that did: that is read again too, once it is there.
+    (ut-note 'transfer/update :id "t" :to "mira" :state "sending" :sent 1 :size 2)
+    (should-not (ut-take 'msg/history))
+    (ut-note 'transfer/update :id "t" :to "mira" :state "done" :sent 2 :size 2)
     (should (ut-take 'msg/history))))
-
-(ert-deftest ut-a-transfer-shows-its-progress ()
-  (ut-with
-    (ut-note 'transfer/update :id "t" :to "mira" :to-name "mira" :name "build.tar" :files 1
-             :size 1000 :sent 500 :state "sending" :started ut-now)
-    (ut-sees "build.tar")
-    (ut-sees "50%")
-    ;; It stays in view while it is about to go on, not for days.
-    (dolist (to '("mira" "sam"))
-      (ut-note 'transfer/update :id to :to to :to-name to :name (concat "for-" to) :files 1
-               :size 1000 :sent 0 :state "waiting" :started ut-now))
-    (ut-sees "for-mira")
-    (ut-misses "for-sam")))
 
 (ert-deftest ut-what-contacts-choose-cannot-draw-the-screen ()
   (ut-with
@@ -304,8 +246,7 @@
   (ut-with
     (dolist (ts '(1e300 -1e300 0 nil))
       (ut-people (ut-person "mira" :ts ts) (ut-person "sam" :online nil :ts ts))
-      (gossip-ui--home-buffer)
-      (ut-sees "sam" gossip-ui--home-name))
+      (ut-sees "sam"))
     (ut-open "mira" (ut-msg "1" "mira" "first" :ts 1e300) (ut-msg "2" "mira" "second" :ts -1e300))
     (ut-sees "second")
     (gossip-ui--header)
@@ -336,7 +277,7 @@
     (ut-note 'msg/sent :id "1" :to "mira" :kind "chat" :body "yes" :ts ut-now)
     (ut-note 'msg/delivered :to "mira" :msg-id "1")
     (ut-answer 'msg/history (vector (ut-msg "1" "mira" "before")))
-    (ut-sees "yes  ”“ delivered")))
+    (ut-sees "yes  delivered")))
 
 (ert-deftest ut-messages-that-were-not-taken-come-back-in-front-of-the-next ()
   (ut-with
@@ -392,21 +333,19 @@
     (gossip--on-shutdown nil)
     (should (equal (gossip-ui--draft) "half a thought"))
     (should (string-match-p "not connected" (gossip-ui--header)))
-    (gossip-ui--home-buffer)
-    (ut-sees "Not connected" gossip-ui--home-name)
-    (ut-misses "online" gossip-ui--home-name)))
+    (ut-sees "not connected to gossipd" gossip-status--name)
+    (ut-misses "online" gossip-status--name)))
 
-(ert-deftest ut-shared-documents-are-listed-and-open-from-home ()
+(ert-deftest ut-shared-documents-are-listed-and-open ()
   (ut-with
     (ut-answer 'doc/list (vector (list :id "d1" :name "notes.org" :state "invited" :inviter "mira"
                                        :members (vector (list :id "mira" :name "mira" :online t)))))
-    (ut-sees "Shared documents")
-    (ut-sees "notes.org")
+    (ut-sees "Shared documents (1)")
+    (ut-sees "you are invited, with mira")
     (let (joined)
       (cl-letf (((symbol-function 'gossip-doc-join) (lambda (doc &rest _) (setq joined (plist-get doc :id)))))
-        ;; Two people come first; the keys land at the start of the line.
-        (goto-char (point-min))
-        (ut-type "n n n RET"))
+        (goto-char (point-max))
+        (ut-type "p RET"))
       (should (equal joined "d1")))))
 
 ;;; Agents
@@ -451,19 +390,17 @@
 (ert-deftest ut-agents-and-people-are-told-apart ()
   (ut-with
     (ut-agents)
-    (ut-sees "1 agent running, 2 of 2 people online")
-    (should (= 2 (ut-times "█▜▛█")))
-    (ut-sees "▃▆▆▃")
-    (ut-sees "the api · /work/api")
+    (should (string-match-p "People (2)\\(?:.\\|\n\\)*mira +person +online\\(?:.\\|\n\\)*sam +person +online" (ut-text)))
+    (should (string-match-p "Agents (3)\\(?:.\\|\n\\)*bot +agent +offline\\(?:.\\|\n\\)*claude +agent +running" (ut-text)))
     (ut-agents :doing '(:state "waiting" :with "sam/rev"))
-    (ut-sees "waiting for sam/rev")
+    (ut-sees "waits for sam/rev")
     (ut-open "me/claude")
-    (dolist (s '("claude" "Claude Code 2.1" "waiting for sam/rev" "the api" "/work/api" "14 sent, 12 received"))
+    (dolist (s '("claude" "waits for sam/rev" "the api" "/work/api" "14 sent, 12 received"))
       (should (string-match-p (regexp-quote s) (gossip-ui--header))))
     (ut-open "me/bot")
-    (should (string-match-p "not running" (gossip-ui--header)))
+    (should (string-match-p "bot  offline" (gossip-ui--header)))
     (ut-open "sam/rev")
-    (should (string-match-p "sam's agent, running" (gossip-ui--header)))))
+    (should (string-match-p "sam/rev  running" (gossip-ui--header)))))
 
 ;; An agent that is there may still not be told that somebody wrote.
 (ert-deftest ut-whether-an-agent-is-told-and-has-read-is-shown ()
@@ -476,11 +413,10 @@
         (goto-char (point-min))
         (search-forward "2 it hasn't read")
         (should (eq (get-text-property (1- (point)) 'face) (cdr how))))
-      (ut-sees "0 of 1 agent listening, 2 of 2 people online")
       (ut-sees "not listening")
       (ut-open "me/claude" (funcall mine "m3" "hello") (funcall mine "m4" "the endpoint") (funcall mine "m5" "and the codes"))
-      (should (string-match-p "◆ not listening, sees messages only when you use it" (gossip-ui--header)))
-      (should (= 2 (ut-times "”“ not read yet")))
+      (should (string-match-p "claude  not listening  sees messages only when you use it" (gossip-ui--header)))
+      (should (= 2 (ut-times "  not read yet")))
       (ut-sees "Nothing tells claude about new messages")
       (let ((exec-path nil) shown)
         (cl-letf (((symbol-function 'message) (lambda (&rest args) (setq shown (apply #'format args)))))
@@ -491,27 +427,27 @@
         (should (string-match-p "isn't on your PATH" shown)))
       ;; Once it is told, and has read.
       (ut-agents :last last :listening t :behind 0 :read (list :upto 5 :ts ut-now))
-      (should (string-match-p "◆ listening, answers by itself" (gossip-ui--header)))
-      (ut-sees (concat "”“ read " (format-time-string "%H:%M" ut-now)))
+      (should (string-match-p "claude  listening  messages wake it" (gossip-ui--header)))
+      (ut-sees (concat "read " (format-time-string "%H:%M" ut-now)))
       (dolist (gone '("not read" "Nothing tells" "Make it listen" "delivered")) (ut-misses gone))
       ;; Not today: a time alone would say so.
       (let ((then (- ut-now (* 2 86400))))
         (ut-agents :last last :listening t :behind 0 :read (list :upto 5 :ts then))
-        (ut-sees (concat "”“ read " (gossip-ui--when then) "\n"))
+        (ut-sees (concat "read " (gossip-ui--when then) "\n"))
         (ut-misses (format-time-string "read %H:%M" then)))
       ;; From before it said what it reads: an older version said so of what
       ;; the agent never got to see.
       (ut-agents :last last :listening t :behind 0 :read (list :upto 5 :ts 0.0))
-      (ut-sees "”“ delivered")
-      (ut-misses "”“ read")
+      (ut-sees "delivered")
+      (ut-misses "  read")
       ;; It is told, and will get to them.
       (ut-agents :last last :listening t :behind 2 :read (list :upto 3 :ts ut-now))
       (ut-sees "not read yet")
       (ut-misses "Nothing tells")
       ;; One that isn't there at all.
       (ut-agents :online nil :last last :listening :json-false :behind 2 :read nil)
-      (should (string-match-p "not running" (gossip-ui--header)))
-      (should (= 3 (ut-times "”“ not read yet")))
+      (should (string-match-p "offline" (gossip-ui--header)))
+      (should (= 3 (ut-times "  not read yet")))
       (ut-misses "Make it listen"))))
 
 (ert-deftest ut-an-agents-conversations-can-be-followed ()
@@ -519,17 +455,17 @@
     (ut-agents)
     (ut-talks (list "claude|sam/rev" (ut-said "a1" "me/claude" "sam/rev" "is it ready?")))
     (ut-open "claude|sam/rev" (ut-said "a1" "me/claude" "sam/rev" "is it ready?" :delivered t))
-    (should (equal (buffer-name) "*gossip: claude ⇄ sam/rev*"))
-    (should (string-match-p "◆ claude ──→ ◆ sam/rev" (gossip-ui--header)))
-    (ut-sees "◆ claude  ")
+    (should (equal (buffer-name) "*gossip: claude and sam/rev*"))
+    (should (string-match-p "claude and sam/rev  running; running" (gossip-ui--header)))
+    (ut-sees "claude  ")
     (ut-note 'msg/received :key "a2" :id "a1" :from "sam/rev" :from-name "sam/rev" :to "me/claude" :to-name "claude"
              :kind "chat" :body "nearly" :ts ut-now)
-    (ut-sees "◆ sam/rev  ")
+    (ut-sees "sam/rev  ")
     (ut-sees "nearly")
     (apply #'ut-note 'msg/sent (ut-said "a3" "me/claude" "sam/rev" "thanks"))
-    (ut-sees "thanks  ”“ sending")
+    (ut-sees "thanks  sending")
     (ut-note 'msg/delivered :key "a3" :msg-id "a3" :from "me/claude" :to "sam/rev")
-    (ut-sees "thanks  ”“ delivered")
+    (ut-sees "thanks  delivered")
     (ut-misses "You")
     ;; What it says to anyone else is elsewhere.
     (apply #'ut-note 'msg/sent (ut-said "a4" "me/claude" "sam" "hello, person"))
@@ -583,10 +519,9 @@
   (ut-with
     (ut-people (append '(:outdated t) (ut-person "sam")) (ut-agent "me/claude"))
     (ut-open "claude|sam" (ut-said "a1" "me/claude" "sam" "hello sam" :delivered :json-false))
-    (ut-sees "hello sam  ”“ waits until sam updates gossip")
-    (should-not (text-property-any (point-min) (point-max) 'gossip-turn t))
+    (ut-sees "hello sam  waits until sam updates gossip")
     (ut-open "sam" (ut-said "a2" "me" "sam" "from me" :delivered :json-false))
-    (ut-sees "from me  ”“ sending")))
+    (ut-sees "from me  sending")))
 
 (ert-deftest ut-starting-says-what-has-to-wait ()
   (let (said gossip--connection gossip--node-id)
@@ -597,26 +532,6 @@
               ((symbol-function 'message) (lambda (f &rest args) (push (apply #'format f args) said))))
       (gossip-daemon-start))
     (should (equal said '("gossip: up as me.  Relays are off.")))))
-
-(ert-deftest ut-faces-move-only-while-there-is-something-to-say ()
-  (ut-with
-    (ut-agents)
-    (let* ((claude (gossip-ui--person "me/claude"))
-           (eyes (lambda (person times) (delete-dups (mapcar (lambda (dt) (car (gossip-ui--face person (+ ut-now dt)))) times))))
-           (minute (number-sequence 100 160 0.1)))
-      (should (equal (funcall eyes claude minute) '(open)))
-      (let ((gossip-animate t))
-        (should (seq-set-equal-p (funcall eyes claude minute) '(open closed)))
-        (should (equal (funcall eyes (gossip-ui--person "me/bot") minute) '(closed)))
-        (should-not (cdr (gossip-ui--face (gossip-ui--person "me/bot") ut-now)))
-        (should-not (cdr (gossip-ui--face (gossip-ui--person "mira") ut-now)))
-        (ut-agents :doing '(:state "waiting"))
-        (should (seq-set-equal-p (funcall eyes (gossip-ui--person "me/claude") minute) '(open left right)))))
-    ;; What moves is only shown differently: the text, and so point and what
-    ;; is selected, stay as they are.
-    (let ((before (ut-text)) (gossip-animate t))
-      (gossip-ui--show-faces)
-      (should (equal before (ut-text))))))
 
 (ert-deftest ut-an-existing-profile-is-kept-and-others-share-the-common-one ()
   (let* ((user-emacs-directory (file-name-as-directory (make-temp-file "ut" t)))
@@ -629,10 +544,7 @@
           (should (equal (gossip--default-directory) (expand-file-name "gossip/" user-emacs-directory))))
       (delete-directory user-emacs-directory t))))
 
-(provide 'ui-test)
-;;; ui-test.el ends here
-
-;;; Labels and colours
+;;; Other names
 
 (ert-deftest ut-a-label-is-shown-wherever-the-name-was ()
   (ut-with
@@ -642,11 +554,10 @@
     (should (equal (buffer-name) "*gossip: Handbook*"))
     (ut-note 'file/incoming :id "f" :from "sam" :from-name "sam" :to "me/claude" :name "a.zip" :size 5)
     (ut-open "claude|sam")
-    (should (equal (buffer-name) "*gossip: Handbook ⇄ sam*"))
+    (should (equal (buffer-name) "*gossip: Handbook and sam*"))
     (ut-sees "For Handbook, not saved")
     (gossip)
-    ;; Its own name stays in view, and finds it.
-    (ut-sees "Handbook  claude")
+    ;; Its own name finds it too.
     (cl-letf (((symbol-function 'gossip--request)
                (lambda (&rest _) (vector (ut-agent "me/claude" :label "Handbook")))))
       (should (assoc "Handbook (claude, your agent)" (gossip--choices))))
@@ -655,35 +566,11 @@
     (with-current-buffer (gethash "me/claude" gossip--chat-buffers)
       (should (equal (buffer-name) "*gossip: Docs*"))
       (should (string-match-p "Message Docs" (overlay-get gossip-ui--hint 'after-string)))
-      (ut-sees "◆ Docs  "))
-    (should (get-buffer "*gossip: Docs ⇄ sam*"))
+      (ut-sees "Docs  "))
+    (should (get-buffer "*gossip: Docs and sam*"))
     (ut-agents)
     (should (get-buffer "*gossip: claude*"))
-    (ut-misses "Docs" gossip-ui--home-name)))
-
-(ert-deftest ut-labels-and-colours-are-given-at-point ()
-  (ut-with
-    (ut-agents :label "Handbook" :colour "teal")
-    (goto-char (point-min))
-    (search-forward "Handbook")
-    (cl-letf (((symbol-function 'read-string)
-               (lambda (prompt &optional initial &rest _)
-                 (should (string-match-p "claude" prompt))
-                 (should (equal initial "Handbook"))
-                 "Docs")))
-      (ut-type "l"))
-    (should (equal (nth 1 (ut-take 'look/set)) '(:ids ["me/claude"] :label "Docs")))
-    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "pink")))
-      (ut-type "c"))
-    (should (equal (nth 1 (ut-take 'look/set)) '(:ids ["me/claude"] :colour "pink")))
-    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "automatic")))
-      (ut-type "c"))
-    (should (equal (nth 1 (ut-take 'look/set)) '(:ids ["me/claude"] :colour "")))
-    ;; The chosen colour, and otherwise always the same one.
-    (should (member (gossip-ui--tint "me/claude") '("#79d2d6" "#0b6f76")))
-    (let ((other (gossip-ui--tint "sam")))
-      (ut-agents)
-      (should (equal other (gossip-ui--tint "sam"))))))
+    (ut-misses "Docs" gossip-status--name)))
 
 (ert-deftest ut-what-was-held-back-says-so ()
   (ut-with
@@ -691,3 +578,6 @@
     (ut-open "me/claude" (append (ut-msg "1" "sam/rev" "psst") '(:to "me/claude" :to-name "claude" :held t)))
     (ut-sees "psst")
     (ut-sees "Held back: claude talks only to others in its group")))
+
+(provide 'ui-test)
+;;; ui-test.el ends here

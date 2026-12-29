@@ -16,11 +16,11 @@
 ;;
 ;;; Commentary:
 ;;
-;; `M-x gossip' shows your contacts, what is new and files waiting for an
-;; answer.  This file talks to the daemon, gossipd, and holds the commands;
-;; gossip-ui.el draws the screens, gossip-blobs.el shows everyone at once,
-;; gossip-transfers.el the files between them, and
-;; gossip-doc.el edits buffers together.
+;; `M-x gossip' shows everything on one page: what needs you, people, agents,
+;; files and messages.  This file talks to the daemon, gossipd, and holds the
+;; commands; gossip-status.el has the page, gossip-ui.el the conversations,
+;; gossip-talks.el who talks with whom, and gossip-doc.el edits buffers
+;; together.
 ;;
 ;;; Code:
 
@@ -113,7 +113,6 @@ when, but not what is said."
   "Face for peer names in chat buffers.")
 
 (declare-function gossip-ui--answered "gossip-ui")
-(declare-function gossip-ui--dot "gossip-ui")
 (declare-function gossip-ui--page "gossip-ui")
 (declare-function gossip-talks--fetch-trust "gossip-talks")
 (declare-function gossip-talks--which "gossip-talks")
@@ -123,7 +122,6 @@ when, but not what is said."
 (declare-function gossip-ui--own-p "gossip-ui")
 (declare-function gossip-ui--arrived "gossip-ui")
 (declare-function gossip-ui--delivered "gossip-ui")
-(declare-function gossip-ui--draw-home-if-any "gossip-ui")
 (declare-function gossip-ui--line "gossip-ui")
 (declare-function gossip-ui--offered "gossip-ui")
 (declare-function gossip-ui--refresh "gossip-ui")
@@ -132,7 +130,6 @@ when, but not what is said."
 (declare-function gossip-ui--shown-chat-p "gossip-ui")
 (declare-function gossip-ui--started "gossip-ui")
 (declare-function gossip-ui--stopped "gossip-ui")
-(declare-function gossip-ui--transfer-updated "gossip-ui")
 (defvar gossip-ui--people)
 
 (defvar gossip--connection nil
@@ -438,11 +435,14 @@ that uses gossip; one that runs has to be started again."
     ('queue/update
      (run-hook-with-args 'gossip-queue-functions params)
      (gossip-ui--refresh))
-    ;; For `gossip-blobs' and `gossip-transfers', once those are there.
-    ((or 'group/changed 'file/packing 'transfer/arriving))
+    ;; For the page with everything, which has heard of these already.
+    ((or 'group/changed 'label/changed 'file/packing 'transfer/arriving))
     ;; transfer/update says the same, and more.
     ((or 'transfer/progress 'transfer/waiting))
-    ('transfer/update (gossip--transfer-updated params))
+    ('transfer/update
+     ;; What was said with it says so too.
+     (when (member (plist-get params :state) '("done" "failed"))
+       (gossip-ui--reload (gossip-ui--page params))))
     ('transfer/failed
      (gossip-ui--reload (gossip-ui--page params))
      (gossip-ui--refresh)
@@ -639,18 +639,6 @@ inside the notification handler that called this."
              (0 "") (1 "; 1 thing in it was left out") (n (format "; %d things in it were left out" n))))
   (gossip--files-refresh-for (gossip-ui--page params)))
 
-;;; Outgoing transfers
-
-(defvar gossip--transfers (make-hash-table :test #'equal)
-  "Outgoing transfers by id, as plists from the daemon.")
-
-(defun gossip--transfer-updated (transfer)
-  "Store TRANSFER and show it.
-Safe inside the notification handler: it never asks the daemon anything."
-  (let ((old (gethash (plist-get transfer :id) gossip--transfers)))
-    (puthash (plist-get transfer :id) (gossip-ui--transfer-updated old transfer) gossip--transfers))
-  (gossip-ui--draw-home-if-any))
-
 ;;;###autoload
 (defun gossip-file-policy ()
   "Show the current default policy for incoming files."
@@ -725,7 +713,7 @@ DIR must differ from the running profile."
   (message "%s"
            (mapconcat (lambda (c)
                         (format "%s %s%s"
-                                (gossip-ui--dot c)
+                                (if (eq (plist-get c :online) t) "●" "○")
                                 (plist-get c :name)
                                 (gossip--contact-note c)))
                       (gossip-contacts) "  ")))
@@ -781,7 +769,7 @@ agent of yours that isn't running can be forgotten too, until it runs again."
         (insert "\ncontacts\n")
         (seq-do (lambda (c)
                   (insert (format "  %s %-10s %s%s\n"
-                                  (gossip-ui--dot c)
+                                  (if (eq (plist-get c :online) t) "●" "○")
                                   (plist-get c :name)
                                   (plist-get c :id)
                                   (gossip--contact-note c))))
@@ -818,13 +806,10 @@ agent of yours that isn't running can be forgotten too, until it runs again."
     ("x" "remove" gossip-remove-contact)
     ("l" "list with presence" gossip-list-contacts)
     ("F" "browse files exchanged" gossip-files)
-    ("T" "files, sent and received" gossip-transfers)
-    ("L" "give a label" gossip-label)
-    ("C" "choose a colour" gossip-colour)
+    ("N" "another name for somebody" gossip-name-contact)
     ("w" "who may give an agent work" gossip-trust)]
    ["Talk"
-    ("h" "home" gossip)
-    ("e" "everyone at once" gossip-everyone)
+    ("h" "everything on one page" gossip)
     ("c" "chat" gossip-chat)
     ("y" "copy code or a link" gossip-copy-code)
     ("r" "send region" gossip-send-region)
@@ -834,4 +819,5 @@ agent of yours that isn't running can be forgotten too, until it runs again."
 ;; After `provide', as it needs this file in turn.
 (require 'gossip-ui)
 (require 'gossip-talks)
+(require 'gossip-status)
 ;;; gossip.el ends here

@@ -6,17 +6,13 @@
 ;;
 ;;; Commentary:
 ;;
-;; The home screen lists conversations: yours, and those of your agents with
-;; somebody else.  The id of a conversation is the address of the other one;
-;; of an agent of yours it is that agent's name, a bar and the address.
+;; There are your conversations, and those of your agents with somebody else.
+;; The id of a conversation is the address of the other one; of an agent of
+;; yours it is that agent's name, a bar and the address.
 ;;
 ;;; Code:
 
 (require 'gossip-ui)
-
-(defconst gossip-talks--going-on 600
-  "So many seconds after the last message others are still taken to be talking.")
-(defconst gossip-talks--sections ["Needs you" "Going on now" "Earlier" "Others"])
 
 (defvar gossip-talks--all nil "Who talks with whom, whoever said something last first.")
 (defvar gossip-talks--trust 'unknown "Who may give our agents work, as the daemon lists it.")
@@ -62,8 +58,15 @@
 (defun gossip-talks--title (id)
   "What the conversation ID is called."
   (if-let* ((talk (gossip-talks--overheard id)))
-      (format "%s ⇄ %s" (gossip-talks--agent-called (plist-get talk :as)) (gossip-talks--other-called talk))
+      (format "%s and %s" (gossip-talks--agent-called (plist-get talk :as)) (gossip-talks--other-called talk))
     (plist-get (gossip-ui--person id) :name)))
+
+(defun gossip-talks--states (talk)
+  "How the two who talk in TALK are."
+  (mapconcat (lambda (id)
+               (if-let* ((person (gossip-ui--person id))) (gossip-ui--state person) "no longer among your contacts"))
+             (list (gossip-talks--address (plist-get talk :as)) (plist-get talk :with))
+             "; "))
 
 (defun gossip-talks--both-ours-p (talk)
   "Whether TALK is between two agents of ours."
@@ -96,104 +99,25 @@ But not to somebody else once it is begun."
       (setq gossip-talks--to-other (not gossip-talks--to-other))
       (gossip-ui--draw-again))))
 
-(defun gossip-talks--entries ()
-  "What the home screen lists, as (SECTION PERSON TALK), TALK between others.
-SECTION is an index into `gossip-talks--sections'."
-  (let ((now (float-time)) (people (make-hash-table :test #'equal)) (met (make-hash-table :test #'equal))
-        (asked (mapcar #'gossip-ui--page gossip-ui--offers))
-        (new (lambda (p) (> (or (plist-get p :unread) 0) 0)))
-        all)
-    (dolist (p gossip-ui--people) (puthash (plist-get p :id) p people))
-    (dolist (talk gossip-talks--all)
-      (let* ((id (plist-get talk :id)) (person (gethash id people)) (last (plist-get talk :last)))
-        (puthash id t met)
-        (cond ((string-search "|" id)
-               (push (list (cond ((member id asked) 0) ((< (- now (gossip-ui--ts last)) gossip-talks--going-on) 1) (t 2))
-                           nil talk)
-                     all))
-              ;; Or removed a moment ago.
-              (person (push (list (if (or (member id asked) (funcall new person)) 0 2) person nil) all)))))
-    (dolist (p gossip-ui--people)
-      (unless (gethash (plist-get p :id) met)
-        (push (list (if (or (member (plist-get p :id) asked) (funcall new p)) 0 3) p nil) all)))
-    ;; Each came with the newest first, and stays like that.
-    (seq-sort-by #'car #'< (nreverse all))))
-
-(defun gossip-talks--way (talk)
-  "Which way the last message of TALK went."
-  (let ((out (not (equal (gossip-ui--from (plist-get talk :last)) (plist-get talk :with)))))
-    (propertize (if out "──→" "←──") 'face 'gossip-dim-face 'gossip-way (if out 'out 'in))))
-
-(defun gossip-talks--faces ()
-  "Whose face moves in the entry of which conversation, as (ID . PERSON)."
-  (cl-loop for talk in gossip-talks--all
-           for agent = (and (string-search "|" (plist-get talk :id))
-                            (gossip-ui--person (gossip-talks--address (plist-get talk :as))))
-           when agent collect (cons (plist-get talk :id) agent)))
-
-(defun gossip-talks--draw (talk)
-  "Insert two lines about TALK, between an agent of ours and somebody else."
-  (let* ((start (point))
-         (id (plist-get talk :id))
-         (last (plist-get talk :last))
-         (address (gossip-talks--address (plist-get talk :as)))
-         (agent (or (gossip-ui--person address) (list :id address :kind "agent" :online :json-false)))
-         (icon (mapcar (lambda (s) (propertize s 'gossip-face t))
-                       (gossip-ui--icon agent (if (gossip-ui--true (plist-get agent :online)) 'open 'closed))))
-         (room (- (gossip-ui--width) 12))
-         (cut (lambda (s width) (truncate-string-to-width s (max 20 width) nil nil t))))
-    (insert "  " (car icon) " " (gossip-ui--dot agent) " "
-            (funcall cut (concat (gossip-talks--agent-called (plist-get talk :as)) (gossip-ui--dim " ⇄ ")
-                                 (gossip-talks--other-called talk))
-                     (- room 6))
-            (gossip-ui--right (gossip-ui--dim (gossip-ui--when (gossip-ui--ts last))))
-            "\n  " (cadr icon) "   " (gossip-talks--way talk) " "
-            (gossip-ui--dim (funcall cut (gossip-ui--said (plist-get last :kind) (plist-get last :body)) (- room 9)))
-            "\n")
-    (add-text-properties start (point) `(gossip-id ,id gossip-talk ,id gossip-person ,address))))
-
-(defun gossip-talks--header (talk)
-  "What the header line says about TALK."
-  (let* ((ours (gossip-talks--address (plist-get talk :as))) (with (plist-get talk :with))
-         (how (lambda (id) (if-let* ((p (gossip-ui--person id))) (gossip-ui--how p) "no longer among your contacts"))))
-    (concat (gossip-ui--mark ours) " " (propertize (gossip-talks--agent-called (plist-get talk :as)) 'face 'gossip-peer-face)
-            " " (gossip-talks--way talk) " "
-            (gossip-ui--mark with) " " (propertize (gossip-talks--other-called talk) 'face 'gossip-peer-face)
-            "   " (mapconcat (lambda (s) (concat (propertize s 'face 'gossip-accent-face) (gossip-ui--dim " · ")))
-                             (gossip-talks--trusted with ours) "")
-            (gossip-ui--dim (concat (funcall how ours) " · " (funcall how with))))))
-
 (defun gossip-talks--set (talks)
   "Take TALKS as the conversations there are, and draw what that changes."
-  (let ((old gossip-talks--all) (ts (lambda (talk) (plist-get (plist-get talk :last) :ts))))
-    (setq gossip-talks--all (append talks nil))
-    (when old
-      (dolist (talk gossip-talks--all)
-        (let* ((id (plist-get talk :id))
-               (was (seq-find (lambda (o) (equal (plist-get o :id) id)) old)))
-          (unless (equal (funcall ts talk) (funcall ts was))
-            (setf (alist-get id gossip-ui--spoke nil nil #'equal) (float-time))))))
-    (maphash #'gossip-ui--rename gossip--chat-buffers)
-    (gossip-ui--draw-everything)
-    (gossip-talks--wait)))
+  (setq gossip-talks--all (append talks nil))
+  (maphash #'gossip-ui--rename gossip--chat-buffers)
+  (gossip-ui--draw-everything))
 
 (defun gossip-talks--fetch ()
   "Ask who talks with whom.  An older daemon doesn't know."
   (gossip-ui--ask 'conversation/list nil #'gossip-talks--set #'ignore))
 
 (defun gossip-talks--wait ()
-  "Draw again when others have stopped talking, or a minute of trust is over."
+  "Draw again when a minute of trust is over."
   (when gossip-talks--timer (cancel-timer gossip-talks--timer))
   (setq gossip-talks--timer nil)
-  (let* ((now (float-time))
-         (next (append (cl-loop for talk in gossip-talks--all
-                                when (string-search "|" (plist-get talk :id))
-                                collect (- (+ (gossip-ui--ts (plist-get talk :last)) gossip-talks--going-on) now))
-                       (mapcar (lambda (g) (mod (- (plist-get g :until) now) 60)) (gossip-talks--grants))))
-         (soonest (seq-min (or (seq-filter (lambda (s) (> s 0)) next) '(0)))))
-    (unless (or noninteractive (zerop soonest))
+  (let ((now (float-time)) (grants (gossip-talks--grants)))
+    (unless (or noninteractive (null grants))
       (setq gossip-talks--timer
-            (run-at-time (+ soonest 0.1) nil (lambda () (gossip-ui--draw-everything) (gossip-talks--wait)))))))
+            (run-at-time (+ 0.1 (seq-min (mapcar (lambda (g) (mod (- (plist-get g :until) now) 60)) grants))) nil
+                         (lambda () (gossip-ui--draw-everything) (gossip-talks--wait)))))))
 
 ;;; Trust: whom you let give work to an agent of yours, and for how long.
 
@@ -286,39 +210,66 @@ there too, and the start of their address if others go by the same."
   (setq gossip-talks--trust 'unknown)
   (gossip-talks--fetch-trust))
 
-(defun gossip-talks--choose (prompt choices)
-  "Ask PROMPT, and return what the one chosen of CHOICES, an alist, stands for."
-  (cdr (assoc (completing-read prompt choices nil t) choices)))
-
-(defun gossip-talks--about-whom (id)
-  "Which of our agents, and who gives it work, is meant by the conversation ID.
-Ask if that isn't clear; nil if nobody was chosen."
+(defun gossip-talks--about-whom (id then)
+  "Call THEN with an agent of ours and the address of who may give it work.
+That is who the conversation ID is about; ask if that isn't clear."
   (let* ((talk (gossip-talks--overheard id)) (person (gossip-ui--person id))
-         (agent (and talk (plist-get talk :as))) (with (and talk (plist-get talk :with))))
+         (agent (and talk (plist-get talk :as))) (with (and talk (plist-get talk :with)))
+         (row (lambda (name agent id) (list nil name "" (lambda () (funcall then agent id)))))
+         (gives (lambda (id agent)
+                  (funcall row (format "%s gives %s work" (gossip-talks--exactly id id) (gossip-talks--agent-exactly agent)) agent id))))
     (cond
      ((and talk (null (gossip-ui--person with)))
       (user-error "%s is no longer among your contacts" (gossip-talks--other-called talk)))
      ((and talk (gossip-talks--both-ours-p talk))
-      (let ((gives (lambda (id agent)
-                     (cons (format "%s gives %s work" (gossip-talks--exactly id id) (gossip-talks--agent-exactly agent)) (cons agent id)))))
-        (gossip-talks--choose "Who gives whom work? "
-                              (list (funcall gives (gossip-talks--address agent) (cadr (split-string with "/")))
-                                    (funcall gives with agent)))))
-     (talk (cons agent with))
+      (gossip-ui--choose "Who gives whom work?"
+                         (list (funcall gives (gossip-talks--address agent) (cadr (split-string with "/")))
+                               (funcall gives with agent))))
+     (talk (funcall then agent with))
      ((gossip-ui--own-p person)
       (let* ((name (cadr (split-string id "/")))
              (grants (seq-filter (lambda (g) (equal (plist-get g :agent) name)) (gossip-talks--grants))))
         (unless grants
-          (user-error "Nobody but you may give %s work.  Open its conversation with somebody to let them" (gossip-ui--name person)))
-        (gossip-talks--choose (format "Who may give %s work: " (gossip-ui--name person))
-                              (mapcar (lambda (g) (cons (gossip-talks--says g) (cons name (plist-get g :id)))) grants))))
+          (user-error "Nobody but you may give %s work.  Press t on the line of somebody to let them" (gossip-ui--name person)))
+        (gossip-ui--choose (format "Who may give %s work" (gossip-ui--name person))
+                           (mapcar (lambda (g) (funcall row (gossip-talks--says g) name (plist-get g :id))) grants))))
      (person
       (let ((ours (seq-filter #'gossip-ui--own-p gossip-ui--people)))
         (unless ours (user-error "You have no agents here yet"))
-        (gossip-talks--choose (format "Which agent may %s give work to? " (gossip-talks--exactly id id))
-                              (mapcar (lambda (a) (cons (gossip-talks--exactly (plist-get a :id) "") (cons (cadr (split-string (plist-get a :id) "/")) id)))
-                                      ours))))
+        (gossip-ui--choose (format "Which agent may %s give work to?" (gossip-talks--exactly id id))
+                           (mapcar (lambda (a) (funcall row (gossip-talks--exactly (plist-get a :id) "") (cadr (split-string (plist-get a :id) "/")) id))
+                                   ours))))
      (t (user-error "Choose someone first")))))
+
+(defun gossip-talks--ask-trust (agent id)
+  "Ask for how long whoever has the address ID may give our AGENT work."
+  (let* ((who (gossip-talks--exactly id id)) (ours (gossip-talks--agent-exactly agent))
+         (until (gossip-talks--until agent id)) (from (if until " from now" ""))
+         (still (lambda ()
+                  ;; Whoever wanted to end it must not give it again.
+                  (unless (equal until (gossip-talks--until agent id))
+                    (user-error "This changed just now: %s"
+                                (or (car (gossip-talks--trusted id (gossip-talks--address agent))) (gossip-talks--no-more id id agent))))))
+         (set (lambda (seconds)
+                (funcall still)
+                (gossip-ui--ask 'trust/set (list :agent agent :id id :seconds seconds)
+                                (lambda (_) (message "%s" (gossip-talks--may id id agent seconds)))))))
+    (gossip-ui--choose
+     (concat (if until (gossip-talks--may id id agent (- until (float-time))) (format "May %s give %s work?" who ours))
+             (format "\n%s will do what %s asks, as if you had asked.  This is for what they\nask from now on: anything they asked before has to be sent again." ours who))
+     `(("1" ,(concat "For 1 hour" from) "" ,(lambda () (funcall set 3600)))
+       ("2" ,(concat "For 2 hours" from) "" ,(lambda () (funcall set 7200)))
+       ("d" ,(concat "For 1 day" from) "" ,(lambda () (funcall set 86400)))
+       ("o" "For another time" ""
+        ,(lambda ()
+           (funcall set (gossip-talks--seconds
+                         (read-string (format "How long may %s give %s work?  Like 30m, 2h or 1d; 30 days at most: " who ours))))))
+       ,@(when until
+           `(("e" "End it now" ""
+              ,(lambda ()
+                 (funcall still)
+                 (gossip-ui--ask 'trust/end (list :agent agent :id id)
+                                 (lambda (_) (message "%s" (gossip-talks--no-more id id agent))))))))))))
 
 (defun gossip-talks--seconds (typed)
   "What TYPED, like 30m, 2h or 1d, is in seconds."
@@ -332,36 +283,9 @@ Ask if that isn't clear; nil if nobody was chosen."
 ;;;###autoload
 (defun gossip-trust (id)
   "Let someone give an agent of yours work, for a while, or end that.
-ID is the conversation it is about: this one, or the one at point."
-  (interactive (list (or (get-text-property (point) 'gossip-talk) (get-text-property (point) 'gossip-person)
-                         gossip--chat-peer-id (plist-get (gossip--read-contact) :id))))
-  (when-let* ((whom (gossip-talks--about-whom id)))
-    (pcase-let* ((`(,agent . ,id) whom)
-                 (who (gossip-talks--exactly id id)) (ours (gossip-talks--agent-exactly agent))
-                 (until (gossip-talks--until agent id))
-                 (from (if until " from now" ""))
-                 (choice
-                  (gossip-talks--choose
-                   (concat (format "%s will do what %s asks, as if you had asked.  This is for what they ask\nfrom now on: anything they asked before has to be sent again.\n" ours who)
-                           (if until (format "%s.  Change that: " (gossip-talks--may id id agent (- until (float-time))))
-                             (format "May %s give %s work? " who ours)))
-                   (append (list (cons (concat "for 1 hour" from) 3600) (cons (concat "for 2 hours" from) 7200)
-                                 (cons (concat "for 1 day" from) 86400) (cons "for another time" 'other))
-                           (and until '(("end it now" . end))))))
-                 (seconds (if (eq choice 'other)
-                              (gossip-talks--seconds (read-string (format "How long may %s give %s work?  Like 30m, 2h or 1d; 30 days at most: " who ours)))
-                            choice)))
-      (cond
-       ((null choice) (message "Nothing changed"))
-       ;; Whoever wanted to end it must not give it again.
-       ((not (equal until (gossip-talks--until agent id)))
-        (user-error "This changed just now: %s"
-                    (or (car (gossip-talks--trusted id (gossip-talks--address agent))) (gossip-talks--no-more id id agent))))
-       ((eq choice 'end)
-        (gossip-ui--ask 'trust/end (list :agent agent :id id)
-                        (lambda (_) (message "%s" (gossip-talks--no-more id id agent)))))
-       (t (gossip-ui--ask 'trust/set (list :agent agent :id id :seconds seconds)
-                          (lambda (_) (message "%s" (gossip-talks--may id id agent seconds)))))))))
+ID is the conversation it is about: this one, or else who is chosen."
+  (interactive (list (or gossip--chat-peer-id (plist-get (gossip--read-contact) :id))))
+  (gossip-talks--about-whom id #'gossip-talks--ask-trust))
 
 (provide 'gossip-talks)
 ;;; gossip-talks.el ends here

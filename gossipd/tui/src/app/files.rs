@@ -70,10 +70,10 @@ impl File {
         self.mine && !matches!(self.state.as_str(), "done" | "failed" | "stopped" | "declined" | "missing")
     }
 
-    /// How much of it is there, while that is not all or nothing.
-    pub fn share(&self) -> Option<f32> {
+    /// Percent of it that are there, while that is not all or nothing.
+    pub fn share(&self) -> Option<u64> {
         let part = self.moving() || matches!(self.state.as_str(), "waiting" | "paused") && self.so_far > 0;
-        (part && self.size > 0).then(|| (self.so_far as f64 / self.size as f64).clamp(0.0, 1.0) as f32)
+        (part && self.size > 0).then(|| (self.so_far as u128 * 100 / self.size as u128).min(100) as u64)
     }
 
     fn at(&mut self, now: f64, so_far: u64) {

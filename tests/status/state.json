@@ -32,7 +32,7 @@
     {"key": "gsp1-mira>gsp1-me:3", "mine": false, "from": "gsp1-mira", "from-name": "mira", "kind": "file", "body": "board.jpg", "ts": "@12:18", "state": "here", "size": 2202009, "paths": ["/srv/in/board.jpg"], "gone": false},
     {"key": "gsp1-me>gsp1-sam:2", "mine": true, "to": "gsp1-sam", "to-name": "sam", "kind": "file", "body": "plan.txt", "ts": "@12:30", "state": "declined", "size": 1024, "transfer-id": "t2", "paths": ["/srv/plan.txt"]},
     {"key": "gsp1-me>gsp1-box:1", "mine": true, "to": "gsp1-box", "to-name": "build-box", "kind": "file", "body": "release.tar.gz", "ts": "@13:58", "state": "waiting", "size": 39845888, "transfer-id": "t1", "so-far": 0, "package": true},
-    {"key": "gsp1-mira>gsp1-me:5", "mine": false, "from": "gsp1-mira", "from-name": "mira", "kind": "file", "body": "offsite photos/ (48 files)", "ts": "@14:01", "state": "arriving", "size": 641728512, "so-far": 256691404},
+    {"key": "gsp1-mira>gsp1-me:5", "mine": false, "from": "gsp1-mira", "from-name": "mira", "kind": "file", "body": "offsite photos/ (48 files)", "ts": "@14:01", "state": "arriving", "size": 641728512, "so-far": 256691405},
     {"key": "gsp1-mira>gsp1-me/claude:1", "mine": false, "from": "gsp1-mira", "from-name": "mira", "to": "gsp1-me/claude", "to-name": "claude", "kind": "file", "body": "totals.csv", "ts": "@14:03", "state": "asked", "offer-id": "o1", "size": 5120}
   ],
   "msg/recent": [

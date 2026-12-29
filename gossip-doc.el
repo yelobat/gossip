@@ -410,7 +410,11 @@ Returns non-nil when handled."
 
 (add-hook 'gossip-notification-functions #'gossip-doc--on-notification)
 
-;;;; On the home screen
+;;;; On the page with everything
+
+(declare-function gossip-status--draw "gossip-status")
+(declare-function gossip-status--head "gossip-status")
+(declare-function gossip-status--put "gossip-status")
 
 (defvar gossip-doc--docs nil "Shared documents, as the daemon last listed them.")
 
@@ -418,27 +422,20 @@ Returns non-nil when handled."
   "Ask which documents are shared."
   (gossip-ui--ask 'doc/list nil
                   (lambda (docs)
-                    (unless (equal docs gossip-doc--docs)
-                      (setq gossip-doc--docs docs)
-                      (gossip-ui--draw-home-if-any)))
+                    (setq gossip-doc--docs docs)
+                    (gossip-status--draw))
                   #'ignore))
 
-(defun gossip-doc--draw ()
-  "Insert the shared documents, each a button that opens it."
-  (unless (seq-empty-p gossip-doc--docs)
-    (gossip-ui--heading "Shared documents")
+(defun gossip-doc--lines ()
+  "Add the shared documents, each of which RET opens."
+  (when (and (not (seq-empty-p gossip-doc--docs))
+             (gossip-status--head "s:docs" "Shared documents" (length gossip-doc--docs)))
     (seq-doseq (doc gossip-doc--docs)
-      (let ((start (point)) (members (append (plist-get doc :members) nil)))
-        (insert "  ")
-        (insert-text-button (gossip-ui--line (plist-get doc :name))
-                            'follow-link t 'help-echo "Open it and write together"
-                            'action (lambda (_) (gossip-doc-open doc)))
-        (insert "  " (gossip-ui--dim
-                      (concat (if (equal (plist-get doc :state) "invited") "you are invited" "")
-                              (if members " with " "")
-                              (mapconcat (lambda (m) (gossip-ui--line (plist-get m :name))) members ", ")))
-                "\n")
-        (put-text-property start (point) 'gossip-id (concat "doc " (plist-get doc :id)))))))
+      (gossip-status--put (concat "d:" (plist-get doc :id)) (list 'visit #'gossip-doc-open doc) nil 2
+                          `(col 28 ,(gossip-ui--line (plist-get doc :name)) nil)
+                          `(run ,(concat (if (equal (plist-get doc :state) "invited") "you are invited, " "") "with "
+                                         (mapconcat (lambda (m) (gossip-ui--line (plist-get m :name))) (plist-get doc :members) ", "))
+                                gossip-dim-face)))))
 
 (defun gossip-doc-open (doc)
   "Go to shared DOC, joining it if it isn't open here."
@@ -448,7 +445,7 @@ Returns non-nil when handled."
       (gossip-doc-join doc))))
 
 (add-hook 'gossip-ui-refresh-functions #'gossip-doc--refresh)
-(add-hook 'gossip-ui-home-functions #'gossip-doc--draw)
+(add-hook 'gossip-status-functions #'gossip-doc--lines)
 
 (with-eval-after-load 'gossip
   (transient-append-suffix 'gossip-menu '(1 -1)

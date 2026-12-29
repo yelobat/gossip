@@ -431,7 +431,7 @@ impl<'a> Page<'a> {
             }
             row = row.right(10, &if f.size > 0 { text::size(f.size) } else { String::new() }, Ink::Dim);
             if moving {
-                let share = f.share().map_or(String::new(), |s| format!("{}%", (s * 100.0) as u32));
+                let share = f.share().map_or(String::new(), |s| format!("{s}%"));
                 row = row.right(6, &share, Ink::Text);
             }
             let bad = matches!(f.state.as_str(), "failed" | "missing");

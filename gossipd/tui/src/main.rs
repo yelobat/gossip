@@ -31,7 +31,6 @@ pub struct Args {
     /// `--relay <url|public>`, repeatable.
     pub relays: Vec<String>,
     pub plain: bool,
-    pub still: bool,
 }
 
 impl Args {
@@ -61,7 +60,6 @@ fn resolve_args() -> Args {
         max_attempts: std::env::var("GOSSIP_MAX_ATTEMPTS").ok().and_then(|v| v.parse().ok()),
         relays: Vec::new(),
         plain: false,
-        still: std::env::var_os("GOSSIP_STILL").is_some_and(|v| !v.is_empty() && v != "0"),
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -74,7 +72,8 @@ fn resolve_args() -> Args {
                 std::process::exit(0);
             }
             "--plain" => a.plain = true,
-            "--still" => a.still = true,
+            // From when there were animations to turn off.
+            "--still" => {}
             "--relay" => a.relays.extend(args.next()),
             "--data-dir" => a.data_dir = args.next().unwrap_or(a.data_dir),
             "--daemon" => a.daemon_cmd = args.next().map_or(a.daemon_cmd, |d| vec![d]),
@@ -126,7 +125,6 @@ usage: gossip [options]
   --daemon <path>      the gossipd to run
   --max-attempts <n>   give up redialling a contact after n tries (default: never)
   --plain              one line at a time, for scripts and simple terminals
-  --still              no animation (or set GOSSIP_STILL=1)
   --version, --help";
 
 fn fail(msg: &str) -> ! {
