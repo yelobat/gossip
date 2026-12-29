@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
 
 fn fresh_port() -> u16 {
-    let base = 21000 + (std::process::id() % 15000) as u16;
-    // Other tests may run at the same time.
+    // Other tests may run at the same time; gossipd's use ports from 20000.
+    let base = 5000 + (std::process::id() % 14000) as u16;
     let free = |port: &u16| std::net::UdpSocket::bind(("127.0.0.1", *port)).is_ok();
     std::iter::repeat_with(|| base + NEXT_PORT.fetch_add(1, Ordering::SeqCst)).find(free).unwrap()
 }
@@ -52,7 +52,8 @@ pub struct Agent {
 
 impl Agent {
     pub fn spawn(name: &str, dir: &Path, port: u16) -> Self {
-        let id = format!("{name}-{}", NEXT_PORT.fetch_add(1, Ordering::SeqCst));
+        static SESSIONS: AtomicU16 = AtomicU16::new(0);
+        let id = format!("{name}-{}", SESSIONS.fetch_add(1, Ordering::SeqCst));
         Self::in_session(name, dir, port, &id, &dir.with_file_name("run"))
     }
 
