@@ -129,10 +129,14 @@ class Agent(mcpclient.Session):
         return any(c["name"] == contact and c["online"] for c in self.tool("contacts", {}))
 
 
-def pair(a, b):
+def pair(a, b, meet=True):
+    """They add each other, and unless they can't MEET, their agents know of
+    each other: `bob` is a person, their agent is `bob/bob`."""
     ta, tb = a.tool("my_ticket", {})["ticket"], b.tool("my_ticket", {})["ticket"]
     a.tool("add_contact", {"ticket": tb, "name": b.name})
     b.tool("add_contact", {"ticket": ta, "name": a.name})
+    if meet:
+        until(lambda: a.online(f"{b.name}/{b.name}") and b.online(f"{a.name}/{a.name}"), 60, "the two agents to meet")
 
 
 def until(pred, timeout, what):
@@ -168,7 +172,7 @@ def collect(agent, n, timeout, others=None):
 def file_roundtrip(work, sender, receiver, size, timeout):
     f = work / f"{sender.name}-{size}.bin"
     f.write_bytes(os.urandom(size))
-    sender.tool("send_files", {"to": receiver.name, "paths": [str(f)]})
+    sender.tool("send_files", {"to": f"{receiver.name}/{receiver.name}", "paths": [str(f)]})
     e = receiver.next_message(timeout)
     check(e.get("files"), f"expected files, got {e}")
     saved = e["files"][0]
@@ -195,9 +199,9 @@ def scenario_lan(net, work):
     with it off): pair, chat both ways, a 2 MB file."""
     a, b, _, _ = lan_pair(net, work, discovery=True)
     pair(a, b)
-    a.tool("send", {"to": "bob", "text": "hi bob, over a real-ish LAN"})
+    a.tool("send", {"to": "bob/bob", "text": "hi bob, over a real-ish LAN"})
     expect_text(b, "hi bob, over a real-ish LAN")
-    b.tool("send", {"to": "alice", "text": "hi alice"})
+    b.tool("send", {"to": "alice/alice", "text": "hi alice"})
     expect_text(a, "hi alice")
     file_roundtrip(work, a, b, 2_000_000, 60)
 
@@ -209,7 +213,7 @@ def scenario_lossy(net, work):
     pair(a, b)
     sent = [f"lossy {i}" for i in range(20)]
     for t in sent:
-        a.tool("send", {"to": "bob", "text": t})
+        a.tool("send", {"to": "bob/bob", "text": t})
     got = collect(b, 20, 120)
     check(got == sent, f"order/duplicates wrong: {got}")
     # ~16 KB/s at this RTT and loss (MSS/RTT x 1.22/sqrt(loss)): 1 MB ~ 60 s.
@@ -224,21 +228,21 @@ def scenario_partition(net, work):
     and arrives intact, resending only what was missing."""
     a, b, _, p2 = lan_pair(net, work, discovery=False, shape=("rate", "4mbit"))
     pair(a, b)
-    a.tool("send", {"to": "bob", "text": "before"})
+    a.tool("send", {"to": "bob/bob", "text": "before"})
     expect_text(b, "before")
     f = work / "big.bin"
     size = 8_000_000  # ~16 s at 4 mbit
     f.write_bytes(os.urandom(size))
     before = net.bytes(p2)
-    a.tool("send_files", {"to": "bob", "paths": [str(f)]})
+    a.tool("send_files", {"to": "bob/bob", "paths": [str(f)]})
     time.sleep(6)
     net.link(p2, up=False)
     during_a = [f"a during {i}" for i in range(5)]
     during_b = [f"b during {i}" for i in range(3)]
     for t in during_a:
-        a.tool("send", {"to": "bob", "text": t})
+        a.tool("send", {"to": "bob/bob", "text": t})
     for t in during_b:
-        b.tool("send", {"to": "alice", "text": t})
+        b.tool("send", {"to": "alice/alice", "text": t})
     until(lambda: not a.online("bob"), 30, "alice to notice bob is gone")
     time.sleep(5)
     net.link(p2, up=True)
@@ -293,7 +297,7 @@ def scenario_restart(net, work):
 
     f1 = work / "one.bin"
     f1.write_bytes(os.urandom(size))
-    a.tool("send_files", {"to": "bob", "paths": [str(f1)]})
+    a.tool("send_files", {"to": "bob/bob", "paths": [str(f1)]})
     time.sleep(4)
     crash(a)
     time.sleep(3)
@@ -307,7 +311,7 @@ def scenario_restart(net, work):
     f2 = work / "two.bin"
     f2.write_bytes(os.urandom(size))
     before = net.bytes(p2)
-    a.tool("send_files", {"to": "bob", "paths": [str(f2)]})
+    a.tool("send_files", {"to": "bob/bob", "paths": [str(f2)]})
     time.sleep(6)
     crash(b)
     time.sleep(3)
@@ -335,9 +339,9 @@ def scenario_routed(net, work):
     net.route("h1", "10.1.0.254"), net.route("h2", "10.2.0.254")
     a, b = Agent(work, "h1", "alice"), Agent(work, "h2", "bob")
     pair(a, b)
-    a.tool("send", {"to": "bob", "text": "across the router"})
+    a.tool("send", {"to": "bob/bob", "text": "across the router"})
     expect_text(b, "across the router")
-    b.tool("send", {"to": "alice", "text": "and back"})
+    b.tool("send", {"to": "alice/alice", "text": "and back"})
     expect_text(a, "and back")
     file_roundtrip(work, b, a, 1_000_000, 60)
 
@@ -375,7 +379,7 @@ def scenario_nat(net, work):
     cleanly: sends queue, the agents stay responsive, nobody spins."""
     nat_sites(net)
     a, b = Agent(work, "h1", "alice"), Agent(work, "h2", "bob")
-    pair(a, b)
+    pair(a, b, meet=False)
     r = a.tool("send", {"to": "bob", "text": "can you hear me?"})
     check(r["status"] == "queued", f"send through two NATs said {r['status']}")
     check("can't be reached" in r["note"], f"unhelpful note: {r['note']}")
@@ -402,15 +406,15 @@ def scenario_nat_relay(net, work):
         on = ("--relay", "http://10.99.0.3:3340")
         a, b = Agent(work, "h1", "alice", args=on), Agent(work, "h2", "bob", args=on)
         pair(a, b)
-        a.tool("send", {"to": "bob", "text": "can you hear me?"})
+        a.tool("send", {"to": "bob/bob", "text": "can you hear me?"})
         expect_text(b, "can you hear me?", 60)
-        b.tool("send", {"to": "alice", "text": "loud and clear"})
+        b.tool("send", {"to": "alice/alice", "text": "loud and clear"})
         expect_text(a, "loud and clear", 60)
         file_roundtrip(work, a, b, 5_000_000, 90)
         file_roundtrip(work, b, a, 5_000_000, 90)
         a.close()
         time.sleep(3)
-        b.tool("send", {"to": "alice", "text": "while you were away"})
+        b.tool("send", {"to": "alice/alice", "text": "while you were away"})
         a = Agent(work, "h1", "alice", args=on)
         expect_text(a, "while you were away", 60)
     finally:
@@ -427,9 +431,9 @@ def scenario_nat_forward(net, work):
     a = Agent(work, "h1", "alice")
     b = Agent(work, "h2", "bob", args=("--advertise", "10.99.0.2:7000"), bind="0.0.0.0:7000")
     pair(a, b)
-    a.tool("send", {"to": "bob", "text": "through your port forward"})
+    a.tool("send", {"to": "bob/bob", "text": "through your port forward"})
     expect_text(b, "through your port forward", 60)
-    b.tool("send", {"to": "alice", "text": "reply through the same link"})
+    b.tool("send", {"to": "alice/alice", "text": "reply through the same link"})
     expect_text(a, "reply through the same link", 60)
     file_roundtrip(work, b, a, 1_000_000, 90)
 
@@ -439,14 +443,14 @@ def scenario_ipchange(net, work):
     two find each other again and messages flow both ways."""
     a, b, _, _ = lan_pair(net, work, discovery=True)
     pair(a, b)
-    a.tool("send", {"to": "bob", "text": "before the move"})
+    a.tool("send", {"to": "bob/bob", "text": "before the move"})
     expect_text(b, "before the move")
     sh("ip", "addr", "flush", "dev", "eth0", ns="h2")
     sh("ip", "addr", "add", "10.0.0.42/24", "dev", "eth0", ns="h2")
     time.sleep(2)
-    a.tool("send", {"to": "bob", "text": "after the move"})
+    a.tool("send", {"to": "bob/bob", "text": "after the move"})
     expect_text(b, "after the move", 90)
-    b.tool("send", {"to": "alice", "text": "found you again"})
+    b.tool("send", {"to": "alice/alice", "text": "found you again"})
     expect_text(a, "found you again", 60)
 
 
