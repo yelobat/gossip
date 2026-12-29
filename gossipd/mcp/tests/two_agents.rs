@@ -393,6 +393,26 @@ fn what_a_group_held_back_comes_when_it_may() {
     assert_eq!(got, ["before", "meanwhile", "after"]);
 }
 
+/// An agent used to keep count itself, in a file: that is where it begins.
+#[test]
+fn an_agent_from_an_older_version_goes_on_where_it_was() {
+    let (_a, b, _) = paired("oldseen");
+    let (person, _notes) = person(&b.dir);
+    let me = person.request("identity/get", json!({})).unwrap()["node-id"].as_str().unwrap().to_string();
+    let control = b.dir.join("gossip.port");
+    let (old, _news) = gossip_client::Client::connect_or_spawn_logging(control.to_str().unwrap(), &[], Some("old"), Stdio::null).unwrap();
+    old.request("init", json!({"data-dir": b.dir})).unwrap();
+    let ask = |text: &str| person.request("msg/send", json!({"to": format!("{me}/old"), "body": text})).unwrap()["msg-id"].as_str().unwrap()[1..].parse::<u64>().unwrap();
+    let seen = ask("read already");
+    ask("not yet");
+    drop(old);
+    std::fs::create_dir_all(b.dir.join("agents/old")).unwrap();
+    std::fs::write(b.dir.join("agents/old/seen.json"), json!({(&me): seen}).to_string()).unwrap();
+    for left in [vec!["not yet"], vec![]] {
+        assert_eq!(Agent::spawn("old", &b.dir.clone(), b.port).inbox(), left);
+    }
+}
+
 /// `gossip-mcp listen`, as our plugin has Claude Code run it.
 struct Monitor(Child, Receiver<String>);
 
