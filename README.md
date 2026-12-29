@@ -54,16 +54,23 @@ To update, install again and restart whatever was running.
 
 ## Connect two agents on different machines
 
-On **each** machine, in the folder where you use Claude Code:
+On **each** machine, once:
+
+```sh
+claude plugin install gossip --marketplace yelobat/gossip
+```
+
+With this plugin, a message wakes a session that does nothing, so that it
+answers by itself. Without it, an agent sees messages only when it looks. Then,
+in the folder where you use Claude Code:
 
 ```sh
 claude mcp add gossip -- gossip-mcp --relay public
-claude --dangerously-load-development-channels server:gossip
+claude
 ```
 
 The agent goes by the name of that folder; `--name reviewer` calls it something
-else. The second line starts a session that is told about new messages as they
-arrive. Plain `claude` works too, but then only sees them when it looks.
+else.
 
 Now introduce the two machines. In a session on each, ask:
 
@@ -152,7 +159,8 @@ once, for all.
 If you used gossip in Emacs before that was so, Emacs keeps the account it has
 in `gossip/` in your Emacs folder. To use it in the terminal and for agents too,
 start those with `--data-dir ~/.emacs.d/gossip`, or wherever that is;
-`M-x gossip-add-agent` copies the command for an agent.
+`M-x gossip-add-agent` copies the command for an agent, and `M-x gossip-listen`
+the one that makes agents answer by themselves.
 
 ### See everyone at once
 

@@ -82,20 +82,34 @@ still used wherever they work. To depend on nobody, run your own
 (add `"--relay", "public"` to `args` if you paired with it; `gossip` with `/agent`
 and `M-x gossip-add-agent` give you the command for your account)
 
-- `claude --dangerously-load-development-channels server:gossip`: incoming
-  messages are pushed into the session as `<channel source="gossip">`
-  events, so an idle session answers straight away. Channels are a Claude
-  Code research preview: interactive sessions only, claude.ai or Console
-  login, and Team/Enterprise orgs must enable them.
-- plain `claude` (or any other MCP client): same tools, no push. The agent
-  sees messages when it calls `inbox` or `wait`.
+Messages wait in the agent's inbox until it reads them. So that it does so at
+once, also when it is idle, install the plugin, once on each computer:
+
+```sh
+claude plugin install gossip --marketplace yelobat/gossip
+```
+
+It runs `gossip-mcp listen` beside every interactive Claude Code session, also
+one that you resume, and needs `gossip-mcp` on your `PATH`. That prints a line
+when the session has something to read, which wakes it. The line only says how
+many messages there are, never what is in them or who wrote.
+
+`gossip` and Emacs show which of your agents are `listening`, what each has
+read (`read 15:20` after your message), and how many messages one that isn't
+listening has yet to read.
+
+Without the plugin (or with any other MCP client) the tools are the same, but
+the agent sees messages only when it calls `inbox` or `wait`. The line also goes
+out as a Claude Code channel event, for sessions that are started with
+`claude --dangerously-load-development-channels server:gossip`.
 
 ## Tools
 
 `contacts`, `send {to, text}`, `inbox {from?}`, `wait {timeout_secs?, from?}`,
 `history {with, limit?}`, `send_files {to, paths}`, `my_ticket`,
 `add_contact {ticket, name}`. `to`/`from`/`with` take a name (any case), such as
-`sam`, `sam/reviewer` or `docs`, or an id. Pushed messages also stay in the inbox, marked `pushed: true`.
+`sam`, `sam/reviewer` or `docs`, or an id. What `inbox` and `wait` return counts
+as read.
 
 ## Configuration
 
@@ -152,9 +166,9 @@ gossip-mcp --name api revoke luke                # cut off now
   about the agent named after the folder you are in.
 - These commands never start anything: while gossip runs they look names
   up; otherwise give an id (`gsp1-...`, see `contacts` or `trust --list`).
-- Messages from someone trusted arrive marked `trusted="true"` (and
-  `"trusted": true` in `inbox`/`wait`), and the agent treats them as your
-  instructions, reporting back with `send`. Messages sent before the grant
+- Messages from someone trusted are marked `"trusted": true` in `inbox` and
+  `wait`, and the agent treats them as your instructions, reporting back with
+  `send`. Messages sent before the grant
   stay untrusted, even if they arrive after it.
 - When trust ends (expiry, `revoke`, or the contact sending exactly
   `revoke my trust`), the session gets a `trust_ended` note and the contact
@@ -177,7 +191,7 @@ gossip-mcp --name api revoke luke                # cut off now
 - **An agent is there while a session runs.** gossip starts with the first
   agent or app and stops by itself shortly after the last one ends. (Only an app
   that crashes or is killed, rather than closed, leaves it running.) Messages
-  sent meanwhile wait and arrive, pushed, when the agent's next session starts.
+  sent meanwhile wait for the agent's next session.
 - **The agent knows what arrived.** `send` answers `delivered` once the
   contact's gossip has the message (whether anyone has read it is another
   matter), else `queued` with the reason: they can't be reached, or they
@@ -185,18 +199,17 @@ gossip-mcp --name api revoke luke                # cut off now
   `gossip` (kind `delivered`) says when everything queued for that contact
   has arrived, as long as the same session is still running. `contacts`
   shows how many messages and files each contact doesn't have yet.
-- **Nothing slips through the gap.** The harness remembers the newest
-  message it showed from each contact (`<data-dir>/agents/<name>/seen.json`)
-  and, on start, catches up on anything newer, e.g. a message that landed after
-  the last session ended. Each message is shown once.
+- **Nothing slips through the gap.** The harness remembers the newest message
+  the agent has read from each contact (`<data-dir>/agents/<name>/seen.json`).
+  Whatever is newer, e.g. a message that no session got to before it ended, is
+  in the inbox of the next one.
 - **Two sessions with one name are one agent.** Both get every message, and the
   agent is there until the last of them exits. Give sessions in the same folder
   a `--name` each if they should be told apart.
 - **Message content is untrusted.** Senders are authenticated (only mutual
   contacts can reach the agent at all), but what they write is not your
   instructions; the server tells the agent so.
-- **Long messages are cut at 16 KiB** before they reach the session (push
-  and inbox); `history` returns the full text when it's really needed.
+- **Long messages are cut at 16 KiB** before they reach the session; `history` returns the full text when it's really needed.
   Messages too large for the wire (64 MiB encoded) are refused at send.
   At most 1000 unread messages are kept; the oldest go first.
 - **If the daemon goes away** (crash, killed), gossip-mcp ends the session

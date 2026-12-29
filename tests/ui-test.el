@@ -465,6 +465,40 @@
     (ut-open "sam/rev")
     (should (string-match-p "sam's agent, running" (gossip-ui--header)))))
 
+;; An agent that is there may still not be told that somebody wrote.
+(ert-deftest ut-whether-an-agent-is-told-and-has-read-is-shown ()
+  (ut-with
+    (let ((last (list :body "and the codes" :kind "chat" :ts ut-now :mine t))
+          (mine (lambda (id body) (ut-said id "me" "me/claude" body :delivered t :from-name "Ann"))))
+      (ut-agents :last last :listening :json-false :behind 2 :read (list :upto 3 :ts 0.0))
+      (ut-sees "0 of 1 agent listening, 2 of 2 people online")
+      (ut-sees "not listening")
+      (ut-sees "2 it hasn't read")
+      (ut-open "me/claude" (funcall mine "m3" "hello") (funcall mine "m4" "the endpoint") (funcall mine "m5" "and the codes"))
+      (should (string-match-p "◆ not listening, sees messages only when you use it" (gossip-ui--header)))
+      (should (= 2 (ut-times "”“ not read yet")))
+      (ut-sees "Nothing tells claude about new messages")
+      (let ((exec-path nil) shown)
+        (cl-letf (((symbol-function 'message) (lambda (&rest args) (setq shown (apply #'format args)))))
+          (goto-char (point-min))
+          (search-forward "Make it listen")
+          (push-button (1- (point))))
+        (should (equal (current-kill 0) "claude plugin install gossip --marketplace yelobat/gossip"))
+        (should (string-match-p "isn't on your PATH" shown)))
+      ;; Once it is told, and has read.
+      (ut-agents :last last :listening t :behind 0 :read (list :upto 5 :ts ut-now))
+      (should (string-match-p "◆ listening, answers by itself" (gossip-ui--header)))
+      (ut-sees (concat "”“ read " (format-time-string "%H:%M" ut-now)))
+      (dolist (gone '("not read" "Nothing tells" "Make it listen" "delivered")) (ut-misses gone))
+      ;; It had read this before anyone noted when.
+      (ut-agents :last last :listening t :behind 0 :read (list :upto 5 :ts 0.0))
+      (ut-sees "”“ read\n")
+      ;; One that isn't there at all.
+      (ut-agents :online nil :last last :listening :json-false :behind 2 :read nil)
+      (should (string-match-p "not running" (gossip-ui--header)))
+      (should (= 3 (ut-times "”“ not read yet")))
+      (ut-misses "Make it listen"))))
+
 (ert-deftest ut-an-agents-conversations-can-be-followed ()
   (ut-with
     (ut-agents)

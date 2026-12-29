@@ -337,7 +337,19 @@ folder, and what it says to others and hears is listed here as conversations."
                           (unless (equal dir (gossip--common-directory))
                             (concat " --data-dir " (shell-quote-argument dir))))))
     (kill-new command)
-    (message "gossip: copied.  Run this in the folder where the agent works:\n%s" command)))
+    (message "gossip: copied.  Run this in the folder where the agent works:\n%s\nM-x gossip-listen has what makes agents answer by themselves." command)))
+
+;;;###autoload
+(defun gossip-listen ()
+  "Copy the command after which messages wake agents that do nothing.
+Run it once on this computer.  It is for every Claude Code session here
+that uses gossip; one that runs has to be started again."
+  (interactive)
+  (let ((command "claude plugin install gossip --marketplace yelobat/gossip"))
+    (kill-new command)
+    (message "gossip: copied.  Run this once on this computer, then start the session again:\n%s%s" command
+             (if (executable-find "gossip-mcp") ""
+               "\nIt runs gossip-mcp, which isn't on your PATH: add the folder it is in first."))))
 
 (defun gossip--warning (reply)
   "The warning in REPLY on a line of its own, or an empty string."
@@ -802,6 +814,7 @@ agent of yours that isn't running can be forgotten too, until it runs again."
   [["Contacts"
     ("a" "add from ticket" gossip-add-contact)
     ("A" "add an agent" gossip-add-agent)
+    ("m" "make agents answer by themselves" gossip-listen)
     ("x" "remove" gossip-remove-contact)
     ("l" "list with presence" gossip-list-contacts)
     ("F" "browse files exchanged" gossip-files)

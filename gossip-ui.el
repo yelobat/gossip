@@ -256,11 +256,25 @@ Two agents of ours are named in order."
               ((equal with gossip--node-id) "waiting for you")
               (t (format "waiting for %s" (gossip-ui--line (or (plist-get (gossip-ui--person with) :name) "somebody")))))))))
 
+(defun gossip-ui--listening (person)
+  "Whether the agent PERSON of ours, who runs, is told of new messages.
+This is `yes', `no', or nil if there is no knowing."
+  (when (and (gossip-ui--own-p person) (gossip-ui--true (plist-get person :online)))
+    (pcase (plist-get person :listening) ('nil nil) (:json-false 'no) (_ 'yes))))
+
+(defun gossip-ui--missed (person)
+  "How many messages wait for the agent PERSON with nothing to tell it, or nil."
+  (let ((behind (plist-get person :behind)))
+    (and (numberp behind) (> behind 0) (not (eq (gossip-ui--listening person) 'yes)) behind)))
+
 (defun gossip-ui--how (person)
   "How PERSON can be reached, in words."
   (let ((online (gossip-ui--true (plist-get person :online))) (last (plist-get person :last)))
     (cond ((gossip-ui--true (plist-get person :turned-away)) "hasn't added you back")
           ((gossip-ui--waiting person))
+          ((cdr (assq (gossip-ui--listening person)
+                      '((yes . "listening, answers by itself")
+                        (no . "not listening, sees messages only when you use it")))))
           ((gossip-ui--own-p person)
            (let ((since (plist-get person :since)) (seen (plist-get person :seen)))
              (cond ((and online (numberp since)) (format "running since %s" (gossip-ui--when since)))
@@ -709,10 +723,13 @@ It is looked up each time, as drawing again would take an overlay with it."
          (agents (seq-filter #'gossip-ui--own-p gossip-ui--people))
          (people (seq-filter #'gossip-ui--human-p gossip-ui--people))
          (running (funcall online agents))
+         (told (delq nil (mapcar #'gossip-ui--listening agents)))
          (status (if (and gossip-ui--people (gossip--live-p))
                      (gossip-ui--dim
                       (concat (when agents
-                                (format "%d agent%s running, " running (if (= running 1) "" "s")))
+                                (concat (when told (format "%d of " (seq-count (lambda (l) (eq l 'yes)) told)))
+                                        (format "%d agent%s %s, " running (if (= running 1) "" "s")
+                                                (if told "listening" "running"))))
                               (format "%d of %d %sonline" (funcall online people) (length people)
                                       (if agents "people " ""))))
                    ""))
@@ -757,8 +774,10 @@ It is looked up each time, as drawing again would take an overlay with it."
       (insert "  " (propertize (format " %d " unread) 'face 'gossip-badge-face)))
     (when (and last (not (string-empty-p about)))
       (insert "  " (gossip-ui--dim (funcall cut about (- room (current-column) 4)))))
-    (when last
-      (insert (gossip-ui--right (gossip-ui--dim (gossip-ui--when (gossip-ui--ts last))))))
+    (pcase (gossip-ui--listening person)
+      ('yes (insert (gossip-ui--right (propertize "listening" 'face 'gossip-online-face))))
+      ('no (insert (gossip-ui--right (propertize "not listening" 'face 'gossip-warn-face))))
+      (_ (when last (insert (gossip-ui--right (gossip-ui--dim (gossip-ui--when (gossip-ui--ts last))))))))
     (insert "\n  " (cadr icon) "   "
             (cond
              ((gossip-ui--true (plist-get person :turned-away))
@@ -766,6 +785,8 @@ It is looked up each time, as drawing again would take an overlay with it."
              ((and (> undelivered 0) (= unread 0))
               (propertize (format "%d not delivered yet" undelivered) 'face 'gossip-warn-face))
              ((and agent (gossip-ui--waiting person)))
+             ((and (= unread 0) (gossip-ui--missed person))
+              (propertize (format "%d it hasn't read" (gossip-ui--missed person)) 'face 'gossip-warn-face))
              (last
               (let ((before (if (gossip-ui--true (plist-get last :mine)) (gossip-ui--dim "You: ") "")))
                 (concat before
@@ -991,6 +1012,7 @@ Anything else gives them back the colour they had by themselves."
     (define-key map (kbd "S-<return>") #'newline)
     (define-key map (kbd "TAB") #'gossip-talks-turn)
     (define-key map (kbd "C-c C-t") #'gossip-trust)
+    (define-key map (kbd "C-c C-n") #'gossip-listen)
     (define-key map (kbd "C-c C-w") #'gossip-copy-code)
     (define-key map (kbd "C-c C-a") #'gossip-save-offer)
     (define-key map (kbd "C-c C-o") #'gossip-save-offer-elsewhere)
@@ -1177,6 +1199,13 @@ One that is still being loaded is left alone unless EVEN-NEW."
       (setq before msg)
       ;; A line about trust says no day, so that has yet to be said.
       (unless (equal (plist-get msg :kind) "note") (setq day msg)))
+    (when-let* ((person (and (not talk) (gossip-ui--person gossip--chat-peer-id)))
+                ((eq (gossip-ui--listening person) 'no))
+                ((gossip-ui--missed person)))
+      (insert "\n  " (propertize (format "Nothing tells %s about new messages." (gossip-ui--name person)) 'face 'gossip-warn-face)
+              "\n  It sees them the next time you use that session.\n  ")
+      (gossip-ui--button "Make it listen" #'gossip-listen "Copy the command for that")
+      (insert "\n"))
     (when-let* ((offer (gossip-ui--offer)))
       (insert "\n")
       (gossip-ui--draw-offer offer "  " nil))
@@ -1303,6 +1332,11 @@ One mark: on its way.  Both: they have it."
          (held (and (gossip-ui--true (plist-get person :outdated))
                     (or (gossip-ui--agent-of to) (gossip-ui--agent-of (gossip-ui--from msg)))))
          (online (and (not held) (gossip-ui--true (plist-get them :online))))
+         ;; An agent of ours says how far it has read; nobody else does.
+         (agent (and (equal (gossip-ui--from msg) gossip--node-id) (gossip-ui--own-p them) (plist-get them :behind) them))
+         (read (plist-get agent :read))
+         (seen (and read (>= (plist-get read :upto)
+                             (string-to-number (string-remove-prefix "m" (format "%s" (plist-get msg :id)))))))
          (failed (plist-get msg :failed)))
     (insert "  ")
     (if (stringp failed)
@@ -1310,11 +1344,17 @@ One mark: on its way.  Both: they have it."
       (insert (propertize "”" 'face 'bold 'gossip-turn (and (not there) online))
               (propertize "“" 'face (if there 'gossip-accent-face 'gossip-dim-face)
                           'gossip-turn (and (not there) online)))
-      (when newest
-        (insert (gossip-ui--dim (cond (there " delivered")
-                                      (held (format " waits until %s updates gossip" (gossip-ui--name person)))
-                                      (online " sending")
-                                      (t (format " waiting for %s" (gossip-ui--line (or (plist-get them :name) gossip--chat-peer-name)))))))))))
+      (when (or newest (and agent (not seen)))
+        (insert (propertize
+                 (cond (seen (if (> (plist-get read :ts) 0) (format-time-string " read %H:%M" (plist-get read :ts)) " read"))
+                       (agent " not read yet")
+                       (there " delivered")
+                       (held (format " waits until %s updates gossip" (gossip-ui--name person)))
+                       (online " sending")
+                       (t (format " waiting for %s" (gossip-ui--line (or (plist-get them :name) gossip--chat-peer-name)))))
+                 'face (if (and agent (not seen) (not (eq (gossip-ui--listening agent) 'yes)))
+                           'gossip-warn-face
+                         'gossip-dim-face)))))))
 
 (defun gossip-ui--keep-turning ()
   "Let the marks of messages on their way take turns, while there are any."
