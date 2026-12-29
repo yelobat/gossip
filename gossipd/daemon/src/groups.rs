@@ -25,7 +25,7 @@ pub struct Group {
 }
 
 /// What a person typed as a name, on one line.
-fn words(v: &Value) -> Result<String, String> {
+pub fn words(v: &Value) -> Result<String, String> {
     let name = v.as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
     if name.chars().count() > LONGEST_NAME || name.chars().any(char::is_control) {
         return Err(format!("use at most {LONGEST_NAME} letters"));
@@ -33,7 +33,7 @@ fn words(v: &Value) -> Result<String, String> {
     Ok(name)
 }
 
-fn known(store: &Store, me: &str, address: &str) -> bool {
+pub fn known(store: &Store, me: &str, address: &str) -> bool {
     let (account, agent) = split(address);
     if account == me { store.has_agent(agent) } else { store.contact(account).is_some() }
 }
@@ -106,7 +106,7 @@ pub fn set(store: &Store, me: &str, params: &Value) -> Result<Vec<Group>, String
 }
 
 /// Each theme has its own shade of these.
-const COLOURS: [&str; 6] = ["blue", "pink", "teal", "amber", "green", "violet"];
+pub const COLOURS: [&str; 6] = ["blue", "pink", "teal", "amber", "green", "violet"];
 
 /// Empty: their own name, and whatever colour they get.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

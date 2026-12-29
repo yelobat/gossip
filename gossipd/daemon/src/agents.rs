@@ -402,6 +402,15 @@ pub fn message(shared: &Shared, store: &Store, e: &LogEntry) -> Value {
     msg
 }
 
+/// The message with a file that has this `key`, as in `message`. Also when it
+/// is with someone who has been removed since.
+pub fn file(shared: &Shared, store: &Store, key: &str) -> Option<LogEntry> {
+    let (from, rest) = key.split_once('>')?;
+    let (to, seq) = rest.rsplit_once(':')?;
+    let account = |id| Some(overheard(shared, "", id)?.peer);
+    store.entry(&account(from)?, &account(to)?, seq.parse().ok()?).filter(|e| e.kind == "file")
+}
+
 /// Whom the client that is `me` ("" for the person) may see at `address`, and
 /// how: the messages, the contact (none for our own account).
 pub fn view<'a>(shared: &Shared, store: &Store, me: &'a str, address: &'a str) -> Option<(View<'a>, Option<Contact>)> {

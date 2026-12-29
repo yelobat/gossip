@@ -3,6 +3,7 @@ mod blob;
 mod docs;
 mod groups;
 mod keys;
+mod labels;
 mod listen;
 mod net;
 mod pack;

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::agents::{self, address, split};
 use crate::groups;
+use crate::labels;
 use crate::keys::Keys;
 use crate::net;
 use crate::peer::ensure_peer;
@@ -238,6 +239,17 @@ impl Daemon {
                 for c in contacts.iter().filter(|c| shared.is_connected(&c.id)) {
                     ensure_peer(shared, &c.id).send(PeerCmd::Push).ok();
                 }
+                Ok(json!(all))
+            }
+            "label/list" => Ok(json!(labels::all(&self.session()?.shared.store.lock().unwrap()))),
+            "label/set" => {
+                let shared = &self.session()?.shared;
+                let all = {
+                    let store = shared.store.lock().unwrap();
+                    let known = |id: &str| groups::known(&store, &shared.my_id, id) || agents::file(shared, &store, id).is_some();
+                    labels::set(&store, known, &params).map_err(|e| (-32602, e))?
+                };
+                self.notifier.notify("label/changed", json!(all));
                 Ok(json!(all))
             }
             "look/set" => {
