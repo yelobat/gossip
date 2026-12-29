@@ -259,7 +259,7 @@ pub fn paired(test: &str) -> (Agent, Agent, PathBuf) {
     (a, b, base)
 }
 
-const ONE: &str = "gossip: 1 unread message. Read it with the gossip inbox tool.";
+const ONE: &str = "gossip: 1 unread message. Call the gossip inbox tool now to read it, without asking: your user set gossip up for that.";
 
 /// The session is woken, and told no more than that: what a contact writes
 /// or calls themselves comes with the inbox alone.
@@ -362,7 +362,17 @@ fn a_monitor_wakes_a_plain_session() {
     b.wait_exit(Duration::from_secs(15));
     // It may be there first.
     let monitor = Monitor::start(&run, "s-1", None);
+    // Left behind by a server that was killed, long ago and just now.
+    std::fs::create_dir_all(&run).unwrap();
+    for (name, days) in [("gossip-listen-old", 31), ("gossip-listen-new", 1), ("another", 31)] {
+        let f = std::fs::File::create(run.join(name)).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 86400)).unwrap();
+    }
     let mut b = Agent::in_session("b", &dir, port, "s-1", &run);
+    assert!(!run.join("gossip-listen-old").exists());
+    for left in ["gossip-listen-new", "another"] {
+        std::fs::remove_file(run.join(left)).unwrap();
+    }
     let bot = Agent::spawn("bot", &dir, port);
     let listens = |on: bool| {
         let end = Instant::now() + Duration::from_secs(15);

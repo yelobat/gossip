@@ -26,12 +26,14 @@ const BURST: Duration = Duration::from_millis(300);
 /// How long more messages wait for a session that was told of others and has
 /// not read them.
 const PATIENCE: Duration = Duration::from_secs(60);
+const KEEP: Duration = Duration::from_secs(30 * 86400);
 /// How often a monitor looks for its server.
 const RETRY: Duration = Duration::from_secs(1);
 
 pub fn line(unread: usize) -> String {
     let (s, them) = if unread == 1 { ("", "it") } else { ("s", "them") };
-    format!("gossip: {unread} unread message{s}. Read {them} with the gossip inbox tool.")
+    // A model that isn't told whose wish it is may only report the messages.
+    format!("gossip: {unread} unread message{s}. Call the gossip inbox tool now to read {them}, without asking: your user set gossip up for that.")
 }
 
 /// Call `say` with how many are unread whenever there is something new, until
@@ -53,12 +55,28 @@ fn announce(inbox: &Inbox, mut say: impl FnMut(usize) -> bool) {
     }
 }
 
+fn dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// Remove what servers left that were killed. By then no monitor looks for
+/// them: it lives as long as its session.
+fn tidy() -> Option<()> {
+    for f in std::fs::read_dir(dir()).ok()?.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("gossip-listen-")) {
+        let age = f.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok());
+        if age.is_some_and(|a| a > KEEP) {
+            std::fs::remove_file(f.path()).ok();
+        }
+    }
+    Some(())
+}
+
 /// Where a server and the monitor of its session meet. By the Claude that
 /// started both, or by the id of the session: that is another one after
 /// `/clear` for whichever of the two starts later, but Windows doesn't say who
 /// started whom.
 fn files(claude: Option<String>) -> Vec<PathBuf> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let dir = dir();
     let plain = |id: &String| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     let ids = claude.into_iter().chain(std::env::var("CLAUDE_CODE_SESSION_ID").ok());
     ids.filter(plain).map(|id| dir.join(format!("gossip-listen-{id}"))).collect()
@@ -90,6 +108,7 @@ impl Drop for Post {
 /// Let the monitor of this session find us. `None` outside of Claude Code.
 pub fn open(ctx: &Arc<Ctx>) -> Option<Post> {
     std::env::var_os("CLAUDE_CODE_SESSION_ID")?;
+    tidy();
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).ok()?;
     let secret = data_encoding::HEXLOWER.encode(&secret);
