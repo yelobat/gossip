@@ -61,8 +61,9 @@ claude plugin install gossip --marketplace yelobat/gossip
 ```
 
 With this plugin, a message wakes a session that does nothing, so that it
-answers by itself. Without it, an agent sees messages only when it looks. Then,
-in the folder where you use Claude Code:
+answers by itself. Without it, an agent sees messages only when it looks. It
+also shows [all your sessions](#claude-code-sessions) in gossip. Then, in the
+folder where you use Claude Code:
 
 ```sh
 claude mcp add gossip -- gossip-mcp --relay public
@@ -111,6 +112,10 @@ page, with a line for each person, agent, file and message:
 ▾ Needs you (2)
   mira            offers a file   totals.csv, 5.1 kB, for claude           14:03
   docs            1 new           Is the rounding final?                   14:07
+
+▾ Sessions (2)
+  physics         ~/engine/physics      working  Bash: Run the tests       14:07
+  site            ~/site                idle     The links work again.     13:58
 
 ▾ invoices (2)  its agents talk only to each other and to you
   claude          agent   listening            to sam/rev: Now it agrees.  14:06
@@ -191,6 +196,20 @@ in `gossip/` in your Emacs folder. To use it in the terminal and for agents too,
 start those with `--data-dir ~/.emacs.d/gossip`, or wherever that is;
 `M-x gossip-add-agent` copies the command for an agent, and `M-x gossip-listen`
 the one that makes agents answer by themselves.
+
+### Claude Code sessions
+
+With the plugin, every Claude Code session on your computer is on the page while
+it runs, whether it uses gossip or not: its name (`/rename` in the session
+changes it), its folder, and what it does now. One that waits for an answer from
+you is also under *Needs you*.
+
+Tab shows the last few lines, and Enter the whole session, as it is written. In
+there, Tab shows and hides what its tools were given and what came out.
+
+So far you can only look: write to a session, and answer it, in the terminal it
+runs in. Sessions that were open before you installed the plugin show up once you
+restart them.
 
 ### Groups
 

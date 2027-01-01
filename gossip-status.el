@@ -350,6 +350,13 @@ KIND is `label', `group', `person' or `words'.")
         ((< width 1) "")
         (t (truncate-string-to-width s width nil nil "…"))))
 
+(defun gossip-status--clip-start (s width)
+  "S, or as much of its end as fits in WIDTH columns.
+Folders are told apart by their end."
+  (if (<= (string-width s) width) s
+    (while (>= (string-width s) width) (setq s (substring s 1)))
+    (concat "…" s)))
+
 (defun gossip-status--cells (x parts)
   "Put PARTS beside each other, from the column X on.
 Each is one of
@@ -520,7 +527,8 @@ Return whether it is open."
                               `(last ,(gossip-ui--when (gossip-ui--ts s)) gossip-dim-face)
                               `(col ,(gossip-status--names-width) ,(gossip-ui--line (plist-get s :name)) nil)
                               (when (>= gossip-status--width 80)
-                                `(col ,(if (>= gossip-status--width 100) 29 21) ,(gossip-status--works-in s) gossip-dim-face))
+                                (let ((wide (if (>= gossip-status--width 100) 29 21)))
+                                  `(col ,wide ,(gossip-status--clip-start (gossip-status--works-in s) (- wide 2)) gossip-dim-face)))
                               `(col 9 ,state ,(cond ((plist-get s :ask) 'gossip-accent-face) ((equal state "idle") 'gossip-dim-face)))
                               `(run ,(gossip-ui--line (plist-get s :last)) gossip-dim-face))
           (when open (gossip-status--session s)))))))
@@ -873,7 +881,9 @@ Return whether it is open."
   (append (list (cons (point) #'goto-char))
           (when (mark t) (list (cons (mark t) (lambda (pos) (set-marker (mark-marker) pos)))))
           (mapcan (lambda (w)
-                    (list (cons (window-start w) (lambda (pos) (set-window-start w pos t)))
+                    ;; Who sees the top goes on seeing it.
+                    (list (cons (window-start w) (if (= (window-start w) (point-min)) (lambda (_) (set-window-start w (point-min) t))
+                                                   (lambda (pos) (set-window-start w pos t))))
                           (cons (window-point w) (lambda (pos) (set-window-point w pos)))))
                   (get-buffer-window-list nil nil t))
           ;; Windows that come back here later go by these.

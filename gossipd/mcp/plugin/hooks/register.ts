@@ -8,18 +8,26 @@ import type { EngineInterface, Register } from 'claude-code'
 const MOST = 20_000
 const cut = (_: string, v: unknown) => (typeof v === 'string' && v.length > MOST ? v.slice(0, MOST) : v)
 
-let helper: Parameters<EngineInterface['process']['send']>[0]['token'] | undefined
+// Not there yet, or not any more.
+let helper: Parameters<EngineInterface['process']['send']>[0]['token'] | undefined | null
 let before: string[] = []
 let text = ''
 
 // Nobody waits for this: a session goes on whatever becomes of its helper.
 function tell($: EngineInterface, event: object) {
+  if (helper === null) return
   const line = JSON.stringify(event, cut) + '\n'
   if (helper === undefined) {
     if (before.length < 1000) before.push(line)
     return
   }
   $.process.send({ token: helper, text: line }).catch(() => {})
+}
+
+// What was said before we listened; `fresh` when it is another conversation now.
+async function past($: EngineInterface, fresh: boolean) {
+  const rows = await $.session.messages({ last: 300 })
+  if (!('deny' in rows) && (fresh || rows.length)) tell($, { is: 'past', fresh, rows })
 }
 
 // What is written comes in many small pieces.
@@ -47,26 +55,30 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    void start($, account).catch(() => {})
-    void $.session
-      .messages({ last: 300 })
-      .then(rows => {
-        if (!('deny' in rows) && rows.length) tell($, { is: 'past', rows })
-      })
+    void start($, account)
       .catch(() => {})
+      .finally(() => {
+        helper = null
+        before = []
+      })
+    void past($, false).catch(() => {})
     $.clock.every(150, () => write($))
     return started
   })
 
-  on('session.end', async ($, e, next) => {
-    const ended = await next(e)
-    if (e.reason === 'clear') tell($, { is: 'session', fresh: true })
-    return ended
+  on('classic.SessionStart', ($, e, next) => {
+    // Another conversation may have no name.
+    const other = e.source === 'clear' || e.source === 'resume'
+    if (other || e.session_title) tell($, { is: 'session', name: e.session_title ?? '' })
+    return next(e)
   })
 
-  on('classic.SessionStart', ($, e, next) => {
-    if (e.session_title) tell($, { is: 'session', name: e.session_title })
-    return next(e)
+  // /clear, /resume, /branch and /rewind: it is there once `next` is done.
+  on('session.load', async ($, e, next) => {
+    const loaded = await next(e)
+    write($)
+    await past($, true).catch(() => {})
+    return loaded
   })
 
   on('classic.UserPromptSubmit', ($, e, next) => {

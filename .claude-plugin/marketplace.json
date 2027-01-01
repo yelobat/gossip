@@ -5,7 +5,7 @@
     {
       "name": "gossip",
       "source": "./gossipd/mcp/plugin",
-      "description": "Wakes a Claude Code session when it has gossip messages to read"
+      "description": "Shows your Claude Code sessions in gossip, and wakes one when it has messages to read"
     }
   ]
 }

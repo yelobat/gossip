@@ -22,7 +22,7 @@ Network   2 online: 1 direct, 1 through a relay
     14:07   Bash              Run the tests
             physics           Two of them
     Enter shows the session
-  site                  /srv/docs                    asks     Bash: Remove the old build                          14:06
+  site                  …ustomers/harbour/docs/site  asks     Bash: Remove the old build                          14:06
 
 ▾ invoices (3)  its agents talk only to each other and to you
   claude                agent   listening            to sam/rev: It added the footer twice. Now it agrees.        14:06

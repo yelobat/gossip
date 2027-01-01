@@ -259,7 +259,8 @@ impl<'a> Page<'a> {
             let ink = if s.state == "idle" { Ink::Dim } else { Ink::Text };
             let mut row = self.row(2).last(&when(s.ts, app.clock), Ink::Dim).col(self.name(), &s.name, Ink::Text);
             if self.width >= 80 {
-                row = row.col(if self.width >= 100 { 29 } else { 21 }, &text::tilde(&s.folder), Ink::Dim);
+                let wide = if self.width >= 100 { 29 } else { 21 };
+                row = row.col(wide, &text::clip_start(&text::tilde(&s.folder), wide as usize - 2), Ink::Dim);
             }
             let row = row.col(9, &s.state, if s.ask.is_some() { Ink::Needs } else { ink }).run(&s.last, Ink::Dim);
             self.put(&id, On::Session(s.id.clone()), Some(open), row);

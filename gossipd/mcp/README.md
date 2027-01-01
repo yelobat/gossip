@@ -95,6 +95,15 @@ when the session has something to read, which wakes it, and once more if
 something is still unread a minute later. The line only says how many messages
 there are, never what is in them or who wrote.
 
+It also runs `gossip-mcp session`, which shows the session in `gossip` and Emacs,
+live, with or without an agent in it. What it shows goes to your own gossip on
+this computer and is never sent to contacts or shown to agents. gossip keeps it
+only while the session runs and doesn't save it. Without gossip running, nothing
+happens, and the session itself never waits for any of it.
+
+If your account isn't in the usual place, such as one that gossip keeps in your
+Emacs folder, tell the plugin where: *Account folder* in its settings (`/plugin`).
+
 `gossip` and Emacs show which of your agents are `listening`, what each has
 read (`read 15:20` after your message), and how many messages it hasn't.
 

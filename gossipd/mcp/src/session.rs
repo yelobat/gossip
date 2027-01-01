@@ -78,6 +78,8 @@ pub fn run(cfg: &Config) {
     let folder = env("CLAUDE_PROJECT_DIR").unwrap_or_else(|| std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
     session.about.insert("folder".into(), json!(folder));
     session.about.insert("state".into(), json!("idle"));
+    // When it was begun or resumed: what was said before has no time.
+    session.about.insert("ts".into(), json!(now()));
     let mut login = format!("session:{id}");
     if let Some(pid) = env("CLAUDE_PID").and_then(|p| p.parse::<u64>().ok()) {
         session.about.insert("claude".into(), json!(pid));

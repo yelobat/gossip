@@ -124,6 +124,14 @@
       ;; Somebody removed leaves the cursor on who comes next, or before.
       (gossip-ui--set-people (vconcat (seq-remove (lambda (p) (equal (plist-get p :id) "gsp1-sam")) list)))
       (should (string-match-p "mira person" (st-words))))
+    ;; A window that shows the top still does when there is more at the top.
+    (set-window-start nil (point-min))
+    (let ((gossip-status--me "")) (gossip-status--draw))
+    (setq gossip-status--only '(words . "sam"))
+    (gossip-status--draw)
+    (should (= (window-start) (point-min)))
+    (setq gossip-status--only nil)
+    (gossip-status--draw)
     ;; A window that shows another part than the first stays on it.
     (st-to "Transfers")
     (set-window-start nil (line-beginning-position))

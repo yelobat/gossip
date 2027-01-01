@@ -1,3 +1,4 @@
 *.elc
 /gossipd/target/
 __pycache__/
+/gossipd/mcp/plugin/tsconfig.json

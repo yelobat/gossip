@@ -69,6 +69,20 @@ pub fn clip(s: &str, max: usize) -> String {
     out
 }
 
+/// The same, but it is the start that goes: folders are told apart by their end.
+pub fn clip_start(s: &str, max: usize) -> String {
+    if width(s) <= max {
+        return s.to_string();
+    }
+    let mut used = 1;
+    let kept = s.graphemes(true).rev().take_while(|g| {
+        used += g.width();
+        used <= max
+    });
+    let kept: usize = kept.map(str::len).sum();
+    if max > 0 { format!("…{}", &s[s.len() - kept..]) } else { String::new() }
+}
+
 /// Where `s` breaks into rows of at most `max` columns, between words where
 /// possible. Spaces that don't fit stay at the end of their row, so every
 /// byte but the newlines belongs to exactly one row.
@@ -177,6 +191,8 @@ mod tests {
 
     #[test]
     fn clips_to_columns() {
+        assert_eq!(clip_start("~/work/harbour/site", 10), "…bour/site");
+        assert_eq!((clip_start("~/site", 6), clip_start("~/日本", 5), clip_start("ab", 0)), ("~/site".into(), "…日本".into(), String::new()));
         assert_eq!(clip("hello", 5), "hello");
         assert_eq!(clip("hello!", 5), "hell…");
         assert_eq!(width(&clip("日本語日本語", 6)), 5);

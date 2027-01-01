@@ -12,6 +12,8 @@ const MOST_ROWS: usize = 400;
 const MOST_TEXT: usize = 50_000;
 const MOST_TOOL: usize = 4_000;
 const MOST_LINE: usize = 200;
+/// The tool with which Claude asks the person something.
+const QUESTION: &str = "AskUserQuestion";
 
 /// A session as far as we have seen it.
 #[derive(Default)]
@@ -56,26 +58,35 @@ fn words(content: &Value) -> String {
     }
 }
 
-/// One of Claude's questions, with the answers it offers.
-fn question(q: &Value) -> String {
+/// Claude's questions, with the answers it offers. What a single one asks is
+/// said above it.
+fn questions(all: &[Value]) -> String {
     let get = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_string();
-    let offers = q["options"].as_array().into_iter().flatten().enumerate();
-    let offers = offers.map(|(i, o)| format!("\n  {}. {}: {}", i + 1, get(o, "label"), get(o, "description")).trim_end_matches([':', ' ']).to_string());
-    get(q, "question") + &offers.collect::<String>()
+    let offer = |(i, o): (usize, &Value)| format!("{}. {}: {}", i + 1, get(o, "label"), get(o, "description")).trim_end_matches([':', ' ']).to_string();
+    let one = |q: &Value| {
+        let asked = Some(get(q, "question")).filter(|_| all.len() > 1);
+        asked.into_iter().chain(q["options"].as_array().into_iter().flatten().enumerate().map(offer)).collect::<Vec<_>>().join("\n")
+    };
+    all.iter().map(one).collect::<Vec<_>>().join("\n")
+}
+
+/// What a tool is called here.
+fn called(tool: &str) -> String {
+    if tool == QUESTION { "Question".into() } else { line(tool) }
 }
 
 /// What a tool was asked to do, in a line and whole.
 fn asked(tool: &str, input: &Value) -> (String, String) {
     let get = |key: &str| input[key].as_str().filter(|s| !s.trim().is_empty());
-    let whole = match (get("command"), input["questions"].as_array().filter(|_| tool == "AskUserQuestion")) {
+    let whole = match (get("command"), input["questions"].as_array().filter(|_| tool == QUESTION)) {
         (Some(command), _) => command.to_string(),
-        (_, Some(questions)) => questions.iter().map(question).collect::<Vec<_>>().join("\n"),
+        (_, Some(all)) => questions(all),
         _ => input.as_object().filter(|o| !o.is_empty()).map_or(String::new(), |o| {
             let value = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
             o.iter().map(|(k, v)| format!("{k}: {}", value(v))).collect::<Vec<_>>().join("\n")
         }),
     };
-    let question = input["questions"][0]["question"].as_str().filter(|_| tool == "AskUserQuestion");
+    let question = input["questions"][0]["question"].as_str().filter(|_| tool == QUESTION);
     let names = ["description", "command", "file_path", "path", "pattern", "query", "url", "skill", "prompt"];
     let short = question.or_else(|| names.iter().find_map(|k| get(k)));
     (short.map_or_else(|| line(&whole), line), clean(&whole, MOST_TOOL))
@@ -99,23 +110,16 @@ impl Session {
         let text = || event["text"].as_str().unwrap_or("");
         match event["is"].as_str()? {
             "session" => {
+                let name = json!({"name": line(event["name"].as_str()?)});
+                self.about.insert("name".into(), name["name"].clone());
+                Some(name)
+            }
+            "past" => {
                 // After /clear it goes on as another conversation.
-                let fresh = event["fresh"] == true;
-                if fresh {
+                if event["fresh"] == true {
                     self.rows.clear();
                     self.writing.clear();
                 }
-                let name = event["name"].as_str().map(line);
-                if let Some(name) = &name {
-                    self.about.insert("name".into(), json!(name));
-                }
-                match (fresh, name) {
-                    (true, _) => Some(self.whole()),
-                    (false, Some(name)) => Some(json!({"name": name})),
-                    _ => None,
-                }
-            }
-            "past" => {
                 let past: Vec<Value> = event["rows"].as_array().into_iter().flatten().flat_map(|m| self.past(m)).collect();
                 // What has come since stays after it.
                 let since = std::mem::take(&mut self.rows);
@@ -172,16 +176,17 @@ impl Session {
                 if state == "idle" && !self.writing.is_empty() {
                     // It was stopped while it wrote.
                     let (key, text) = (self.key(), std::mem::take(&mut self.writing));
-                    let rows = self.rows(vec![json!({"key": key, "who": "claude", "text": text, "ts": now})], true)?;
+                    let stopped = json!({"key": self.key(), "who": "note", "text": "stopped", "ts": now});
+                    let rows = self.rows(vec![json!({"key": key, "who": "claude", "text": text, "ts": now}), stopped], true)?;
                     new["rows"] = rows["rows"].clone();
                     new["written"] = json!(true);
                 }
                 Some(new)
             }
             "ask" => {
-                let tool = line(event["tool"].as_str().unwrap_or("a tool"));
-                let (text, input) = asked(&tool, &event["input"]);
-                let ask = json!({"tool": tool, "text": text, "input": input});
+                let tool = event["tool"].as_str().unwrap_or("a tool");
+                let (text, input) = asked(tool, &event["input"]);
+                let ask = json!({"tool": called(tool), "text": text, "input": input});
                 self.about.insert("state".into(), json!("asks"));
                 self.about.insert("ask".into(), ask.clone());
                 Some(json!({"state": "asks", "ask": ask}))
@@ -260,12 +265,15 @@ impl Session {
         let mut rows = Vec::new();
         if m["role"] == "user" {
             // The rest is between the program and the model.
-            if !text.trim().is_empty() && !text.trim_start().starts_with('<') {
+            if text.starts_with("[Request interrupted by user") {
+                rows.push(json!({"key": uuid, "who": "note", "text": "stopped", "ts": 0.0}));
+            } else if !text.trim().is_empty() && !text.trim_start().starts_with('<') {
                 rows.push(json!({"key": uuid, "who": "you", "text": text.trim_end(), "ts": 0.0}));
             }
             return rows;
         }
-        if !text.trim().is_empty() {
+        // Which is what Claude Code has it say after it was closed in between.
+        if !text.trim().is_empty() && text != "No response requested." {
             rows.push(json!({"key": uuid, "who": "claude", "text": text.trim_end(), "ts": 0.0}));
         }
         for t in m["toolUses"].as_array().into_iter().flatten() {
@@ -285,7 +293,7 @@ impl Session {
 
 fn tool(id: &str, name: &str, input: &Value, now: f64) -> Value {
     let (text, input) = asked(name, input);
-    json!({"key": id, "who": "tool", "tool": line(name), "text": text, "input": input, "ts": now})
+    json!({"key": id, "who": "tool", "tool": called(name), "text": text, "input": input, "ts": now})
 }
 
 #[cfg(test)]
@@ -339,7 +347,8 @@ mod tests {
         let other = s.take(&json!({"is": "state", "status": "waiting", "waitingFor": "dialog open"}), 3.0).unwrap();
         assert_eq!(other["ask"], json!({"text": "dialog open"}));
         let asked = s.take(&json!({"is": "ask", "tool": "AskUserQuestion", "input": {"questions": [{"question": "Red or blue?", "options": [{"label": "Red", "description": "warm"}, {"label": "Blue"}]}]}}), 4.0).unwrap();
-        assert_eq!((&asked["ask"]["text"], &asked["ask"]["input"]), (&json!("Red or blue?"), &json!("Red or blue?\n  1. Red: warm\n  2. Blue")));
+        assert_eq!((&asked["ask"]["text"], &asked["ask"]["input"]), (&json!("Red or blue?"), &json!("1. Red: warm\n2. Blue")));
+        assert_eq!(asked["ask"]["tool"], "Question");
     }
 
     #[test]
@@ -347,7 +356,7 @@ mod tests {
         let mut s = after(&[json!({"is": "text", "text": "one two"})]);
         let end = s.take(&json!({"is": "state", "status": "idle"}), 2.0).unwrap();
         assert_eq!((&end["rows"][0]["text"], &end["written"], &end["state"]), (&json!("one two"), &json!(true), &json!("idle")));
-        assert_eq!(read(&s), ["claude one two"]);
+        assert_eq!(read(&s), ["claude one two", "note stopped"]);
     }
 
     #[test]
@@ -358,12 +367,16 @@ mod tests {
             {"role": "user", "uuid": "b", "text": "<system-reminder>x</system-reminder>", "toolUses": []},
             {"role": "assistant", "uuid": "c", "text": "Hello", "toolUses": [{"tool_use_id": "t", "tool": "Read", "input": {"file_path": "/x/y"}, "text": "1"}]},
             {"role": "user", "uuid": "d", "text": "", "toolUses": [], "toolResults": [{}]},
+            {"role": "assistant", "uuid": "e", "text": "No response requested.", "toolUses": []},
         ]}), 1.0).unwrap();
         assert_eq!((&all["fresh"], all["rows"].as_array().unwrap().len()), (&json!(true), 4));
         assert_eq!(read(&s), ["you Hi", "claude Hello", "tool /x/y", "you Now"]);
         assert_eq!((&s.rows[2]["input"], &s.rows[2]["result"]), (&json!("file_path: /x/y"), &json!("1")));
-        // After /clear.
-        let none = s.take(&json!({"is": "session", "fresh": true}), 2.0).unwrap();
+        // After /resume, and after /clear.
+        s.take(&json!({"is": "text", "text": "half"}), 2.0);
+        s.take(&json!({"is": "past", "fresh": true, "rows": [{"role": "user", "uuid": "z", "text": "Other", "toolUses": []}, {"role": "user", "uuid": "y", "text": "[Request interrupted by user for tool use]", "toolUses": []}]}), 2.0);
+        assert_eq!((read(&s), s.whole().get("write")), (vec!["you Other".to_string(), "note stopped".into()], None));
+        let none = s.take(&json!({"is": "past", "fresh": true, "rows": []}), 2.0).unwrap();
         assert_eq!(none["rows"], json!([]));
     }
 

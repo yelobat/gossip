@@ -81,6 +81,7 @@ impl Session {
         if let Some(pid) = said["claude"].as_u64() {
             self.claude = Some(pid);
         }
+        self.ts = self.ts.max(said["ts"].as_f64().unwrap_or(0.0));
         if said["state"].is_string() {
             self.ask = said["ask"].clone();
         }
