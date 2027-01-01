@@ -47,7 +47,11 @@ fn listen(to: Sender<Heard>) {
 /// Put `news` after what is in `all` already, to go out together.
 fn join(all: &mut Value, news: Value) {
     if all.is_null() || news["fresh"] == true {
+        let got = all.get("got").filter(|_| news.get("got").is_none()).cloned();
         *all = news;
+        if let Some(got) = got {
+            all["got"] = got;
+        }
         return;
     }
     let (Value::Object(all), Value::Object(news)) = (all, news) else { return };
@@ -147,7 +151,9 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
             next = from.recv_timeout(left);
         }
         if news["rows"].as_array().is_some_and(|rows| rows.len() > MOST_ROWS) {
+            let got = news["got"].take();
             news = session.whole();
+            news["got"] = got;
         }
         if !news.is_null() {
             link.take_if(|l| l.request_timeout("session/update", news, PATIENCE).is_err());
@@ -173,5 +179,8 @@ mod tests {
         );
         assert_eq!(join(&[json!({"state": "asks", "ask": {"text": "x"}}), json!({"state": "working"})]), json!({"state": "working"}));
         assert_eq!(join(&[json!({"write": "a"}), json!({"fresh": true, "rows": []})]), json!({"fresh": true, "rows": []}));
+        // What it got is said whatever else there is.
+        assert_eq!(join(&[json!({"got": 1, "waiting": ["x"]}), json!({"fresh": true, "rows": []})]), json!({"fresh": true, "rows": [], "got": 1}));
+        assert_eq!(join(&[json!({"got": 1}), json!({"got": 2})]), json!({"got": 2}));
     }
 }

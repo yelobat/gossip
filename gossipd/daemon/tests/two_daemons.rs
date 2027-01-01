@@ -3069,7 +3069,7 @@ fn what_a_session_never_got_goes_back_to_who_wrote_it() {
     other.request("session/send", json!({"id": "s-1", "text": "mine"}));
     one.request("session/update", json!({"got": 1, "waiting": ["one"]}));
     drop(one);
-    let mut lost = |c: &mut Daemon| {
+    let lost = |c: &mut Daemon| {
         c.wait_notification(Duration::from_secs(5), |m, _| m == "session/gone");
         c.request("session/list", json!({}));
         c.stash.iter().filter(|n| n["method"] == "session/lost").map(|n| n["params"].clone()).collect::<Vec<_>>()
