@@ -541,7 +541,7 @@ pub fn draw(app: &mut App, theme: Theme, buf: &mut Buffer) -> Option<(u16, u16)>
 fn said(app: &App, room: u16) -> Vec<String> {
     let Some(toast) = &app.toast else { return Vec::new() };
     let most = (room / 3).clamp(room.min(1), 4) as usize;
-    text::wrap(&toast.text, app.size.0.max(1) as usize).into_iter().take(most).map(String::from).collect()
+    text::wrap(&toast.text, app.size.0.max(1) as usize).into_iter().take(most).collect()
 }
 
 /// The keys that are of use here.

@@ -311,7 +311,7 @@ impl<'a> Page<'a> {
         self.fact("Asks", &ask.line, Ink::Needs);
         let lines = text::wrap(&ask.input, self.width.saturating_sub(15) as usize);
         for l in lines.iter().take(FEW) {
-            self.fact("", &l, Ink::Text);
+            self.fact("", l, Ink::Text);
         }
         if lines.len() > FEW {
             self.fact("", &format!("and {} more lines", lines.len() - FEW), Ink::Dim);

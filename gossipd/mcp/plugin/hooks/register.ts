@@ -343,9 +343,11 @@ export const register: Register = (on, options) => {
     return next(e)
   })
   on('tool.call', async ($, e, next) => {
-    const result = await next(e)
-    if (requests.size) over($, which(e) ?? 0)
-    return result
+    try {
+      return await next(e)
+    } finally {
+      if (requests.size) over($, which(e) ?? 0)
+    }
   })
 
   on('classic.PermissionRequest', async ($, e, next) => {

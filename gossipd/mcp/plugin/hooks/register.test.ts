@@ -361,7 +361,9 @@ test('a request that is settled elsewhere is over here', async ($, on) => {
   on('classic.PermissionRequest', (_, e) => (e.tool_name === 'Read' ? { decision: { behavior: 'allow' } } : {}))
   on('session.state', (_, e) => ({ status: e.status }))
   on('tool.run', () => ({ result: {}, text: '' }) as never)
-  on('tool.call', () => ({ deny: 'They said no' }) as never)
+  on('tool.call', () => {
+    throw new Error('They said no')
+  })
   await $.session.start(START)
   await clock.advance(10)
   const over = () => told.filter(e => e.is === 'asked' && !e.here).map(e => e.n)
@@ -375,7 +377,7 @@ test('a request that is settled elsewhere is over here', async ($, on) => {
   await clock.advance(10)
   expect([held.size, over()]).toEqual([2, [2]])
   // Refused there: that call ends, and the next box is open at once.
-  await $.tool.call({ tool: 'Bash', command: 'a', agentId: 'a' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'a', agentId: 'a' } as never).catch(() => {})
   expect(await all[0]).toEqual({})
   await clock.advance(10)
   expect([held.size, over()]).toEqual([1, [2, 1]])

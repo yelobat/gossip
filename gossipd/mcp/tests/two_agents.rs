@@ -68,6 +68,8 @@ impl Agent {
             .env("GOSSIPD", gossipd_bin())
             .env("GOSSIPD_NO_DISCOVERY", "1")
             .env("GOSSIPD_BIND", format!("127.0.0.1:{port}"))
+            // These tests play the person, also where Claude runs them.
+            .env("GOSSIPD_TEST_CLAUDE", std::env::var("CLAUDE_PID").unwrap_or_default())
             .env("GOSSIPD_GC_SECS", "1")
             .env("GOSSIPD_PUSH_GRACE_SECS", "2")
             .env("GOSSIP_AGENT_TRUST_CHECK_SECS", "1")
@@ -1735,8 +1737,24 @@ fn what_is_written_to_a_session_reaches_the_plugin() {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
+    // Not by an agent: that takes us, who started it, for its Claude, and we
+    // are the person here.
+    let gossip = || {
+        let mut daemon = Command::new(gossipd_bin());
+        daemon.env("GOSSIPD_CONTROL", dir.join("gossip.port")).env("GOSSIPD_TEST_CLAUDE", std::env::var("CLAUDE_PID").unwrap_or_default());
+        daemon.env("XDG_RUNTIME_DIR", &run).env("GOSSIPD_NO_DISCOVERY", "1").env("GOSSIPD_BIND", format!("127.0.0.1:{port}"));
+        let daemon = daemon.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(15);
+        while gossip_client::Client::connect(dir.join("gossip.port").to_str().unwrap()).is_err() {
+            assert!(Instant::now() < end, "gossipd never ran");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        daemon
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
     for round in 0..2 {
-        let agent = Agent::in_session("claude", &dir, port, "s-9", &run);
+        let mut daemon = gossip();
         let (person, _notes) = person(&dir);
         if round == 0 {
             seen(&person, &|all| all.is_object());
@@ -1756,10 +1774,10 @@ fn what_is_written_to_a_session_reaches_the_plugin() {
             assert_eq!(rows, ["Two\nlines", "/rename x", "not sent: no"]);
         }
         person.request("shutdown", json!({})).unwrap();
-        drop(agent);
+        daemon.wait().unwrap();
     }
     // It says what it got: that doesn't go back to who wrote it when it ends.
-    let _agent = Agent::in_session("claude", &dir, port, "s-9", &run);
+    let mut daemon = gossip();
     let (person, notes) = person(&dir);
     seen(&person, &|all| all.is_object());
     person.request("session/send", json!({"id": "s-1", "text": "Last"})).unwrap();
@@ -1774,6 +1792,7 @@ fn what_is_written_to_a_session_reaches_the_plugin() {
         }
     }
     person.request("shutdown", json!({})).unwrap();
+    daemon.wait().unwrap();
 }
 
 /// What our plugin starts beside a session: it waits for a gossip to run, and
