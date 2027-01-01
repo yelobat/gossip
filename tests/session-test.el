@@ -185,12 +185,196 @@
     ;; It is the same as if all had been drawn again.
     (let ((drawn (buffer-string)))
       (should (string-search (mapconcat #'identity (make-list 10 "word") " ") drawn))
-      (setq gossip-sessions--above nil)
+      (setq gossip-sessions--drawn nil)
       (gossip-sessions--draw)
       (should (equal (buffer-string) drawn)))
     ;; What is above it can still change.
     (ss-hear 'session/rows :id "s-1" :rows [(:key "k498" :who "claude" :ts 1.0 :text "Another end")])
     (should (string-search "Another end" (buffer-string)))
     (should (string-search "word word" (buffer-string)))))
+
+;;; What attacks on it found
+
+(defun ss-rows (&rest rows)
+  "ROWS as the daemon sends them, each (KEY WHO TEXT [RESULT])."
+  (vconcat (mapcar (pcase-lambda (`(,key ,who ,text ,result))
+                     (append (list :key key :who who :text text :ts 1.0)
+                             (when (equal who "tool") (list :tool "Bash" :input "in" :result (or result "")))))
+                   rows)))
+
+(defun ss-looks ()
+  "What is in this buffer and how it looks."
+  (list (buffer-string) (object-intervals (buffer-string))))
+
+(defun ss-letters (text)
+  "How each letter of TEXT looks, in whatever order that is kept."
+  (cl-loop for i below (length text)
+           collect (sort (cl-loop for (k v) on (text-properties-at i text) by #'cddr collect (cons k v)) (lambda (a b) (string< (car a) (car b))))))
+
+(defun ss-line () (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
+
+(ert-deftest ss-open-on-the-page-it-is-live-wherever-one-is ()
+  (st-with 120
+    (st-to "physics") (ut-type "TAB") (ss-answer)
+    (setq ut-asked nil)
+    (with-temp-buffer (ss-hear 'session/rows :id "s-1" :write " more"))
+    (should-not (ut-take 'session/watch))
+    (ss-sees "Two of them more")
+    ;; And when another is opened and closed again.
+    (st-to "books") (ut-type "RET")
+    (funcall (nth 2 (ut-take 'session/watch)) '(:id "s-3" :rows [] :writing ""))
+    (kill-buffer (current-buffer))
+    (should (equal (mapcar (lambda (a) (plist-get (nth 1 a) :id)) ut-asked) '("s-3")))))
+
+(ert-deftest ss-what-one-reads-stays-whatever-comes-above-it ()
+  (ss-with 80
+    (let ((text (mapconcat (lambda (i) (format "line %d." i)) (number-sequence 1 40) "\n")))
+      (ss-hear 'session/rows :id "s-1" :fresh t :rows (ss-rows '("1" "you" "Go on")) :write text)
+      (goto-char (point-min)) (search-forward "line 16.")
+      (ss-hear 'session/rows :id "s-1" :rows (ss-rows '("2" "you" "And the docs")))
+      (should (equal (ss-line) "line 16."))
+      ;; It is all there now, and is a row.
+      (ss-hear 'session/rows :id "s-1" :rows (ss-rows (list "3" "claude" (concat text "\nend"))) :written t)
+      (should (equal (ss-line) "line 16."))
+      ;; Where somebody begins to speak.
+      (goto-char (point-min)) (search-forward "line 1.") (forward-line -1)
+      (should (string-prefix-p "physics" (ss-line)))
+      (ss-hear 'session/rows :id "s-1" :rows (ss-rows '("1" "you" "Go on\nand on")))
+      (should (string-prefix-p "physics" (ss-line)))
+      (forward-line 1) (should (equal (ss-line) "line 1.")))
+    ;; In a question.
+    (ss-hear 'session/changed :id "s-1" :name "physics" :folder "/x" :state "asks" :ts 1.0 :ask '(:tool "Bash" :text "Remove it" :input "rm a\nrm b\nrm c"))
+    (goto-char (point-min)) (search-forward "rm b")
+    (ss-hear 'session/rows :id "s-1" :rows (ss-rows '("4" "note" "one more")))
+    (should (equal (ss-line) "    rm b"))))
+
+(ert-deftest ss-a-tool-further-up-has-its-result-late ()
+  (ss-with 80
+    (ss-hear 'session/rows :id "s-1" :fresh t :rows (ss-rows '("1" "tool" "one") '("2" "tool" "two") '("3" "tool" "three" "x\ny")))
+    (ut-type "<backtab>")
+    (goto-char (point-min)) (search-forward "Bash: three")
+    (ss-hear 'session/rows :id "s-1" :rows (ss-rows '("1" "tool" "one" "a\nb\nc")))
+    (should (equal (ss-line) "  Bash: three"))
+    ;; Closed, it is in the line that is left.
+    (ut-type "<backtab>")
+    (should (equal (ss-line) "▸ 3 tool calls"))))
+
+(ert-deftest ss-opened-tools-stay-open ()
+  (ss-with 80
+    (let ((many (cl-loop for i below 450 collect (list (format "k%d" i) "tool" (format "t%d" i)))))
+      (ss-hear 'session/rows :id "s-1" :fresh t :rows (apply #'ss-rows many))
+      (goto-char (point-min)) (search-forward "tool calls") (ut-type "TAB")
+      (ss-sees "▾")
+      (dotimes (i 120) (ss-hear 'session/rows :id "s-1" :rows (ss-rows (list (format "n%d" i) "tool" "x"))))
+      (ss-sees "▾") (ss-misses "▸")
+      (goto-char (point-min)) (search-forward "▾") (ut-type "TAB")
+      (ss-misses "▾"))
+    ;; All of them: those that come later too, but for what was closed by hand.
+    (ut-type "<backtab>")
+    (ss-hear 'session/rows :id "s-1" :rows (ss-rows '("a" "claude" "Now") '("b" "tool" "later")))
+    (ss-misses "▸")
+    (goto-char (point-min)) (search-forward "▾ Bash: later") (ut-type "TAB")
+    (ss-sees "▸ Bash: later") (ss-sees "▾")))
+
+(ert-deftest ss-only-what-is-new-is-drawn ()
+  (ss-with 80
+    (let* ((drawn nil)
+           (watch (lambda (b) (push (car b) drawn)))
+           (news (lambda (&rest params) (setq drawn nil) (apply #'ss-hear 'session/rows :id "s-1" params) (nreverse drawn))))
+      (ss-hear 'session/rows :id "s-1" :fresh t :rows (ss-rows '("1" "you" "Go on") '("2" "claude" "I do") '("3" "tool" "x")))
+      (advice-add 'gossip-sessions--insert-block :before watch)
+      (unwind-protect
+          (progn
+            (should (equal (funcall news :rows (ss-rows '("4" "claude" "Done"))) '("4")))
+            ;; What came out of a closed tool is not seen.
+            (should-not (funcall news :rows (ss-rows '("3" "tool" "x" "result"))))
+            (should (equal (funcall news :rows (ss-rows '("2" "claude" "I do it"))) '("2" "3" "4")))
+            (let ((long (mapconcat (lambda (i) (format "Line %d of a long reply." i)) (number-sequence 1 1000) "\n")))
+              (should (> (length (funcall news :write long)) 5))
+              (should (equal (funcall news :write " And") '(writing)))))
+        (advice-remove 'gossip-sessions--insert-block watch)))))
+
+(ert-deftest ss-pieces-of-a-reply-look-like-all-of-it ()
+  (random "gossip")
+  (let ((lines ["```" "```sh" "  ```" "````" "- one **two**" "" "# Head" "plain `code` and https://a.example/x" "**open" "1. first" "    deep" "| a | b |"]))
+    (dotimes (_ 300)
+      (let* ((text (mapconcat (lambda (_) (aref lines (random (length lines)))) (number-sequence 1 (1+ (random 40))) "\n"))
+             (gossip-sessions--piece (1+ (random 60)))
+             (pieces (gossip-sessions--pieces text)))
+        (should (equal (string-join pieces) text))
+        (let ((all (gossip-rich text)) (parts (mapconcat #'gossip-rich pieces "")))
+          (should (equal parts all))
+          (should (equal (ss-letters parts) (ss-letters all))))))))
+
+(ert-deftest ss-drawn-in-parts-it-looks-like-drawn-at-once ()
+  (random "again")
+  (ss-with 60
+    (let ((n 0) (say (lambda () (aref ["a" "b **c**\nd" "```\nx" "x\n```\ny" "" "- e"] (random 6)))))
+      (dotimes (_ 250)
+        (pcase (random 9)
+          ((or 0 1) (ss-hear 'session/rows :id "s-1" :write (funcall say)))
+          ((or 2 3 4)
+           (let ((key (if (and (> n 3) (= 0 (random 3))) (- n (random 3)) (setq n (1+ n)))))
+             (ss-hear 'session/rows :id "s-1" :written (if (= 0 (random 2)) t :json-false)
+                      :rows (ss-rows (list (number-to-string key) (aref ["you" "claude" "tool" "tool" "note"] (random 5)) (funcall say) (funcall say))))))
+          (5 (ss-hear 'session/changed :id "s-1" :name (aref ["physics" "chemistry"] (random 2)) :folder "/x" :state "working" :ts 1.0
+                      :ask (when (= 0 (random 2)) '(:tool "Bash" :text "Remove it" :input "rm"))))
+          (6 (ut-type "<backtab>"))
+          (7 (goto-char (random (point-max))) (ut-type "TAB"))
+          (8 (when (= 0 (random 5)) (ss-hear 'session/rows :id "s-1" :fresh t :rows []))))
+        (let ((now (ss-looks)))
+          (setq gossip-sessions--drawn nil)
+          (gossip-sessions--draw)
+          (should (equal (car now) (car (ss-looks))))
+          (should (gossip-ui--same-p (car now) (buffer-string))))))))
+
+(ert-deftest ss-g-asks-for-everything-again ()
+  (st-with 100
+    (st-to "physics") (ut-type "RET")
+    (funcall (nth 3 (ut-take 'session/watch)) '(:code -1 :message "that session is gone"))
+    (setq ut-asked nil)
+    (cl-letf (((symbol-function 'gossip-ensure) #'ignore)) (ut-type "g"))
+    (funcall (nth 2 (ut-take 'session/list)) (plist-get (st-state) :session/list))
+    (ss-answer)
+    (ss-sees "Two of them")
+    (kill-buffer (current-buffer))))
+
+(ert-deftest ss-what-is-copied-is-text ()
+  (ss-with 100
+    (ss-hear 'session/rows :id "s-1" :rows (ss-rows '("20" "claude" "- one **two**")))
+    (goto-char (point-min)) (search-forward "one")
+    (should-not (object-intervals (filter-buffer-substring (line-beginning-position) (line-end-position))))))
+
+(ert-deftest ss-the-buffer-is-called-what-the-session-is ()
+  (ss-with 100
+    (ss-hear 'session/changed :id "s-1" :name "chemistry" :folder "/x" :state "working" :ts 1.0)
+    (should (equal (buffer-name) "*gossip session: chemistry*"))))
+
+(ert-deftest ss-seen-in-another-window-it-is-what-there-is-now ()
+  (ss-with 80
+    (let ((buffer (current-buffer)))
+      (st-back)
+      (ss-hear 'session/rows :id "s-1" :write " unseen")
+      (let ((window (split-window)))
+        (set-window-buffer window buffer)
+        ;; Emacs 28 calls it with the page current.
+        (gossip-sessions--shown window)
+        (with-current-buffer buffer (ss-sees "unseen"))))))
+
+(ert-deftest ss-a-question-is-answered-where-it-is-asked ()
+  (dolist (key '("a" "d"))
+    (st-with 120
+      (st-to "site asks")
+      (should (string-search "terminal it runs in" (cadr (should-error (ut-type key) :type 'user-error)))))))
+
+(ert-deftest ss-three-hundred-are-listed-at-once ()
+  (st-with 100
+    (let ((all (vconcat (cl-loop for i below 300 collect (list :id (format "x-%d" i) :name (format "session %d" (% (* i 7919) 300)) :folder "/x" :state "working" :last "x" :ts 1.0))))
+          (sorts 0))
+      (cl-letf* ((sorted (symbol-function 'gossip-sessions--sort))
+                 ((symbol-function 'gossip-sessions--sort) (lambda () (setq sorts (1+ sorts)) (funcall sorted))))
+        (gossip-sessions--set all)
+        (should (= sorts 1)))
+      (should (equal (seq-take (mapcar (lambda (s) (plist-get s :name)) gossip-sessions--all) 3) '("session 0" "session 1" "session 10"))))))
 
 (provide 'session-test)

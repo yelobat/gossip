@@ -701,7 +701,7 @@ Return whether it is open."
               (let (rows)
                 (while (> (string-width line) width)
                   (let* ((fits (max 1 (length (truncate-string-to-width line width))))
-                         (space (cl-position ?\s line :from-end t :end (1+ fits)))
+                         (space (cl-position ?\s line :from-end t :end (min (1+ fits) (length line))))
                          ;; Not at the indentation.
                          (cut (if (and space (string-match-p "[^ ]" (substring line 0 space))) space fits)))
                     (push (string-trim-right (substring line 0 cut)) rows)
@@ -1322,7 +1322,9 @@ If that is what is shown, show everything again."
 
 (defun gossip-status--offer ()
   "The offer that is marked or at point, or else the oldest one."
-  (let ((files (gossip-status--files-in (gossip-status--chosen))))
+  (let* ((chosen (gossip-status--chosen)) (files (gossip-status--files-in chosen)))
+    (when (seq-some (lambda (on) (and (eq (car on) 'session) (plist-get (gossip-sessions--with (cdr on)) :ask))) chosen)
+      (user-error "Answer it in the terminal it runs in"))
     (or (if files (seq-find (lambda (f) (gossip-status--state-p f "asked")) files) (car (gossip-status--offers)))
         (user-error "No file is waiting for an answer"))))
 

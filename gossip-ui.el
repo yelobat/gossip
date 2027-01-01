@@ -78,6 +78,7 @@
 (defvar-local gossip-ui--loading 0 "How many histories were asked for and are not here.")
 (defvar-local gossip-ui--late nil "What arrived since then, newest first.")
 (defvar-local gossip-ui--drawn nil "What was drawn last.")
+(defvar-local gossip-ui--instead nil "Says by the id of something that is not drawn any more what to go to.")
 (defvar-local gossip-ui--back "" "Unsent messages back at the start of the input.")
 (defvar-local gossip-ui--limit 100)
 (defvar-local gossip-ui--saved nil "Alist of message key to where that file is.")
@@ -418,9 +419,24 @@ TITLE is a string, or a function that returns it.  Each choice is
   (pcase-let ((`(,id ,offset ,before) place))
     (cond ((eq id 'input) (min (point-max) (+ gossip-ui--input offset)))
           ((null id) (min (point-max) offset))
-          (t (if-let* ((region (gossip-ui--region-of id)))
+          (t (if-let* ((region (or (gossip-ui--region-of id)
+                                   (when-let* ((other (and gossip-ui--instead (funcall gossip-ui--instead id)))) (gossip-ui--region-of other)))))
                  (min (1- (cdr region)) (+ (car region) offset))
                (min (point-max) before))))))
+
+(defun gossip-ui--same-p (a b)
+  "Whether the texts A and B also look the same."
+  ;; Not `equal-including-properties': before Emacs 29 that finds the same
+  ;; face, made twice, to be different.  And `object-intervals' takes half a
+  ;; minute there for a long text.
+  (when (equal a b)
+    (let ((pos 0) (size (length a)) (same t))
+      (while (and same (< pos size))
+        (let ((next (next-property-change pos a size)))
+          (setq same (and (equal (text-properties-at pos a) (text-properties-at pos b))
+                          (= next (next-property-change pos b size)))
+                pos next)))
+      same)))
 
 (defun gossip-ui--redraw (draw &optional part)
   "Call DRAW to replace what is drawn, keeping everyone's place.
@@ -448,10 +464,7 @@ happens if DRAW fails, or draws what is there already."
           (progn (funcall draw)
                  (setq new (buffer-substring from old)))
         (error (message "gossip: cannot draw this: %s" (error-message-string err)))))
-    ;; Not `equal-including-properties': before Emacs 29 that finds the same
-    ;; face, made twice, to be different.
-    (when (and new (equal new gossip-ui--drawn)
-               (equal (object-intervals new) (object-intervals gossip-ui--drawn)))
+    (when (and new gossip-ui--drawn (gossip-ui--same-p new gossip-ui--drawn))
       (setq new nil))
     (if new (delete-region old end) (delete-region from old))
     (when gossip-ui--input
@@ -557,11 +570,13 @@ With an empty NAME they have their own again."
   (setq-local fringe-indicator-alist '((continuation nil nil)))
   (setq header-line-format '((:eval (gossip-ui--header))))
   ;; What is copied is the text as it was written, and nothing but text.
-  (setq-local filter-buffer-substring-function
-              (lambda (beg end &optional delete)
-                (substring-no-properties (buffer-substring--filter beg end delete))))
+  (setq-local filter-buffer-substring-function #'gossip-ui--copied-text)
   (add-hook 'after-change-functions #'gossip-ui--show-hint nil t)
   (add-hook 'pre-command-hook #'gossip-ui--write-at-the-end nil t))
+
+(defun gossip-ui--copied-text (beg end &optional delete)
+  "The text between BEG and END, and nothing but text; DELETE it if asked to."
+  (substring-no-properties (buffer-substring--filter beg end delete)))
 
 (defun gossip-ui--chat-name (name)
   "What the buffer of a conversation with NAME is called."

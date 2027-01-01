@@ -16,9 +16,11 @@
 
 (declare-function gossip-status--open-p "gossip-status")
 (declare-function gossip-status--draw "gossip-status")
+(defvar gossip-status--name)
 
 (defconst gossip-sessions--most 400 "So many rows of a session are kept, as the daemon does.")
 (defconst gossip-sessions--few 10 "So many lines of what went into a tool, or came out, are shown.")
+(defvar gossip-sessions--piece 2000 "A reply that is being written is drawn in pieces of about so many letters.")
 
 (defvar gossip-sessions--all nil
   "The sessions as the daemon lists them, by name.
@@ -30,9 +32,8 @@ here, and `:asked', whether we are told what is new.")
 (defvar gossip-sessions--timer nil "What will draw them again, if something changed.")
 
 (defvar-local gossip-sessions--id nil "Which session this buffer shows.")
-(defvar-local gossip-sessions--open nil "Keys of the first of those tool calls that are shown in full.")
-(defvar-local gossip-sessions--above nil "What is drawn above the reply that is being written.")
-(defvar-local gossip-sessions--end-start nil "Where that reply starts.")
+(defvar-local gossip-sessions--open nil "Keys of the tool calls that are shown in full, or t for all.")
+(defvar-local gossip-sessions--drawn nil "What is drawn, as (START . BLOCK) each: see `gossip-sessions--blocks'.")
 (defvar-local gossip-sessions--stale nil "Whether something changed while this buffer wasn't on screen.")
 
 ;;; What there is
@@ -74,20 +75,43 @@ here, and `:asked', whether we are told what is new.")
 (defun gossip-sessions--set (sessions)
   "Take SESSIONS as those there are."
   (setq gossip-sessions--listed t)
-  (dolist (old gossip-sessions--all)
-    (unless (seq-find (lambda (s) (equal (plist-get s :id) (plist-get old :id))) sessions)
-      (gossip-sessions--end old)))
-  (seq-doseq (s sessions) (gossip-sessions--take s))
+  (let ((before (make-hash-table :test #'equal)))
+    (dolist (s gossip-sessions--all) (puthash (plist-get s :id) s before))
+    (setq gossip-sessions--all
+          (mapcar (lambda (new)
+                    (let ((id (plist-get new :id)))
+                      (prog1 (gossip-sessions--with-rows new (gethash id before)) (remhash id before))))
+                  sessions))
+    (maphash (lambda (_ s) (gossip-sessions--end s) (push s gossip-sessions--all)) before))
+  (gossip-sessions--sort)
   (gossip-sessions--draw-soon)
   (gossip-status--draw))
 
+(defun gossip-sessions--with-rows (new old)
+  "NEW, what is known of a session now, with what is in it from OLD."
+  (when-let* ((buffer (gossip-sessions--buffer (plist-get new :id)))
+              ((not (equal (plist-get new :name) (plist-get old :name)))))
+    (with-current-buffer buffer (rename-buffer (gossip-sessions--buffer-name new) t)))
+  (append new (cl-loop for key in '(:rows :writing :seen :asked) append (list key (plist-get old key)))))
+
+(defun gossip-sessions--sort ()
+  "Put the sessions in the order of their names."
+  (setq gossip-sessions--all
+        (mapcar #'cdr (sort (mapcar (lambda (s) (cons (concat (downcase (gossip-ui--line (plist-get s :name))) "\0" (plist-get s :id)) s))
+                                    gossip-sessions--all)
+                            (lambda (a b) (string< (car a) (car b)))))))
+
 (defun gossip-sessions--take (new)
   "Take NEW as what is known of a session now."
-  (let* ((id (plist-get new :id)) (old (gossip-sessions--with id)))
-    (setq gossip-sessions--all
-          (seq-sort-by (lambda (s) (concat (downcase (gossip-ui--line (plist-get s :name))) "\0" (plist-get s :id))) #'string<
-                       (cons (append new (cl-loop for key in '(:rows :writing :seen :asked) append (list key (plist-get old key))))
-                             (remq old gossip-sessions--all))))))
+  (let* ((old (gossip-sessions--with (plist-get new :id))) (all (gossip-sessions--with-rows new old)))
+    (if (and old (equal (plist-get old :name) (plist-get new :name)))
+        (setcar (memq old gossip-sessions--all) all)
+      (setq gossip-sessions--all (cons all (remq old gossip-sessions--all)))
+      (gossip-sessions--sort))))
+
+(defun gossip-sessions--buffer-name (s)
+  "What the buffer that shows S is called."
+  (format "*gossip session: %s*" (gossip-ui--line (plist-get s :name))))
 
 (defun gossip-sessions--end (s)
   "S is over."
@@ -106,15 +130,22 @@ here, and `:asked', whether we are told what is new.")
     (plist-put s :rows nil))
   (when (or (gossip-ui--true (plist-get new :fresh)) (gossip-ui--true (plist-get new :written)))
     (plist-put s :writing nil))
-  ;; A new list only if something in it is new: see `gossip-sessions--draw'.
   (unless (seq-empty-p (plist-get new :rows))
-    (let ((rows (copy-sequence (plist-get s :rows))))
+    (let ((rows (plist-get s :rows)))
       (seq-doseq (row (plist-get new :rows))
         (if-let* ((old (seq-position rows row (lambda (a b) (equal (plist-get a :key) (plist-get b :key))))))
             (setf (nth old rows) row)
           (push row rows)))
-      (plist-put s :rows (seq-take rows gossip-sessions--most))))
+      ;; Without the first, all has to be drawn again: not for each that comes.
+      (when (or (gossip-ui--true (plist-get new :fresh)) (> (length rows) (+ gossip-sessions--most 100)))
+        (setq rows (seq-take rows gossip-sessions--most)))
+      (plist-put s :rows rows)))
   (plist-put s :writing (concat (plist-get s :writing) (plist-get new :writing) (plist-get new :write))))
+
+(defun gossip-sessions--on-page-p (id)
+  "Whether the session with ID is open on the page, whatever buffer is current."
+  (when-let* ((page (get-buffer gossip-status--name)))
+    (with-current-buffer page (gossip-status--open-p (concat "c:" id)))))
 
 (defun gossip-sessions--follow ()
   "Be told what goes on in the sessions that are open, and in no others."
@@ -124,7 +155,7 @@ here, and `:asked', whether we are told what is new.")
   (when (and gossip-sessions--listed (gossip--live-p))
     (dolist (s gossip-sessions--all)
       (let* ((id (plist-get s :id))
-             (wanted (and (or (gossip-sessions--buffer id) (gossip-status--open-p (concat "c:" id))) t)))
+             (wanted (and (or (gossip-sessions--buffer id) (gossip-sessions--on-page-p id)) t)))
         (unless (or (gossip-sessions--ended-p s) (eq wanted (plist-get s :asked)))
           (plist-put s :asked wanted)
           (unless wanted
@@ -176,6 +207,8 @@ here, and `:asked', whether we are told what is new.")
   (setq-local truncate-lines nil)
   (setq-local fringe-indicator-alist '((continuation nil nil)))
   (setq header-line-format '((:eval (gossip-sessions--header))))
+  (setq-local filter-buffer-substring-function #'gossip-ui--copied-text)
+  (setq-local gossip-ui--instead #'gossip-sessions--instead)
   (buffer-disable-undo)
   (add-hook 'window-buffer-change-functions #'gossip-sessions--shown nil t)
   (add-hook 'kill-buffer-hook #'gossip-sessions--closed nil t))
@@ -184,7 +217,7 @@ here, and `:asked', whether we are told what is new.")
   "Show the session with ID."
   (let* ((s (or (gossip-sessions--with id) (user-error "That session is over")))
          (buffer (or (gossip-sessions--buffer id)
-                     (generate-new-buffer (format "*gossip session: %s*" (gossip-ui--line (plist-get s :name)))))))
+                     (generate-new-buffer (gossip-sessions--buffer-name s)))))
     (puthash id buffer gossip-sessions--buffers)
     (with-current-buffer buffer
       (unless (derived-mode-p 'gossip-session-mode)
@@ -201,9 +234,11 @@ here, and `:asked', whether we are told what is new.")
   (remhash gossip-sessions--id gossip-sessions--buffers)
   (gossip-sessions--follow))
 
-(defun gossip-sessions--shown (_)
-  "This buffer is on screen now."
-  (when gossip-sessions--stale (gossip-sessions--draw)))
+(defun gossip-sessions--shown (window)
+  "What is in WINDOW is on screen now."
+  ;; Before Emacs 29 another buffer may be current.
+  (with-current-buffer (window-buffer window)
+    (when gossip-sessions--stale (gossip-sessions--draw))))
 
 (defun gossip-sessions--draw-soon ()
   "Draw the sessions again in a moment, once for all that happens until then."
@@ -231,61 +266,110 @@ here, and `:asked', whether we are told what is new.")
                               (gossip-ui--dim (abbreviate-file-name (gossip-ui--line (plist-get s :folder))))))
     ""))
 
+;; A session is drawn in blocks.  Those at the end change all the time, while
+;; those above can be long and stay as they are.
+
 (defun gossip-sessions--draw ()
-  "Draw this session again.
-While a reply is written, only that: what is above it can be long."
+  "Draw this session again, from the first block on that is another now."
   (setq gossip-sessions--stale nil)
   (when-let* ((s (gossip-sessions--with gossip-sessions--id)))
-    (let ((above (list (plist-get s :name) (plist-get s :seen) gossip-sessions--open)) (rows (plist-get s :rows)))
-      (if (and rows (eq rows (car gossip-sessions--above)) (equal above (cdr gossip-sessions--above)))
-          (gossip-ui--redraw (lambda () (gossip-sessions--insert-end s)) gossip-sessions--end-start)
-        (setq gossip-sessions--above nil)
+    (let ((new (gossip-sessions--blocks s)) (old gossip-sessions--drawn) kept)
+      (while (and old new (equal (cdar old) (car new)))
+        (push (pop old) kept)
+        (pop new))
+      (when (or old new)
         (gossip-ui--redraw (lambda ()
-                             (gossip-sessions--insert s)
-                             (setq gossip-sessions--above (cons rows above))))))
+                             (dolist (block new)
+                               (push (cons (point) block) kept)
+                               (gossip-sessions--insert-block block))
+                             (set-marker gossip-ui--input (point))
+                             (setq gossip-sessions--drawn (nreverse kept)))
+                           (cond (old (caar old)) (kept (marker-position gossip-ui--input)) (t (point-min))))))
     (force-mode-line-update)))
 
-(defun gossip-sessions--insert (s)
-  "Insert what was said and done in S."
-  (let ((rows (reverse (plist-get s :rows))) (writing (or (plist-get s :writing) "")) before)
-    (cond ((not (plist-get s :seen)) (insert (gossip-ui--dim "Loading…") "\n"))
-          ((and (null rows) (string-empty-p writing)) (insert (gossip-ui--dim "Nothing was said here yet.") "\n")))
+(defun gossip-sessions--blocks (s)
+  "What there is to see of S, from the first to the last.
+Each is (ID HEAD KIND . WHAT).  Two that are `equal' look the same."
+  (let ((rows (reverse (plist-get s :rows))) (writing (gossip-ui--text (plist-get s :writing))) (asks (gossip-sessions--asks s)) by blocks)
+    (cond ((not (plist-get s :seen))
+           (push (list nil nil 'say (if (gossip-sessions--ended-p s) "It ended before anything was here." "Loading…")) blocks))
+          ((and (null rows) (string-empty-p writing) (null asks)) (push '(nil nil say "Nothing was said here yet.") blocks)))
     (while rows
-      (let* ((row (car rows)) (who (plist-get row :who)) (by (if (equal who "tool") "claude" who)) (start (point)))
-        (unless (or (equal by before) (equal who "note"))
-          (gossip-sessions--heading s by (gossip-ui--ts row)))
-        (setq before by)
-        (if (equal who "tool")
-            ;; What it did in between is one line.
-            (let ((tools (seq-take-while (lambda (r) (equal (plist-get r :who) "tool")) rows)))
-              (gossip-sessions--tools tools)
-              (setq rows (nthcdr (length tools) rows)))
-          (pcase who
-            ("note" (insert "\n" (gossip-ui--dim (format "── %s%s ──" (if (> (gossip-ui--ts row) 0) (format-time-string "%H:%M  " (gossip-ui--ts row)) "")
-                                                         (gossip-ui--line (plist-get row :text)))) "\n"))
-            ("you" (gossip-sessions--body (gossip-ui--text (plist-get row :text))))
-            (_ (gossip-sessions--body (gossip-sessions--rich row))))
-          (setq rows (cdr rows)))
-        (put-text-property start (point) 'gossip-id (plist-get row :key))))
-    (setq gossip-sessions--end-start (point))
-    (gossip-sessions--insert-end s)))
-
-(defun gossip-sessions--insert-end (s)
-  "Insert what is being written in S, and what it asks."
-  (let ((writing (or (plist-get s :writing) "")))
+      (let* ((row (pop rows)) (who (plist-get row :who)) (key (plist-get row :key)) (speaks (if (equal who "tool") "claude" who))
+             (head (unless (or (equal speaks by) (equal who "note")) (gossip-sessions--heading s speaks (gossip-ui--ts row)))))
+        (setq by speaks)
+        (push (append (list key head)
+                      (pcase who
+                        ;; What it did in between is one line.
+                        ("tool" (let ((tools (cons row (seq-take-while (lambda (r) (equal (plist-get r :who) "tool")) rows))))
+                                  (setq rows (nthcdr (1- (length tools)) rows))
+                                  (let* ((keys (mapcar (lambda (r) (plist-get r :key)) tools)) (open (gossip-sessions--open-p keys)))
+                                    (list 'tools keys (gossip-sessions--used tools) (when open tools)))))
+                        ("note" (list 'note (gossip-ui--ts row) (gossip-ui--line (plist-get row :text))))
+                        ("you" (list 'body (plist-get row :text)))
+                        (_ (list 'rich row))))
+              blocks)))
     (unless (string-empty-p writing)
-      (unless (member (plist-get (car (plist-get s :rows)) :who) '("claude" "tool"))
-        (gossip-sessions--heading s "claude" (float-time)))
-      (gossip-sessions--body (gossip-rich (gossip-ui--text writing))))
-    (when-let* ((asks (gossip-sessions--asks s)))
-      (insert "\n" (propertize (format "%s asks: %s" (gossip-ui--line (plist-get s :name)) asks) 'face 'gossip-accent-face) "\n")
-      (gossip-sessions--quote (plist-get (plist-get s :ask) :input) nil)
-      (insert (gossip-ui--dim "Answer it in the terminal it runs in.") "\n"))
-    (set-marker gossip-ui--input (point))))
+      (let ((head (unless (equal by "claude") (gossip-sessions--heading s "claude" (float-time)))) (pieces (gossip-sessions--pieces writing)))
+        (while pieces
+          (push (list 'writing head 'piece (pop pieces) (null pieces)) blocks)
+          (setq head nil))))
+    (when asks
+      (push (list 'ask nil 'ask (format "%s asks: %s" (gossip-ui--line (plist-get s :name)) asks) (plist-get (plist-get s :ask) :input)) blocks))
+    (nreverse blocks)))
+
+(defun gossip-sessions--pieces (text)
+  "TEXT, a reply that is being written, in pieces that look as they do in it.
+Only the last one changes when more is written, so blocks of code are whole."
+  (let ((from 0) (look 0) (size (length text)) (code t) end pieces)
+    (while (and (< (+ from gossip-sessions--piece) size)
+                (setq end (string-search "\n" text (+ from gossip-sessions--piece))))
+      (setq end (1+ end))
+      (while (and code (< look end))
+        (if (not (and (string-match "^[ \t]*```[^`\n]*$" text look) (< (match-beginning 0) end)))
+            (setq look end)
+          (let ((inside (min size (1+ (match-end 0)))))
+            (if (string-match "^[ \t]*```+[ \t]*$" text inside)
+                (setq look (min size (1+ (match-end 0))) end (max end look))
+              ;; It has no end yet: until then, these are lines like others.
+              (setq code nil)))))
+      (push (substring text from end) pieces)
+      (setq from end))
+    (nreverse (cons (substring text from) pieces))))
+
+(defun gossip-sessions--insert-block (block)
+  "Insert BLOCK, as `gossip-sessions--blocks' made it."
+  (pcase-let ((`(,id ,head ,kind . ,what) block) (start (point)))
+    (when head
+      (insert head)
+      (put-text-property start (point) 'gossip-id (cons 'name id))
+      (setq start (point)))
+    (pcase kind
+      ('say (insert (gossip-ui--dim (car what)) "\n"))
+      ('note (insert "\n" (gossip-ui--dim (format "── %s%s ──" (if (> (car what) 0) (format-time-string "%H:%M  " (car what)) "") (cadr what))) "\n"))
+      ('body (gossip-sessions--body (concat (gossip-ui--text (car what)) "\n")))
+      ('rich (gossip-sessions--body (concat (gossip-sessions--rich (car what)) "\n")))
+      ('piece (gossip-sessions--body (concat (gossip-rich (car what)) (when (cadr what) "\n"))))
+      ('tools (apply #'gossip-sessions--tools what))
+      ('ask (insert "\n" (propertize (car what) 'face 'gossip-accent-face) "\n")
+            (gossip-sessions--quote (cadr what) nil)
+            (insert (gossip-ui--dim "Answer it in the terminal it runs in.") "\n")))
+    (when id
+      (gossip-ui--put-missing start (point) 'gossip-id id))))
+
+(defun gossip-sessions--instead (id)
+  "What is drawn now in place of what had ID."
+  (pcase id
+    (`(name . ,id) id)
+    ;; All of it is there now.
+    ('writing (plist-get (seq-find (lambda (r) (equal (plist-get r :who) "claude")) (plist-get (gossip-sessions--with gossip-sessions--id) :rows)) :key))
+    ;; One of several tools that are a line together.
+    ((pred stringp) (cl-loop for (_ key _ kind keys) in gossip-sessions--drawn
+                             when (and (eq kind 'tools) (member id keys)) return key))))
 
 (defun gossip-sessions--heading (s who ts)
-  "Insert who speaks in S from here on: WHO, since TS."
-  (insert "\n"
+  "Who speaks in S from here on: WHO, since TS."
+  (concat "\n"
           (if (equal who "you") (propertize "you" 'face 'gossip-self-face)
             (propertize (gossip-ui--line (plist-get s :name)) 'face 'gossip-peer-face))
           (if (> ts 0) (concat "  " (gossip-ui--dim (format-time-string "%H:%M" ts))) "")
@@ -294,7 +378,7 @@ While a reply is written, only that: what is above it can be long."
 (defun gossip-sessions--body (text)
   "Insert TEXT that somebody wrote."
   (let ((start (point)))
-    (insert text "\n")
+    (insert text)
     (gossip-ui--put-missing start (point) 'line-prefix "  ")
     (gossip-ui--put-missing start (point) 'wrap-prefix "  ")))
 
@@ -305,22 +389,28 @@ While a reply is written, only that: what is above it can be long."
         (plist-put row :rich text)
         text)))
 
-(defun gossip-sessions--tools (rows)
-  "Insert ROWS, tools that were used one after the other."
-  (let* ((key (plist-get (car rows) :key)) (open (member key gossip-sessions--open)) (start (point)) (n (length rows))
-         (failed (seq-count (lambda (r) (gossip-ui--true (plist-get r :failed))) rows))
-         (did (lambda (r) (gossip-sessions--did (or (plist-get r :tool) "") (or (plist-get r :text) "")))))
-    (insert (gossip-ui--dim (concat (if open "▾ " "▸ ")
-                                    (if (= n 1) (funcall did (car rows)) (format "%d tool calls" n))
-                                    (cond ((zerop failed) "") ((= n 1) ", failed") (t (format ", %d failed" failed)))))
-            "\n")
-    (when open
-      (dolist (r rows)
-        (when (> n 1)
-          (insert "  " (propertize (funcall did r) 'face (if (gossip-ui--true (plist-get r :failed)) 'gossip-warn-face 'default)) "\n"))
+(defun gossip-sessions--used (rows)
+  "What was done in ROWS, tools that were used one after the other, in a line."
+  (let ((n (length rows)) (failed (seq-count (lambda (r) (gossip-ui--true (plist-get r :failed))) rows)))
+    (concat (if (= n 1) (gossip-sessions--call (car rows)) (format "%d tool calls" n))
+            (cond ((zerop failed) "") ((= n 1) ", failed") (t (format ", %d failed" failed))))))
+
+(defun gossip-sessions--call (row)
+  "What was done in ROW, in a line."
+  (gossip-sessions--did (or (plist-get row :tool) "") (or (plist-get row :text) "")))
+
+(defun gossip-sessions--tools (keys used rows)
+  "Insert the line USED about the tool calls with KEYS, and ROWS if they are open."
+  (let ((start (point)))
+    (insert (gossip-ui--dim (concat (if rows "▾ " "▸ ") used)) "\n")
+    (dolist (r rows)
+      (let ((from (if (eq r (car rows)) start (point))))
+        (when (cdr rows)
+          (insert "  " (propertize (gossip-sessions--call r) 'face (if (gossip-ui--true (plist-get r :failed)) 'gossip-warn-face 'default)) "\n"))
         (gossip-sessions--quote (plist-get r :input) nil)
-        (gossip-sessions--quote (plist-get r :result) 'gossip-dim-face)))
-    (put-text-property start (point) 'gossip-tools key)
+        (gossip-sessions--quote (plist-get r :result) 'gossip-dim-face)
+        (put-text-property from (point) 'gossip-id (plist-get r :key))))
+    (put-text-property start (point) 'gossip-tools keys)
     (gossip-ui--put-missing start (point) 'line-prefix "  ")
     (gossip-ui--put-missing start (point) 'wrap-prefix "      ")))
 
@@ -344,28 +434,35 @@ While a reply is written, only that: what is above it can be long."
   "Show what went into the tools at point and came out, or hide it.
 Elsewhere, do so for all."
   (interactive nil gossip-session-mode)
-  (let ((key (get-text-property (point) 'gossip-tools)))
-    (if (null key) (gossip-session-toggle-all)
-      (goto-char (car (gossip-ui--region-of key)))
-      ;; A heading may be above it.
-      (unless (get-text-property (point) 'gossip-tools)
-        (goto-char (next-single-property-change (point) 'gossip-tools)))
-      (setq gossip-sessions--open (if (member key gossip-sessions--open) (remove key gossip-sessions--open)
-                                    (cons key gossip-sessions--open)))
+  (let ((keys (get-text-property (point) 'gossip-tools)))
+    (if (null keys) (gossip-session-toggle-all)
+      (goto-char (car (gossip-ui--region-of (car keys))))
+      (setq gossip-sessions--open
+            (cond ((eq gossip-sessions--open t) (seq-difference (gossip-sessions--keys) keys))
+                  ((gossip-sessions--open-p keys) (seq-difference gossip-sessions--open keys))
+                  (t (append keys gossip-sessions--open))))
       (gossip-sessions--draw))))
+
+(defun gossip-sessions--open-p (keys)
+  "Whether the tool calls with KEYS, which are a line together, are shown in full."
+  (or (eq gossip-sessions--open t)
+      (and (seq-some (lambda (key) (member key gossip-sessions--open)) keys) t)))
+
+(defun gossip-sessions--keys ()
+  "The keys of all that was said and done in this session."
+  (mapcar (lambda (r) (plist-get r :key)) (plist-get (gossip-sessions--with gossip-sessions--id) :rows)))
 
 (defun gossip-session-toggle-all ()
   "Show what went into all tools and came out, or hide it."
   (interactive nil gossip-session-mode)
-  (setq gossip-sessions--open
-        (unless gossip-sessions--open
-          (mapcar (lambda (r) (plist-get r :key)) (plist-get (gossip-sessions--with gossip-sessions--id) :rows))))
+  (setq gossip-sessions--open (not (gossip-sessions--open-p (gossip-sessions--keys))))
   (gossip-sessions--draw))
 
 (defun gossip-session-refresh ()
   "Ask for everything again, starting the daemon if it is gone."
   (interactive nil gossip-session-mode)
   (gossip-ensure)
+  (gossip-sessions--forget)
   (gossip-sessions--fetch))
 
 (provide 'gossip-sessions)
