@@ -171,19 +171,30 @@ pub fn extent(app: &App) -> (usize, usize) {
 
 /// What there is to see of it, scrolled `up` so many rows.
 fn shown(app: &App, theme: Theme, width: u16, height: usize, up: usize) -> Vec<Row> {
-    let Some(s) = app.reading() else {
-        let mut rows = conversation(app, theme, width, height + up);
+    // One more than there is room for says whether this is all of it.
+    let need = height + up + 1;
+    let (mut rows, all);
+    if let Some(s) = app.reading() {
+        let blocks = blocks(app, s, theme, width, need);
+        let n = blocks.iter().map(Block::len).sum::<usize>();
+        let mut below = up.min(n.saturating_sub(height));
+        all = n <= height;
+        rows = Vec::new();
+        for b in &blocks {
+            rows.extend(b.rows().rev().skip(below).take(height - rows.len()).cloned());
+            below = below.saturating_sub(b.len());
+        }
+        rows.reverse();
+    } else {
+        rows = conversation(app, theme, width, need);
+        all = rows.len() <= height;
         rows.truncate(rows.len() - up.min(rows.len().saturating_sub(height)));
-        return rows.split_off(rows.len().saturating_sub(height));
-    };
-    let blocks = blocks(app, s, theme, width, height + up);
-    let mut below = up.min(blocks.iter().map(Block::len).sum::<usize>().saturating_sub(height));
-    let mut rows = Vec::new();
-    for b in &blocks {
-        rows.extend(b.rows().rev().skip(below).take(height - rows.len()).cloned());
-        below = below.saturating_sub(b.len());
+        rows = rows.split_off(rows.len().saturating_sub(height));
     }
-    rows.reverse();
+    // The heading has an empty row below it already.
+    if all && rows.first().is_some_and(|r| r.parts.is_empty()) {
+        rows.remove(0);
+    }
     rows
 }
 
@@ -608,9 +619,8 @@ fn page(app: &App, pen: &mut Pen, bottom: u16, writing: bool) -> Option<(u16, u1
     heading(app, pen, p.head);
     let up = app.talk().map_or(0, |t| t.up);
     let shown = shown(app, theme, p.talk.width, p.talk.height as usize, up);
-    let y0 = p.talk.bottom() - shown.len() as u16;
-    for (i, r) in shown.iter().enumerate() {
-        pen.row(p.talk.x, y0 + i as u16, r, p.talk.width);
+    for (y, r) in (p.talk.y..).zip(&shown) {
+        pen.row(p.talk.x, y, r, p.talk.width);
     }
     if let (Some(y), Some(f)) = (p.offer, app.offer()) {
         let whom = if f.to == app.me { String::new() } else { format!(" for {}", app.called(&f.to, &f.to_name)) };

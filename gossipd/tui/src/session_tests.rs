@@ -326,3 +326,25 @@ fn a_question_is_answered_where_it_is_asked() {
         assert!(d.app.over.is_none() && d.app.toast.as_ref().is_some_and(|t| t.text.contains("terminal it runs in")), "{key}");
     }
 }
+
+/// As in Claude Code: what there is starts at the top and grows downwards, and
+/// only once the window is full does it move up.
+#[test]
+fn it_starts_at_the_top() {
+    let mut d = long(vec![says("1", "you", "line 1")]);
+    d.app.size = (80, 20);
+    let rows = |d: &mut Desk| d.screen().lines().map(|l| l.trim().to_string()).collect::<Vec<_>>();
+    let all = rows(&mut d);
+    assert!(all[0].starts_with("physics") && all[2].is_empty() && all[3].starts_with("you") && all[4] == "line 1", "{all:#?}");
+    let mut before = all;
+    for i in 2..40 {
+        d.note("session/rows", json!({"id": "s-1", "rows": [says("1", "you", &(1..=i).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n"))]}));
+        let now = rows(&mut d);
+        let at = |rows: &[String], what: &str| rows.iter().position(|r| r == what);
+        let (new, last) = (at(&now, &format!("line {i}")).expect("the newest is there"), format!("line {}", i - 1));
+        let (was, is) = (at(&before, &last).unwrap(), at(&now, &last).unwrap());
+        assert!(new == was + 1 || (new == was && is + 1 == was), "line {i}: {was} {is} {new}\n{now:#?}");
+        before = now;
+    }
+    d.misses("line 1\n");
+}

@@ -192,6 +192,15 @@ fn a_conversation_has_a_page_of_its_own_and_esc_goes_back() {
 }
 
 #[test]
+fn a_short_conversation_starts_at_the_top() {
+    let mut d = Desk::usual();
+    let s = d.screen();
+    let rows: Vec<&str> = s.lines().collect();
+    assert!(rows[2].is_empty() && !rows[3].trim().is_empty(), "{s}");
+    assert!(rows[rows.len() - 4].trim().is_empty(), "nothing is above the line to write on:\n{s}");
+}
+
+#[test]
 fn a_message_goes_out_and_shows_how_far_it_got() {
     let mut d = Desk::usual();
     d.enter("on my way");
