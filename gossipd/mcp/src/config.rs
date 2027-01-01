@@ -83,6 +83,14 @@ fn list(v: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `dir` with a leading `~` as a shell reads it: none has seen what a person
+/// typed into the settings of a program.
+fn at_home(dir: String, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let rest = dir.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with(['/', '\\']));
+    let home = || env("HOME").or_else(|| env("USERPROFILE"));
+    rest.and_then(|rest| Some(home()? + rest)).unwrap_or(dir)
+}
+
 /// A name for an agent that works in `folder`.
 fn name_for(folder: &std::path::Path) -> String {
     let last = folder.file_name().unwrap_or_default().to_string_lossy();
@@ -114,7 +122,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         match a.as_str() {
             "--name" => name = value()?,
             "--about" => about = value()?,
-            "--data-dir" => data_dir = Some(value()?),
+            "--data-dir" => data_dir = Some(at_home(value()?, env)),
             "--relay" => flag_relays.push(value()?),
             "--advertise" => flag_adv.push(value()?),
             "--tor" => tor = true,
@@ -199,6 +207,10 @@ mod tests {
         assert_eq!(parse(&[], &env).unwrap().data_dir, "GOSSIP_AGENT_DATA_DIR");
         assert_eq!(parse(&argv(&["--data-dir", "/d", "--about", "the api"]), &env).unwrap().data_dir, "/d");
         assert_eq!(parse(&argv(&["--about", "the api"]), &env).unwrap().about, "the api");
+        // No shell has seen what somebody typed into a plugin's settings.
+        let env = |k: &str| (k == "HOME").then(|| "/home/me".to_string());
+        let at = |dir: &str| parse(&argv(&["--data-dir", dir]), &env).unwrap().data_dir;
+        assert_eq!((at("~/.emacs.d/gossip"), at("~"), at("~sam/x")), ("/home/me/.emacs.d/gossip".into(), "/home/me".into(), "~sam/x".into()));
     }
 
     #[test]

@@ -2998,6 +2998,31 @@ fn sessions_are_seen_by_the_owner() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Every session links, and there are many in the life of a daemon.
+#[test]
+#[cfg(target_os = "linux")]
+fn sessions_that_end_leave_nothing_open() {
+    let dir = std::env::temp_dir().join(format!("gossipd-it-many-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut app = Daemon::spawn(&dir, 0);
+    let fds = format!("/proc/{}/fd", app.child.as_ref().unwrap().id());
+    let open = || std::fs::read_dir(&fds).unwrap().count();
+    let before = open();
+    for i in 0..20 {
+        let mut one = Daemon::claude(&dir, &format!("s-{i}"));
+        one.request("session/update", json!({"name": "engine", "state": "idle"}));
+        drop(one);
+        app.wait_notification(Duration::from_secs(5), |m, _| m == "session/gone");
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    while open() > before + 5 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(open() <= before + 5, "{} files were open, and now {}", before, open());
+    app.shutdown();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Two links of one session, as when its helper is started again: the old one
 /// that goes doesn't take it away.
 #[test]

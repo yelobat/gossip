@@ -41,6 +41,8 @@ struct Session {
     claude: Option<u64>,
     state: String,
     ask: Value,
+    /// When it was begun or resumed, and when something was said last.
+    since: f64,
     ts: f64,
     rows: Vec<Value>,
     /// The reply as far as it is written.
@@ -49,7 +51,7 @@ struct Session {
     told: Value,
 }
 
-/// By the client that tells of it, in the order they came.
+/// By the client that tells of it, in the order they began.
 #[derive(Default)]
 pub struct Sessions {
     all: Vec<(u64, Session)>,
@@ -81,7 +83,9 @@ impl Session {
         if let Some(pid) = said["claude"].as_u64() {
             self.claude = Some(pid);
         }
-        self.ts = self.ts.max(said["ts"].as_f64().unwrap_or(0.0));
+        if let Some(since) = said["ts"].as_f64() {
+            (self.since, self.ts) = (since, self.ts.max(since));
+        }
         if said["state"].is_string() {
             self.ask = said["ask"].clone();
         }
@@ -132,6 +136,7 @@ impl Session {
 impl Sessions {
     /// Give each a name that no other has: the later one gets a number.
     fn name(&mut self) {
+        self.all.sort_by(|(_, a), (_, b)| a.since.total_cmp(&b.since).then_with(|| a.id.cmp(&b.id)));
         for i in 0..self.all.len() {
             let (before, s) = self.all.split_at_mut(i);
             let s = &mut s[0].1;
@@ -246,6 +251,20 @@ mod tests {
         }
         all.name();
         assert_eq!(all.all.iter().map(|(_, s)| &s.name[..]).collect::<Vec<_>>(), ["a", "a 2", "a 2 2", "Bridge", "Claude", "a 3"]);
+    }
+
+    /// After gossipd was started again they link in any order.
+    #[test]
+    fn the_first_that_began_has_the_plain_name() {
+        let mut all = Sessions::default();
+        for (i, began) in [20.0, 10.0].iter().enumerate() {
+            let mut s = Session { id: i.to_string(), title: "engine".into(), ..Default::default() };
+            s.take(&json!({"ts": began, "rows": [{"key": "1", "ts": 30.0 - began}]}));
+            all.all.push((i as u64, s));
+        }
+        all.name();
+        let name = |id: &str| all.all.iter().find(|(_, s)| s.id == id).unwrap().1.name.clone();
+        assert_eq!((name("0"), name("1")), ("engine 2".into(), "engine".into()));
     }
 
     #[test]

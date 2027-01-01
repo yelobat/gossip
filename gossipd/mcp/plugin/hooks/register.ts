@@ -6,6 +6,9 @@ import type { EngineInterface, Register } from 'claude-code'
 
 // Longer texts are cut: nobody reads them on a page, and pictures are texts here.
 const MOST = 20_000
+const MOST_TOOL = 4_000
+// In letters; no more than 4 MiB can be sent at once.
+const MOST_PAST = 1_000_000
 const cut = (_: string, v: unknown) => (typeof v === 'string' && v.length > MOST ? v.slice(0, MOST) : v)
 
 // Not there yet, or not any more.
@@ -25,9 +28,22 @@ function tell($: EngineInterface, event: object) {
 }
 
 // What was said before we listened; `fresh` when it is another conversation now.
+// Only what is shown of it, and the newest first as far as it can be sent at once.
 async function past($: EngineInterface, fresh: boolean) {
-  const rows = await $.session.messages({ last: 300 })
-  if (!('deny' in rows) && (fresh || rows.length)) tell($, { is: 'past', fresh, rows })
+  const all = await $.session.messages({ last: 300 })
+  if ('deny' in all) return
+  let size = 0
+  const rows = all
+    .map(({ role, uuid, text, toolUses }) => ({
+      role,
+      uuid,
+      text,
+      toolUses: toolUses.map(t => ({ tool_use_id: t.tool_use_id, tool: t.tool, input: t.input, text: t.text?.slice(0, MOST_TOOL), isError: t.isError })),
+    }))
+    .reverse()
+    .filter(row => (size += JSON.stringify(row, cut).length) < MOST_PAST)
+    .reverse()
+  if (fresh || rows.length) tell($, { is: 'past', fresh, rows })
 }
 
 // What is written comes in many small pieces.
@@ -39,10 +55,9 @@ function write($: EngineInterface) {
 async function start($: EngineInterface, account: string) {
   const argv = ['gossip-mcp', 'session', ...(account ? ['--data-dir', account] : [])]
   const { token } = await $.process.open({ argv, env: await $.process.hookEnv() })
-  const waiting = before.join('')
-  before = []
   helper = token
-  if (waiting) await $.process.send({ token, text: waiting })
+  for (const line of before) $.process.send({ token, text: line }).catch(() => {})
+  before = []
   // Read, or it would wait for us once it has much to say.
   for (;;) {
     const piece = await $.process.read({ token })
@@ -62,7 +77,6 @@ export const register: Register = (on, options) => {
         before = []
       })
     void past($, false).catch(() => {})
-    $.clock.every(150, () => write($))
     return started
   })
 
@@ -88,7 +102,7 @@ export const register: Register = (on, options) => {
 
   on('command.run', ($, e, next) => {
     const line = `/${e.command} ${e.args ?? ''}`.trim()
-    tell($, { is: 'prompt', text: line, from: 'composer' })
+    tell($, { is: 'prompt', text: line, from: e.origin.kind })
     if (e.command === 'rename' && e.args?.trim()) tell($, { is: 'session', name: e.args.trim() })
     return next(e)
   })
@@ -114,12 +128,14 @@ export const register: Register = (on, options) => {
 
   on('turn.step', async function* ($, e, next) {
     const step = next(e)
-    for (;;) {
-      const piece = await step.next()
-      if (piece.done) return piece.value
-      if (e.agentId === undefined && piece.value.kind === 'text') text += piece.value.text
-      yield piece.value
+    for await (const piece of step) {
+      if (e.agentId === undefined && piece.kind === 'text') {
+        if (!text) $.clock.after(150, () => write($))
+        text += piece.text
+      }
+      yield piece
     }
+    return step.result
   })
 
   on('classic.PermissionRequest', ($, e, next) => {

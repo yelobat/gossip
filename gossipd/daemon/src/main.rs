@@ -71,6 +71,10 @@ impl Notifier {
         self.clients.lock().unwrap().push(handle);
     }
 
+    fn forget(&self, client: u64) {
+        self.clients.lock().unwrap().retain(|c| c.id != client);
+    }
+
     /// Tell the person's apps, and those agents `params` names as `from` or
     /// `to`: they don't hear of anything else, nor of what is `held` back.
     pub fn notify(&self, method: &str, params: Value) {

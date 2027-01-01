@@ -14,11 +14,15 @@ const MOST_TOOL: usize = 4_000;
 const MOST_LINE: usize = 200;
 /// The tool with which Claude asks the person something.
 const QUESTION: &str = "AskUserQuestion";
+const SHORTER: &str = "the conversation was made shorter";
 
 /// A session as far as we have seen it.
 #[derive(Default)]
 pub struct Session {
     pub about: serde_json::Map<String, Value>,
+    /// What it wants to do. The person is asked only if nothing else, such as
+    /// a hook of theirs, answers: Claude Code then says that it waits.
+    wants: Value,
     rows: VecDeque<Value>,
     /// The reply as far as it is written.
     writing: String,
@@ -68,6 +72,14 @@ fn questions(all: &[Value]) -> String {
         asked.into_iter().chain(q["options"].as_array().into_iter().flatten().enumerate().map(offer)).collect::<Vec<_>>().join("\n")
     };
     all.iter().map(one).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether Claude Code wrote this in the person's name, for the model only.
+/// Its tags have a hyphen, those of a web page that somebody pasted don't.
+fn from_the_program(text: &str) -> bool {
+    let tag = text.trim_start().strip_prefix('<').and_then(|t| t.split(['>', ' ', '\n']).next());
+    tag.is_some_and(|t| t.contains('-') && !t.starts_with('!'))
+        || ["[Image: original ", "Base directory for this skill:", "Another Claude session sent a message:"].iter().any(|s| text.starts_with(s))
 }
 
 /// What a tool is called here.
@@ -130,7 +142,7 @@ impl Session {
             "prompt" => {
                 let said = clean(text(), MOST_TEXT);
                 let who = match event["from"].as_str() {
-                    Some("composer" | "bridge" | "sdk" | "gossip") => "you",
+                    Some("composer" | "bridge" | "sdk") => "you",
                     _ => "note",
                 };
                 let said = if who == "you" { said } else { line(&said) };
@@ -144,8 +156,11 @@ impl Session {
                 let uuid = event["uuid"].as_str().unwrap_or("");
                 let (rows, written) = match event["door"].as_str()? {
                     "response" => (self.response(uuid, &event["content"], now), true),
-                    "tool-result" => (self.results(&event["content"]), false),
-                    "compaction" => (vec![json!({"key": uuid, "who": "note", "text": "the conversation was made shorter", "ts": now})], false),
+                    "tool-result" => {
+                        self.wants = Value::Null;
+                        (self.results(&event["content"]), false)
+                    }
+                    "compaction" => (vec![json!({"key": uuid, "who": "note", "text": SHORTER, "ts": now})], false),
                     _ => return None,
                 };
                 self.rows(rows, written)
@@ -159,6 +174,9 @@ impl Session {
                 Some(json!({"write": more}))
             }
             "state" => {
+                if event["status"] != "waiting" {
+                    self.wants = Value::Null;
+                }
                 let state = match event["status"].as_str()? {
                     "busy" => "working",
                     "waiting" => "asks",
@@ -166,10 +184,10 @@ impl Session {
                 };
                 let mut new = json!({"state": state});
                 if state == "asks" {
-                    new["ask"] = match self.about.get("ask").filter(|a| a.is_object()) {
-                        Some(ask) => ask.clone(),
-                        None => json!({"text": event["waitingFor"].as_str().map_or("something".into(), line)}),
-                    };
+                    new["ask"] = self.wants.clone();
+                    if new["ask"].is_null() {
+                        new["ask"] = json!({"text": event["waitingFor"].as_str().map_or("something".into(), line)});
+                    }
                 }
                 self.about.insert("state".into(), new["state"].clone());
                 self.about.insert("ask".into(), new["ask"].clone());
@@ -186,10 +204,12 @@ impl Session {
             "ask" => {
                 let tool = event["tool"].as_str().unwrap_or("a tool");
                 let (text, input) = asked(tool, &event["input"]);
-                let ask = json!({"tool": called(tool), "text": text, "input": input});
-                self.about.insert("state".into(), json!("asks"));
-                self.about.insert("ask".into(), ask.clone());
-                Some(json!({"state": "asks", "ask": ask}))
+                self.wants = json!({"tool": called(tool), "text": text, "input": input});
+                if self.about.get("state")? != "asks" {
+                    return None;
+                }
+                self.about.insert("ask".into(), self.wants.clone());
+                Some(json!({"state": "asks", "ask": self.wants}))
             }
             _ => None,
         }
@@ -265,12 +285,13 @@ impl Session {
         let mut rows = Vec::new();
         if m["role"] == "user" {
             // The rest is between the program and the model.
-            if text.starts_with("[Request interrupted by user") {
-                rows.push(json!({"key": uuid, "who": "note", "text": "stopped", "ts": 0.0}));
-            } else if !text.trim().is_empty() && !text.trim_start().starts_with('<') {
-                rows.push(json!({"key": uuid, "who": "you", "text": text.trim_end(), "ts": 0.0}));
-            }
-            return rows;
+            let (who, text) = match text.trim_end() {
+                t if t.starts_with("[Request interrupted by user") => ("note", "stopped"),
+                t if t.starts_with("This session is being continued from a previous") => ("note", SHORTER),
+                t if t.is_empty() || from_the_program(t) => return rows,
+                t => ("you", t),
+            };
+            return vec![json!({"key": uuid, "who": who, "text": text, "ts": 0.0})];
         }
         // Which is what Claude Code has it say after it was closed in between.
         if !text.trim().is_empty() && text != "No response requested." {
@@ -338,10 +359,11 @@ mod tests {
     #[test]
     fn it_asks() {
         let mut s = Session::default();
-        let ask = s.take(&json!({"is": "ask", "tool": "Bash", "input": {"command": "rm -r old"}}), 1.0).unwrap();
-        assert_eq!(ask, json!({"state": "asks", "ask": {"tool": "Bash", "text": "rm -r old", "input": "rm -r old"}}));
-        // Claude Code says so too, a moment later.
-        assert_eq!(s.take(&json!({"is": "state", "status": "waiting", "waitingFor": "permission prompt"}), 1.0), Some(ask));
+        // Another program may answer this: it asks the person once Claude Code says so.
+        assert_eq!(s.take(&json!({"is": "ask", "tool": "Bash", "input": {"command": "rm -r old"}}), 1.0), None);
+        assert!(s.whole()["ask"].is_null());
+        assert_eq!(s.take(&json!({"is": "state", "status": "waiting", "waitingFor": "permission prompt"}), 1.0),
+                   Some(json!({"state": "asks", "ask": {"tool": "Bash", "text": "rm -r old", "input": "rm -r old"}})));
         s.take(&json!({"is": "state", "status": "busy"}), 2.0);
         assert!(s.whole()["ask"].is_null());
         let other = s.take(&json!({"is": "state", "status": "waiting", "waitingFor": "dialog open"}), 3.0).unwrap();
@@ -349,6 +371,10 @@ mod tests {
         let asked = s.take(&json!({"is": "ask", "tool": "AskUserQuestion", "input": {"questions": [{"question": "Red or blue?", "options": [{"label": "Red", "description": "warm"}, {"label": "Blue"}]}]}}), 4.0).unwrap();
         assert_eq!((&asked["ask"]["text"], &asked["ask"]["input"]), (&json!("Red or blue?"), &json!("1. Red: warm\n2. Blue")));
         assert_eq!(asked["ask"]["tool"], "Question");
+        // One that was answered by another program is over with its result.
+        let mut s = after(&[json!({"is": "ask", "tool": "Bash", "input": {"command": "ls"}}), json!({"is": "row", "uuid": "w", "door": "tool-result", "content": []})]);
+        let other = s.take(&json!({"is": "state", "status": "waiting", "waitingFor": "dialog open"}), 3.0).unwrap();
+        assert_eq!(other["ask"], json!({"text": "dialog open"}));
     }
 
     #[test]
@@ -365,13 +391,16 @@ mod tests {
         let all = s.take(&json!({"is": "past", "rows": [
             {"role": "user", "uuid": "a", "text": "Hi", "toolUses": []},
             {"role": "user", "uuid": "b", "text": "<system-reminder>x</system-reminder>", "toolUses": []},
+            {"role": "user", "uuid": "b2", "text": "This session is being continued from a previous conversation that ran out of context. So:", "toolUses": []},
+            {"role": "user", "uuid": "b3", "text": "Base directory for this skill: /x", "toolUses": []},
+            {"role": "user", "uuid": "b4", "text": "<div> is not centred", "toolUses": []},
             {"role": "assistant", "uuid": "c", "text": "Hello", "toolUses": [{"tool_use_id": "t", "tool": "Read", "input": {"file_path": "/x/y"}, "text": "1"}]},
             {"role": "user", "uuid": "d", "text": "", "toolUses": [], "toolResults": [{}]},
             {"role": "assistant", "uuid": "e", "text": "No response requested.", "toolUses": []},
         ]}), 1.0).unwrap();
-        assert_eq!((&all["fresh"], all["rows"].as_array().unwrap().len()), (&json!(true), 4));
-        assert_eq!(read(&s), ["you Hi", "claude Hello", "tool /x/y", "you Now"]);
-        assert_eq!((&s.rows[2]["input"], &s.rows[2]["result"]), (&json!("file_path: /x/y"), &json!("1")));
+        assert_eq!((&all["fresh"], all["rows"].as_array().unwrap().len()), (&json!(true), 6));
+        assert_eq!(read(&s), ["you Hi", "note the conversation was made shorter", "you <div> is not centred", "claude Hello", "tool /x/y", "you Now"]);
+        assert_eq!((&s.rows[4]["input"], &s.rows[4]["result"]), (&json!("file_path: /x/y"), &json!("1")));
         // After /resume, and after /clear.
         s.take(&json!({"is": "text", "text": "half"}), 2.0);
         s.take(&json!({"is": "past", "fresh": true, "rows": [{"role": "user", "uuid": "z", "text": "Other", "toolUses": []}, {"role": "user", "uuid": "y", "text": "[Request interrupted by user for tool use]", "toolUses": []}]}), 2.0);

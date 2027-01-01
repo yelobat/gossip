@@ -22,6 +22,7 @@
   "Whether the mode line says how much is new."
   :group 'gossip :type 'boolean)
 
+(declare-function gossip-sessions--stopped "gossip-sessions")
 (declare-function gossip-sessions--texts "gossip-sessions")
 (declare-function gossip-talks--agent-called "gossip-talks")
 (declare-function gossip-talks--aim "gossip-talks")
@@ -1161,6 +1162,7 @@ below them.  Otherwise whoever wrote last comes first."
   (setq gossip-ui--offers nil)
   (dolist (p gossip-ui--people)
     (plist-put p :online :json-false))
+  (gossip-sessions--stopped)
   (gossip-ui--draw-everything))
 
 (provide 'gossip-ui)

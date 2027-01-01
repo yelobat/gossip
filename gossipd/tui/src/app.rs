@@ -53,8 +53,7 @@ pub enum Event {
 
 #[derive(Debug, PartialEq)]
 pub enum Effect {
-    /// `slow` requests must not hold up the others.
-    Ask { tag: Tag, method: &'static str, params: Value, slow: bool },
+    Ask { tag: Tag, method: &'static str, params: Value },
     Copy(String),
     /// Open a file with the system's program for it, or show where it is.
     Show(String),
@@ -540,7 +539,7 @@ impl App {
                     t.late.clear();
                 }
                 if matches!(self.over, Some(Over::Page { page: Page::Ticket, .. })) {
-                    self.ask_slow(Tag::Ticket, "contact/makeTicket", json!({}));
+                    self.ask(Tag::Ticket, "contact/makeTicket", json!({}));
                 }
                 self.forget_sessions();
                 if let Some(id) = self.current.clone().filter(|id| !id.starts_with(VIEW)) {
@@ -675,7 +674,7 @@ impl App {
     // ---- small actions
 
     fn ask(&mut self, tag: Tag, method: &'static str, params: Value) {
-        self.out.push(Effect::Ask { tag, method, params, slow: false });
+        self.out.push(Effect::Ask { tag, method, params });
     }
 
     /// Whether there is nobody to ask, saying so.
@@ -684,10 +683,6 @@ impl App {
             self.warn("Not connected right now. Try again in a moment.");
         }
         !self.linked
-    }
-
-    fn ask_slow(&mut self, tag: Tag, method: &'static str, params: Value) {
-        self.out.push(Effect::Ask { tag, method, params, slow: true });
     }
 
     pub fn say(&mut self, text: impl Into<String>) {
@@ -725,7 +720,7 @@ impl App {
 
     fn page(&mut self, page: Page) {
         match page {
-            Page::Ticket => self.ask_slow(Tag::Ticket, "contact/makeTicket", json!({})),
+            Page::Ticket => self.ask(Tag::Ticket, "contact/makeTicket", json!({})),
             Page::Agent => self.out.push(Effect::Copy(self.agent_command.clone())),
             Page::Listen => self.out.push(Effect::Copy(ui::PLUGIN.into())),
             Page::Help => {}
@@ -1141,7 +1136,7 @@ impl App {
     }
 
     fn back_up(&mut self, path: &str) {
-        self.ask_slow(Tag::Say("Your profile is backed up in {path}. Keep it private: it is your identity."), "profile/export", json!({"path": paths::expand(path)}));
+        self.ask(Tag::Say("Your profile is backed up in {path}. Keep it private: it is your identity."), "profile/export", json!({"path": paths::expand(path)}));
     }
 
     pub fn act(&mut self, action: Action) {

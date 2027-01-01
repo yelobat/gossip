@@ -139,7 +139,10 @@ pub async fn serve_control(control_file: PathBuf, requests: Requests, notifier: 
                         idle.clone(),
                     ));
                 }
-                Err(e) => tracing::warn!("accept failed: {e}"),
+                Err(e) => {
+                    tracing::warn!("accept failed: {e}");
+                    tokio::time::sleep(SECOND).await; // it may go on failing
+                }
             }
         }
     });
@@ -261,6 +264,7 @@ async fn serve_conn(
         decoder.feed(&chunk[..n]);
     }
     let gone = serde_json::json!({"jsonrpc": "2.0", "method": "client/gone"});
+    notifier.forget(handle.id());
     requests.send((gone, handle)).await.ok();
     if counts {
         idle.left();

@@ -101,12 +101,17 @@ fn it_grows_as_it_is_written_and_stays_where_one_reads() {
     let many: Vec<Value> = (0..40).map(|i| json!({"key": format!("n{i}"), "who": "claude", "text": format!("line {i}"), "ts": 1.0})).collect();
     d.note("session/rows", json!({"id": "s-1", "rows": many, "write": "and more"}));
     assert_eq!(d.screen(), before);
+    // It asks, which is at the end too. Only the line at the top says so here.
+    d.note("session/changed", json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "asks", "last": "", "ts": 5.0,
+        "ask": {"tool": "Bash", "text": "Remove it", "input": "rm -r old"}}));
+    assert_eq!(d.screen(), before.replacen("working", "asks", 1));
     d.key(KeyCode::End, NONE);
     d.sees("and more");
     // After /clear.
     d.note("session/rows", json!({"id": "s-1", "fresh": true, "rows": []}));
-    d.sees("Nothing was said here yet");
     d.misses("line 39");
+    d.note("session/rows", json!({"id": "s-1", "rows": [{"key": "s", "who": "note", "text": "stopped", "ts": 0.0}]}));
+    d.sees("─ stopped ─");
 }
 
 #[test]

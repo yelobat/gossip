@@ -16,6 +16,8 @@ use crate::rows::Session;
 const RETRY: Duration = Duration::from_secs(2);
 /// Words that come this close together go out together.
 const TOGETHER: Duration = Duration::from_millis(80);
+/// A gossip that takes this long to answer is as good as none.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 enum Heard {
     Event(Value),
@@ -103,7 +105,7 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
                     notes.iter().for_each(drop);
                     ends.send(Heard::Lost(n)).ok();
                 });
-                link = Some(client).filter(|l| l.request("session/update", session.whole()).is_ok());
+                link = Some(client).filter(|l| l.request_timeout("session/update", session.whole(), PATIENCE).is_ok());
             }
         }
         let mut news = Value::Null;
@@ -126,7 +128,7 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
             next = from.recv_timeout(until.saturating_duration_since(Instant::now()));
         }
         if !news.is_null() {
-            link.take_if(|l| l.request("session/update", news).is_err());
+            link.take_if(|l| l.request_timeout("session/update", news, PATIENCE).is_err());
         }
     }
 }

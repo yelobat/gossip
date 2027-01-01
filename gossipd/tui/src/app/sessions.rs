@@ -121,6 +121,21 @@ impl App {
         list.iter().for_each(|v| self.set_session(v));
     }
 
+    /// Whoever reads further up in the session `id` sees the same after `change`,
+    /// which is told whether somebody does.
+    fn keeping_place(&mut self, id: &str, change: impl FnOnce(&mut Self, bool)) {
+        let view = format!("{VIEW}{id}");
+        let up = self.talks.get(&view).map_or(0, |t| t.up);
+        if up == 0 || self.current.as_ref() != Some(&view) {
+            return change(self, false);
+        }
+        let before = ui::extent(self).0;
+        change(self, true);
+        let now = ui::extent(self);
+        let most = now.0.saturating_sub(now.1);
+        self.talks.get_mut(&view).expect("it is scrolled").up = (up + now.0).saturating_sub(before).min(most);
+    }
+
     fn set_session(&mut self, v: &Value) {
         let ask = &v["ask"];
         let mut new = Session {
@@ -135,38 +150,31 @@ impl App {
             seen: None,
             asked: false,
         };
-        match self.sessions.iter_mut().find(|o| o.id == new.id) {
+        self.keeping_place(&s(v, "id"), |app, _| match app.sessions.iter_mut().find(|o| o.id == new.id) {
             Some(old) => {
                 (new.seen, new.asked) = (old.seen.take(), old.asked);
                 *old = new;
             }
-            None => self.sessions.push(new),
-        }
+            None => app.sessions.push(new),
+        });
         self.sessions.sort_by_cached_key(|s| (s.name.to_lowercase(), s.id.clone()));
     }
 
     /// What is in the session `id`, all of it or what is new.
     pub(super) fn set_seen(&mut self, id: &str, v: &Value, all: bool) {
-        let view = format!("{VIEW}{id}");
-        let up = self.talks.get(&view).map_or(0, |t| t.up);
-        let further_up = up > 0 && self.current.as_ref() == Some(&view);
-        let before = if further_up { ui::extent(self).0 } else { 0 };
-        let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
-        if all {
-            s.seen = Some(Seen::default());
-        }
-        // Without the rest, what is new says little: that is on its way.
-        let Some(seen) = &mut s.seen else { return };
-        seen.take(v);
-        if !further_up {
-            let over = seen.rows.len().saturating_sub(MOST_ROWS);
-            seen.rows.drain(..over);
-        } else {
-            // Someone reading further up keeps their place.
-            let now = ui::extent(self);
-            let most = now.0.saturating_sub(now.1);
-            self.talks.get_mut(&view).expect("it is scrolled").up = (up + now.0).saturating_sub(before).min(most);
-        }
+        self.keeping_place(id, |app, further_up| {
+            let Some(s) = app.sessions.iter_mut().find(|s| s.id == id) else { return };
+            if all {
+                s.seen = Some(Seen::default());
+            }
+            // Without the rest, what is new says little: that is on its way.
+            let Some(seen) = &mut s.seen else { return };
+            seen.take(v);
+            if !further_up {
+                let over = seen.rows.len().saturating_sub(MOST_ROWS);
+                seen.rows.drain(..over);
+            }
+        });
     }
 
     pub(super) fn hear_of_sessions(&mut self, method: &str, p: &Value) {

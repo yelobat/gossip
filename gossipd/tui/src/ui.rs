@@ -242,7 +242,8 @@ fn session(app: &App, s: &Session, theme: Theme, width: u16, need: usize) -> Vec
         match &first.who[..] {
             "tool" => all.extend(did(block, whole, theme, width)),
             "note" => {
-                let said = format!("{}  {}", plain::hhmm(first.ts), text::line(&first.text));
+                let time = if first.ts > 0.0 { plain::hhmm(first.ts) + "  " } else { String::new() };
+                let said = time + &text::line(&first.text);
                 all.extend([blank(), rule(&text::clip(&said, wide.saturating_sub(6)), width, theme.line(), theme.dim())]);
             }
             "you" => all.extend(para(&first.text, width, theme.text())),

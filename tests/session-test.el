@@ -105,6 +105,20 @@
              :ask '(:tool "Bash" :text "Remove it" :input "rm -r old"))
     (ss-sees "physics asks: Bash: Remove it") (ss-sees "rm -r old") (ss-sees "Answer it in the terminal")))
 
+(ert-deftest ss-without-the-daemon-nobody-asks ()
+  (ss-with 80
+    (ss-hear 'session/changed :id "s-1" :name "physics" :folder "/srv/physics" :state "asks" :last "" :ts 5.0
+             :ask '(:tool "Bash" :text "Remove it" :input "rm -r old"))
+    (gossip-ui--stopped)
+    (ss-draw)
+    (ss-misses "asks") (ss-sees "Two of them")
+    (should-not (string-search "Remove it" (with-current-buffer "*gossip*" (buffer-string))))))
+
+(ert-deftest ss-what-has-no-time-shows-none ()
+  (ss-with 80
+    (ss-hear 'session/rows :id "s-1" :rows [(:key "20" :who "note" :text "stopped" :ts 0.0)])
+    (ss-sees "── stopped ──")))
+
 (ert-deftest ss-one-that-ended-can-still-be-read ()
   (ss-with 80
     (ss-hear 'session/gone :id "s-1")

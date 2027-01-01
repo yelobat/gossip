@@ -13,19 +13,26 @@ use serde_json::{json, Value};
 pub use gossipd_core::trust::parse_duration;
 pub use serde_json;
 
+type Answer = Result<Value, String>;
+
 pub struct Notification {
     pub method: String,
     pub params: Value,
+    /// It is the answer to this `Client::post` instead.
+    pub answer: Option<(u64, Answer)>,
 }
 
-/// Who waits for which reply; `None` once the daemon is gone.
-type Pending = Arc<Mutex<Option<HashMap<u64, Sender<Result<Value, String>>>>>>;
+/// Who waits for which reply (nobody: it goes with the notifications); `None`
+/// once the daemon is gone.
+type Pending = Arc<Mutex<Option<HashMap<u64, Option<Sender<Answer>>>>>>;
 
 pub struct Client {
     child: Option<Child>,
     writer: Mutex<Box<dyn Write + Send>>,
     next_id: AtomicU64,
     pending: Pending,
+    /// Of a shared daemon: our reader holds it open too.
+    stream: Option<TcpStream>,
 }
 
 impl Client {
@@ -63,7 +70,9 @@ impl Client {
         let auth = encode_frame(login.to_string().as_bytes());
         stream.write_all(&auth)?;
         stream.flush()?;
-        let (client, notes) = Self::from_io(reader, Box::new(stream), None);
+        let ours = stream.try_clone()?;
+        let (mut client, notes) = Self::from_io(reader, Box::new(stream), None);
+        client.stream = Some(ours);
         // A TCP accept proves nothing: a stale control file may point at a
         // port some other program (or another profile's daemon) now owns.
         let me = client
@@ -171,6 +180,7 @@ impl Client {
                 writer: Mutex::new(writer),
                 next_id: AtomicU64::new(0),
                 pending,
+                stream: None,
             },
             nrx,
         )
@@ -185,10 +195,15 @@ impl Client {
         self.request_with(method, params, Some(timeout))
     }
 
-    fn request_with(&self, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, String> {
+    /// Ask, and go on: the answer comes among the notifications, so that what
+    /// the daemon said before and after it stays before and after it.
+    pub fn post(&self, method: &str, params: Value) -> Result<u64, String> {
+        self.send(method, params, None)
+    }
+
+    fn send(&self, method: &str, params: Value, waiter: Option<Sender<Answer>>) -> Result<u64, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let (tx, rx) = channel();
-        self.pending.lock().unwrap().as_mut().ok_or("daemon exited")?.insert(id, tx);
+        self.pending.lock().unwrap().as_mut().ok_or("daemon exited")?.insert(id, waiter);
         let frame = encode_frame(
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
                 .to_string()
@@ -201,6 +216,12 @@ impl Client {
                 .and_then(|_| writer.flush())
                 .map_err(|e| e.to_string())?;
         }
+        Ok(id)
+    }
+
+    fn request_with(&self, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, String> {
+        let (tx, rx) = channel();
+        let id = self.send(method, params, Some(tx))?;
         match timeout {
             None => rx.recv().map_err(|_| "daemon closed connection".to_string())?,
             Some(t) => {
@@ -219,6 +240,9 @@ impl Drop for Client {
         if let Some(child) = &mut self.child {
             child.kill().ok();
             child.wait().ok();
+        }
+        if let Some(stream) = &self.stream {
+            stream.shutdown(std::net::Shutdown::Both).ok();
         }
     }
 }
@@ -320,6 +344,7 @@ fn dispatch(msg: Value) -> Dispatch {
         Dispatch::Notify(Notification {
             method: method.to_string(),
             params: msg["params"].clone(),
+            answer: None,
         })
     } else {
         Dispatch::Ignore
@@ -341,8 +366,9 @@ fn reader_loop(mut reader: Box<dyn Read + Send>, pending: Pending, ntx: Sender<N
             };
             match dispatch(msg) {
                 Dispatch::Response(id, res) => {
-                    if let Some(tx) = pending.lock().unwrap().as_mut().and_then(|p| p.remove(&id)) {
-                        tx.send(res).ok();
+                    let waiter = pending.lock().unwrap().as_mut().and_then(|p| p.remove(&id));
+                    if let Some(waiter) = waiter {
+                        answer(id, res, waiter, &ntx);
                     }
                 }
                 Dispatch::Notify(n) => {
@@ -352,14 +378,43 @@ fn reader_loop(mut reader: Box<dyn Read + Send>, pending: Pending, ntx: Sender<N
             }
         }
     }
-    for tx in pending.lock().unwrap().take().unwrap_or_default().into_values() {
-        tx.send(Err("daemon exited".into())).ok();
+    for (id, waiter) in pending.lock().unwrap().take().unwrap_or_default() {
+        answer(id, Err("daemon exited".into()), waiter, &ntx);
     }
+}
+
+fn answer(id: u64, res: Answer, waiter: Option<Sender<Answer>>, ntx: &Sender<Notification>) {
+    match waiter {
+        Some(tx) => tx.send(res).ok(),
+        None => ntx.send(Notification { method: String::new(), params: Value::Null, answer: Some((id, res)) }).ok(),
+    };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A daemon that answers what was asked, with news before and after it, and
+    /// ends once it hears nothing more.
+    #[test]
+    fn answers_keep_their_place_among_the_news() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (mut theirs, _) = server.accept().unwrap();
+        let (mut client, notes) = Client::from_io(Box::new(ours.try_clone().unwrap()), Box::new(ours.try_clone().unwrap()), None);
+        client.stream = Some(ours);
+        let (id, lost) = (client.post("session/list", json!({})).unwrap(), client.post("never", json!({})).unwrap());
+        for said in [json!({"method": "a"}), json!({"id": id, "result": [1]}), json!({"method": "b"})] {
+            theirs.write_all(&encode_frame(said.to_string().as_bytes())).unwrap();
+        }
+        let next = || notes.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((next().method, next().answer, next().method), ("a".into(), Some((id, Ok(json!([1])))), "b".into()));
+        // Dropped, it hangs up, and whoever still waits for an answer is told.
+        drop(client);
+        theirs.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        theirs.read_to_end(&mut Vec::new()).unwrap();
+        assert_eq!(next().answer, Some((lost, Err("daemon exited".into()))));
+    }
 
     /// Asking a daemon that has just gone must not wait forever.
     #[test]

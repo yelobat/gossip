@@ -269,14 +269,14 @@ impl App {
         let name = f.name.to_lowercase();
         let picture = [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| name.ends_with(e)) && f.here().is_some();
         if let Some(what) = inside {
-            self.ask_slow(Tag::Inside(key.into()), "file/inside", what);
+            self.ask(Tag::Inside(key.into()), "file/inside", what);
         }
         let seen = self.pictures.iter().any(|p| p.key == key);
         if let (None, true, false) = (self.paper, picture, seen) {
             self.pictures.push(Picture { key: key.into(), seen: Err("this terminal has too few colours".into()) });
         } else if let (Some(paper), true, false) = (self.paper, picture, seen) {
             let width = (self.size.0 as u64).saturating_sub(16).clamp(1, WIDE);
-            self.ask_slow(Tag::Picture(key.into()), "file/preview", json!({"key": key, "width": width, "height": HIGH, "as": "rgb", "on": paper}));
+            self.ask(Tag::Picture(key.into()), "file/preview", json!({"key": key, "width": width, "height": HIGH, "as": "rgb", "on": paper}));
         }
     }
 
@@ -339,7 +339,7 @@ impl App {
     pub fn start_form(&mut self, paths: Vec<String>, to: Vec<String>) {
         let form = Form { to, paths, package: true, ignored: true, about: None, packing: None };
         if let Some(path) = form.folder() {
-            self.ask_slow(Tag::About(path.into()), "file/look", json!({"path": full(path)}));
+            self.ask(Tag::About(path.into()), "file/look", json!({"path": full(path)}));
         }
         self.show(Over::Send(form));
     }
@@ -400,7 +400,7 @@ impl App {
             return self.send_files(paths, form.to);
         };
         self.packs += 1;
-        self.ask_slow(Tag::Packed(self.packs), "file/pack", json!({"path": path, "ignored": form.ignored}));
+        self.ask(Tag::Packed(self.packs), "file/pack", json!({"path": path, "ignored": form.ignored}));
         form.packing = Some((0, self.packs));
         self.over = Some(Over::Send(form));
     }
@@ -432,7 +432,7 @@ impl App {
                 [one] => json!({"to": to, "path": one}),
                 _ => json!({"to": to, "paths": paths}),
             };
-            self.ask_slow(Tag::Say(""), "blob/send", what);
+            self.ask(Tag::Say(""), "blob/send", what);
         }
     }
 }

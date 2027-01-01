@@ -277,6 +277,7 @@ mod tests {
         Notification {
             method: method.to_string(),
             params,
+            answer: None,
         }
     }
 

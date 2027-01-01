@@ -1,6 +1,7 @@
 //! Runs the app: keys, news from the daemon and time go into it; what it
 //! wants done is done here.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::process::Stdio;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -15,12 +16,14 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::{execute, terminal::SetTitle};
 use ratatui::DefaultTerminal;
 
-use crate::app::{App, Effect, Event};
+use crate::app::{App, Effect, Event, Tag};
 use crate::theme::Theme;
 use crate::{text, ui, Args};
 
 enum Msg {
     App(Event),
+    /// What was asked with this number has been answered.
+    Answer(u64, Result<Value, String>),
     /// A connection, `init` done, and the user's id.
     Up(Arc<Client>, String),
     /// It cannot be reached or started.
@@ -89,7 +92,8 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
     std::thread::spawn(move || stay_linked(args, link));
 
     let start = Instant::now();
-    let mut link: Option<(Arc<Client>, Sender<Effect>)> = None;
+    // And what was asked there and isn't answered yet.
+    let mut link: Option<(Arc<Client>, HashMap<u64, Tag>)> = None;
     let mut ever = false;
     let mut title = String::new();
     let mut draw = true;
@@ -137,9 +141,13 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
                 Msg::Up(client, id) => {
                     app.me = id;
                     ever = true;
-                    link = Some((client.clone(), worker(client, tx.clone())));
+                    link = Some((client, HashMap::new()));
                     Event::Linked
                 }
+                Msg::Answer(id, result) => match link.as_mut().and_then(|(_, asked)| asked.remove(&id)) {
+                    Some(tag) => Event::Reply(tag, result),
+                    None => continue,
+                },
                 Msg::Down(why) if ever => {
                     app.say(why);
                     Event::Tick
@@ -163,15 +171,12 @@ fn drive(mut terminal: DefaultTerminal, args: Args, tx: Sender<Msg>, rx: Receive
                         tx.send(Msg::App(Event::Copied(copied))).ok();
                     }
                     Effect::Show(path) => show(&path),
-                    Effect::Ask { slow: true, .. } => {
-                        if let Some((client, _)) = &link {
-                            let (client, tx) = (client.clone(), tx.clone());
-                            std::thread::spawn(move || ask(&client, effect, &tx));
-                        }
-                    }
-                    ask => {
-                        if let Some((_, worker)) = &link {
-                            worker.send(ask).ok();
+                    Effect::Ask { tag, method, params } => {
+                        if let Some((client, asked)) = &mut link {
+                            match client.post(method, params) {
+                                Ok(id) => drop(asked.insert(id, tag)),
+                                Err(e) => drop(tx.send(Msg::App(Event::Reply(tag, Err(e))))),
+                            }
                         }
                     }
                 }
@@ -247,20 +252,6 @@ fn events(batch: Vec<event::Event>) -> Vec<Event> {
     out
 }
 
-fn ask(client: &Client, effect: Effect, tx: &Sender<Msg>) {
-    let Effect::Ask { tag, method, params, .. } = effect else { return };
-    let result = client.request(method, params).map(text::clean_value).map_err(|e| text::clean(&e));
-    tx.send(Msg::App(Event::Reply(tag, result))).ok();
-}
-
-/// Asks one thing after another, so messages leave in the order they were
-/// written.
-fn worker(client: Arc<Client>, tx: Sender<Msg>) -> Sender<Effect> {
-    let (queue, work) = channel();
-    std::thread::spawn(move || work.iter().for_each(|effect| ask(&client, effect, &tx)));
-    queue
-}
-
 /// Reach the daemon, starting it if need be; and again whenever it goes away.
 fn stay_linked(args: Args, tx: Sender<Msg>) {
     let mut wait = Duration::from_millis(500);
@@ -276,7 +267,11 @@ fn stay_linked(args: Args, tx: Sender<Msg>) {
                     tx.send(Msg::App(Event::Note("log".into(), json!({"message": warning})))).ok();
                 }
                 for n in notes {
-                    tx.send(Msg::App(Event::Note(n.method, text::clean_value(n.params)))).ok();
+                    let msg = match n.answer {
+                        Some((id, result)) => Msg::Answer(id, result.map(text::clean_value).map_err(|e| text::clean(&e))),
+                        None => Msg::App(Event::Note(n.method, text::clean_value(n.params))),
+                    };
+                    tx.send(msg).ok();
                 }
                 if tx.send(Msg::App(Event::Lost)).is_err() {
                     return;

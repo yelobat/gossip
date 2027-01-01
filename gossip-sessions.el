@@ -94,6 +94,12 @@ here, and `:asked', whether we are told what is new.")
   (plist-put s :state "ended")
   (dolist (key '(:ask :agent :asked)) (plist-put s key nil)))
 
+(defun gossip-sessions--stopped ()
+  "The daemon is gone.  Without it there is no telling what they do."
+  (mapc #'gossip-sessions--end gossip-sessions--all)
+  (setq gossip-sessions--listed nil)
+  (gossip-sessions--draw-soon))
+
 (defun gossip-sessions--add (s new)
   "Take in what is NEW in S."
   (when (gossip-ui--true (plist-get new :fresh))
@@ -255,7 +261,8 @@ While a reply is written, only that: what is above it can be long."
               (gossip-sessions--tools tools)
               (setq rows (nthcdr (length tools) rows)))
           (pcase who
-            ("note" (insert "\n" (gossip-ui--dim (format "── %s  %s ──" (format-time-string "%H:%M" (gossip-ui--ts row)) (gossip-ui--line (plist-get row :text)))) "\n"))
+            ("note" (insert "\n" (gossip-ui--dim (format "── %s%s ──" (if (> (gossip-ui--ts row) 0) (format-time-string "%H:%M  " (gossip-ui--ts row)) "")
+                                                         (gossip-ui--line (plist-get row :text)))) "\n"))
             ("you" (gossip-sessions--body (gossip-ui--text (plist-get row :text))))
             (_ (gossip-sessions--body (gossip-sessions--rich row))))
           (setq rows (cdr rows)))
