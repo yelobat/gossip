@@ -101,6 +101,10 @@ this computer and is never sent to contacts or shown to agents. gossip keeps it
 only while the session runs and doesn't save it. Without gossip running, nothing
 happens, and the session itself never waits for any of it.
 
+What you write to a session in your own two apps goes into it as your prompt, and
+you can stop it there. Nobody else can do either: gossip refuses agents, and what
+contacts send only ever goes to an inbox.
+
 If your account isn't in the usual place, such as one that gossip keeps in your
 Emacs folder, tell the plugin where: *Account folder* in its settings (`/plugin`).
 

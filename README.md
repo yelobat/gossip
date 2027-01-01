@@ -140,7 +140,7 @@ or a web page, the terminal opens the folder instead.
 | r | write to them: each gets an ordinary message, and isn't told who else did |
 | s | send a file or folder, or the files you marked |
 | a d | accept a file you are offered; decline it, or all you marked |
-| z x | pause something you send, or let it go on; stop it |
+| z x | pause something you send, or let it go on; stop it, or what a session does |
 | l | labels, for people, agents and files; only you see them |
 | M | move to a group; on the name of a group, change it |
 | t | let someone give an agent of yours work, for a while |
@@ -207,9 +207,20 @@ you is also under *Needs you*.
 Tab shows the last few lines, and Enter the whole session, as it is written. In
 there, Tab shows and hides what its tools were given and what came out.
 
-So far you can only look: write to a session, and answer it, in the terminal it
-runs in. Sessions that were open before you installed the plugin show up once you
-restart them.
+Write at the bottom, and it goes into the session as if you had typed it in its
+terminal. While Claude works, it goes in at the next step, and until then it is
+shown as *waiting*. On the page, `r` writes to the session on that line.
+
+- **Commands** such as `/compact` are those of the session. Type `/` and choose
+  one (in Emacs, Tab completes it). What a command asks is answered in the terminal.
+- **Ctrl+X** (`C-c C-k` in Emacs, `x` on the page) stops Claude, and with it the
+  commands it waits for. It can't stop `/compact` or agents in the background.
+- **After Esc in the terminal**, Claude Code takes nothing from gossip until
+  something is typed in that terminal. gossip then shows what was *not sent*.
+
+Questions, such as whether a command may run, are still answered in the terminal
+the session runs in. Sessions that were open before you installed or updated the
+plugin have to be started again.
 
 ### Groups
 
