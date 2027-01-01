@@ -48,10 +48,15 @@
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
   (setq-local bidi-paragraph-direction 'left-to-right)
-  ;; What is not in view is never left unsaid.
-  (setq header-line-format
-        '((:eval (if (pos-visible-in-window-p (point-max)) " "
-                   (propertize " There is more below: SPC" 'face 'gossip-accent-face))))))
+  (add-hook 'post-command-hook #'gossip-answer--say-more nil t))
+
+(defun gossip-answer--say-more ()
+  "Say so if there is more below: what is not in view is never left unsaid."
+  ;; Not while it is drawn: this would end that.
+  (when-let* ((window (get-buffer-window)))
+    (setq header-line-format
+          (unless (pos-visible-in-window-p (point-max) window t)
+            (propertize " There is more below: SPC" 'face 'gossip-accent-face)))))
 
 (defun gossip-answer--now (id)
   "What the session with ID asks, if that can be answered here."
@@ -73,7 +78,8 @@
       (gossip-answer--draw))
     (pop-to-buffer buffer '((display-buffer-reuse-window display-buffer-below-selected)
                             (window-height . (lambda (w) (fit-window-to-buffer w (/ (frame-height) 2))))))
-    (goto-char (point-min))))
+    (goto-char (point-min))
+    (gossip-answer--say-more)))
 
 (defun gossip-answer--name ()
   "Who asks."
@@ -271,6 +277,9 @@
   (let ((all (delq nil (mapcar (lambda (id) (when-let* ((ask (gossip-answer--now id))) (cons id (plist-get ask :id)))) ids))))
     (unless all (user-error "Answer it in the terminal it runs in"))
     (gossip-ensure)
+    (when-let* ((buffer (get-buffer gossip-answer--buffer)))
+      (with-current-buffer buffer
+        (when (and (assoc gossip-answer--id all) (not gossip-answer--writing)) (gossip-answer--close))))
     (pcase-dolist (`(,id . ,ask) all)
       (let ((name (gossip-ui--line (plist-get (gossip-sessions--with id) :name))))
         (gossip-ui--ask 'session/answer (list :id id :ask ask :allow :json-false)

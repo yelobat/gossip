@@ -139,7 +139,7 @@ or a web page, the terminal opens the folder instead.
 | m u U | mark a line; unmark it; unmark all |
 | r | write to them: each gets an ordinary message, and isn't told who else did |
 | s | send a file or folder, or the files you marked |
-| a d | accept a file you are offered; decline it, or all you marked |
+| a d | accept a file you are offered, or answer a session; decline, or refuse, also all you marked |
 | z x | pause something you send, or let it go on; stop it, or what a session does |
 | l | labels, for people, agents and files; only you see them |
 | M | move to a group; on the name of a group, change it |
@@ -147,7 +147,7 @@ or a web page, the terminal opens the folder instead.
 | / | show only a label, a group or a person, or what has some words in it |
 | c | add someone, show your ticket, let an agent in, other names |
 | y k | copy; remove |
-| , | your name, where files are saved, and whose are saved without asking |
+| , | your name, where files are saved, whose are saved without asking, and whether you can allow here what sessions ask |
 | g ? q | ask again; all keys; close |
 
 Keys act on the line with the cursor, or on all lines you marked.
@@ -163,7 +163,7 @@ it. What you write there goes to your agent, not to the other one.
 | Esc | C-c C-l | back to the page |
 | Tab | TAB | next one with something new |
 | Ctrl+O | C-c C-f | send a file or folder; in the terminal, pasting its path works too |
-| F2 F3 F4 | C-c C-a, C-c C-o, C-c C-d | save a file you were sent, save it elsewhere, or decline it |
+| F2 F3 F4 | C-c C-a, C-c C-o, C-c C-d | save a file you were sent, save it elsewhere, or decline it; in a session, F2 answers and F4 refuses |
 | F5 | C-c C-t | let someone give an agent of yours work |
 | Ctrl+Y | C-c C-w | copy the newest code or link; again for the one before |
 | Ctrl+K | C-c C-j | find someone; in the terminal, also anything you can do |
@@ -212,7 +212,8 @@ terminal. While Claude works, it goes in at the next step, and until then it is
 shown as *waiting*. On the page, `r` writes to the session on that line.
 
 - **Commands** such as `/compact` are those of the session. Type `/` and choose
-  one (in Emacs, Tab completes it). What a command asks is answered in the terminal.
+  one (in Emacs, Tab completes it). What a command such as `/model` asks is
+  answered in the terminal.
 - **Ctrl+X** (`C-c C-k` in Emacs, `x` on the page) stops Claude, and with it the
   commands it waits for. It can't stop `/compact` or agents in the background.
 - **After Esc in the terminal**, Claude Code takes nothing from gossip until
@@ -220,9 +221,25 @@ shown as *waiting*. On the page, `r` writes to the session on that line.
 - **If a session ends** before it gets what you wrote, the text is back on its
   last line. The session stays on the page as *ended* until you delete the text.
 
-Questions, such as whether a command may run, are still answered in the terminal
-the session runs in. Sessions that were open before you installed or updated the
-plugin have to be started again.
+**Answering.** When a session asks something, press `a` on its line. You see all of
+what it wants to do, or its question with the choices, and answer with one key.
+`d` refuses at once. The terminal shows the same box meanwhile. Whoever answers
+first counts, and the other box closes.
+
+- **Questions** can be answered here from the start, with your own words too, and
+  so can *refuse*, if you like with what to do instead.
+- **To allow something here** you have to switch that on once. gossip asks the
+  first time, and `,` then `c` changes it. Until then, allow it in the terminal.
+- **Always allow** first shows exactly what would be allowed from then on, for
+  this session or for good.
+- **Some things only the terminal can answer**, such as very long input that
+  can't be shown whole here. gossip then says so.
+- **What a Claude session starts can't answer.** gossip refuses it, and also what
+  it tries to write to a session. This works on Linux only, and a program that
+  means harm can get round it, as any program that runs under your name can.
+
+Sessions that were open before you installed or updated the plugin have to be
+started again.
 
 ### Groups
 

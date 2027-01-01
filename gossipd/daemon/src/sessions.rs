@@ -302,7 +302,7 @@ fn by_the_person(sessions: &Sessions, app: &ClientHandle) -> Result<(), String> 
     if sessions.all.is_empty() {
         return Ok(());
     }
-    let known: Vec<_> = sessions.all.iter().map(|(_, s)| (s.id.clone(), s.claude)).collect();
+    let known: Vec<_> = sessions.all.iter().map(|(_, s)| s.claude).collect();
     match inside::started_by(app.conn(), &known)? {
         Some(at) => Err(format!("this was started by {}, and only you can do that: use gossip in a terminal of your own, or Emacs", sessions.all[at].1.name)),
         None => Ok(()),

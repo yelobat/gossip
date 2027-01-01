@@ -102,8 +102,10 @@ only while the session runs and doesn't save it. Without gossip running, nothing
 happens, and the session itself never waits for any of it.
 
 What you write to a session in your own two apps goes into it as your prompt, and
-you can stop it there. Nobody else can do either: gossip refuses agents, and what
-contacts send only ever goes to an inbox.
+you can stop it there and answer what it asks. Nobody else can: gossip refuses
+agents, and on Linux also other programs that a Claude session started, and what
+contacts send only ever goes to an inbox. Allowing what a session wants to do is
+off until you switch it on in one of the apps.
 
 If your account isn't in the usual place, such as one that gossip keeps in your
 Emacs folder, tell the plugin where: *Account folder* in its settings (`/plugin`).
@@ -188,7 +190,8 @@ gossip-mcp --name api revoke luke                # cut off now
 - Only you can grant trust, with these commands or in the two apps. Agents have
   no tool for it, and gossip refuses them if they ask, so no message can talk
   the agent into trusting someone.
-- Tool permission prompts still appear in the agent's terminal. For
+- Tool permission prompts appear in the agent's terminal and in your two apps,
+  where you can answer them too. Contacts never see them, trusted or not. For
   unattended work, start the session in a more permissive mode. Auto
   mode may still block a `send` that carries sensitive data (e.g. a
   listing of `~`): it doesn't know about gossip trust, and that's the

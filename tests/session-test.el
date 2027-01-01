@@ -774,8 +774,11 @@
     (ut-type "a")
     (dotimes (i 100) (ss-sees (format "step %d.\n" i)))
     (should (= (point) (point-min)))
-    (should-not (pos-visible-in-window-p (point-max)))
-    (should (string-search "more below" (format "%s" (eval (cadr (car header-line-format)) t))))))
+    (should (string-search "more below" header-line-format))
+    ;; Without a screen Emacs says that nothing is in view.
+    (cl-letf (((symbol-function 'pos-visible-in-window-p) (lambda (&rest _) t)))
+      (gossip-answer--say-more))
+    (should-not header-line-format)))
 
 (ert-deftest ss-questions-are-answered ()
   (ss-asked nil
@@ -825,7 +828,11 @@
      (ut-type "C-c C-a") (ut-type "y")
      (should (equal (ss-said) '(:id "s-1" :ask 9 :allow t)))
      (should (derived-mode-p 'gossip-session-mode))
+     ;; A box for it that is still there is closed first: it was refused here.
+     (ut-type "C-c C-a") (ut-type "q")
+     (should (get-buffer "*gossip answer*"))
      (ut-type "C-c C-d")
+     (should-not (get-buffer "*gossip answer*"))
      (should (equal (ss-said) '(:id "s-1" :ask 9 :allow :json-false))))))
 
 (ert-deftest ss-what-only-the-terminal-can-answer ()

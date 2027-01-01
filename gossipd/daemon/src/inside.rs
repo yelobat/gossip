@@ -6,10 +6,10 @@
 /// The two ports of a connection: theirs and ours.
 pub type Ports = (u16, u16);
 
-/// The one of `sessions` (id and process of Claude Code) that started the
-/// program at the other end, or what started us if there is no connection.
+/// Which process of Claude Code in `sessions` started the program at the other
+/// end, or the one that started us if there is no connection.
 #[cfg(target_os = "linux")]
-pub fn started_by(conn: Option<Ports>, sessions: &[(String, Option<u64>)]) -> Result<Option<usize>, String> {
+pub fn started_by(conn: Option<Ports>, sessions: &[Option<u64>]) -> Result<Option<usize>, String> {
     let who = match conn {
         Some(ports) => holders(ports),
         None => vec![std::os::unix::process::parent_id()],
@@ -17,13 +17,14 @@ pub fn started_by(conn: Option<Ports>, sessions: &[(String, Option<u64>)]) -> Re
     if who.is_empty() {
         return Err("gossip can't tell which program this comes from, so it isn't passed on".into());
     }
-    Ok(who.into_iter().find_map(|pid| above(pid).find_map(|pid| sessions.iter().position(|(id, claude)| *claude == Some(pid.into()) || says(pid, id)))))
+    let at = |claude: u64| sessions.iter().position(|s| *s == Some(claude));
+    Ok(who.into_iter().flat_map(above).find_map(|pid| at(pid.into()).or_else(|| at(says(pid)?))))
 }
 
 // ponytail: only Linux tells us, and the switch says so; GetExtendedTcpTable on
 // Windows and libproc on macOS would.
 #[cfg(not(target_os = "linux"))]
-pub fn started_by(_: Option<Ports>, _: &[(String, Option<u64>)]) -> Result<Option<usize>, String> {
+pub fn started_by(_: Option<Ports>, _: &[Option<u64>]) -> Result<Option<usize>, String> {
     Ok(None)
 }
 
@@ -55,11 +56,13 @@ fn above(pid: u32) -> impl Iterator<Item = u32> {
     std::iter::successors(Some(pid), parent).take(1000)
 }
 
-/// Whether it runs with what Claude Code tells its programs about session `id`.
+/// The process of Claude Code that started it, as it tells its programs: also
+/// those that go on without what started them.
 #[cfg(target_os = "linux")]
-fn says(pid: u32, id: &str) -> bool {
-    let all = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-    all.split(|b| *b == 0).any(|v| v.strip_prefix(b"CLAUDE_CODE_SESSION_ID=") == Some(id.as_bytes()))
+fn says(pid: u32) -> Option<u64> {
+    let all = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let said = all.split(|b| *b == 0).find_map(|v| v.strip_prefix(b"CLAUDE_PID="))?;
+    std::str::from_utf8(said).ok()?.parse().ok()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -75,7 +78,7 @@ mod tests {
         let ports = (theirs.local_addr().unwrap().port(), here.local_addr().unwrap().port());
         let me = std::process::id();
         assert_eq!(holders(ports), [me]);
-        let known = |pid: u32| vec![("a".to_string(), None), ("b".to_string(), Some(u64::from(pid)))];
+        let known = |pid: u32| vec![None, Some(u64::from(pid))];
         assert_eq!(started_by(Some(ports), &known(me)), Ok(Some(1)));
         assert_eq!(started_by(Some(ports), &known(std::os::unix::process::parent_id())), Ok(Some(1)));
         assert_eq!(started_by(Some(ports), &known(0)), Ok(None));
@@ -86,11 +89,12 @@ mod tests {
 
     #[test]
     fn a_program_says_which_session_it_is_of() {
-        let mut child = Command::new("sleep").arg("20").env("CLAUDE_CODE_SESSION_ID", "s-7").stdin(Stdio::null()).spawn().unwrap();
-        assert!(above(child.id()).any(|p| p == std::process::id()));
-        let said = (says(child.id(), "s-7"), says(child.id(), "s-77"));
+        let mut child = Command::new("sleep").arg("20").env("CLAUDE_PID", "4711").stdin(Stdio::null()).spawn().unwrap();
+        let ours = above(child.id()).any(|p| p == std::process::id());
+        // It has that a moment after it is there.
+        let said = (0..200).find_map(|_| says(child.id()).or_else(|| (std::thread::sleep(std::time::Duration::from_millis(10)), None).1));
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(said, (true, false));
+        assert_eq!((ours, said), (true, Some(4711)));
     }
 }

@@ -28,10 +28,13 @@ const SHORTER: &str = "the conversation was made shorter";
 #[derive(Default)]
 pub struct Session {
     pub about: serde_json::Map<String, Value>,
-    /// What it wants to do, by the number that the plugin gave it; without one it
-    /// is answered in the terminal only. The person is asked only if nothing
-    /// else, such as a hook of theirs, answers: Claude Code then says that it waits.
+    /// What it wants to do, by the number that the plugin gave it: it says when
+    /// each is over. Those with an `id` can be answered here. The person is asked
+    /// only if nothing else, such as a hook of theirs, answers: Claude Code then
+    /// says that it waits.
     wants: Vec<(Option<u64>, Value)>,
+    /// What Claude Code says that it waits for.
+    waits: String,
     /// The plugin counts from 1 each time it is loaded. Outside, no number comes
     /// twice: what was answered must not be taken for an answer to another.
     pub first: u64,
@@ -309,7 +312,7 @@ impl Session {
             }
             "state" => {
                 if event["status"] != "waiting" {
-                    self.wants.clear();
+                    self.wants.retain(|(n, _)| n.is_some());
                 }
                 let state = match event["status"].as_str()? {
                     "busy" => "working",
@@ -318,7 +321,8 @@ impl Session {
                 };
                 let mut new = json!({"state": state});
                 if state == "asks" {
-                    new["ask"] = self.asks().unwrap_or_else(|| json!({"text": event["waitingFor"].as_str().map_or("something".into(), line)}));
+                    self.waits = event["waitingFor"].as_str().map_or("something".into(), line);
+                    new["ask"] = self.asks();
                 }
                 if state == "working" && self.about.get("state").is_none_or(|s| s == "idle") && !self.writing.is_empty() {
                     // Nothing came of what was written before.
@@ -331,18 +335,17 @@ impl Session {
             }
             "ask" => {
                 let n = event["n"].as_u64().map(|n| n + self.first);
-                // Of those that only the terminal answers, we don't hear when they are over.
-                self.wants.retain(|(old, _)| old.is_some() && *old != n);
+                // Of one without a number nobody says when it is over.
+                self.wants.retain(|(old, _)| old.is_some());
                 self.wants.push((n, request(event, n)));
                 self.now_asks()
             }
             "asked" => {
                 let at = self.wants.iter().position(|(n, _)| n.is_some_and(|n| event["n"] == n - self.first))?;
-                let (_, mut ask) = self.wants.remove(at);
-                // Some things only the terminal may allow: then it still waits there.
-                if event["here"] == true {
-                    ask.as_object_mut()?.remove("id");
-                    self.wants.push((None, ask));
+                match event["here"] == true {
+                    // It may still be open in the terminal.
+                    true => drop(self.wants[at].1.as_object_mut()?.remove("id")),
+                    false => drop(self.wants.remove(at)),
                 }
                 self.now_asks()
             }
@@ -391,21 +394,20 @@ impl Session {
         Some(order)
     }
 
-    /// What the person is asked first, and how many more there are.
-    fn asks(&self) -> Option<Value> {
-        let held = self.wants.iter().filter(|(n, _)| n.is_some());
-        let (_, first) = held.clone().next().or(self.wants.first())?;
-        let mut ask = first.clone();
-        let more = held.count().saturating_sub(1);
-        if more > 0 {
-            ask["more"] = json!(more);
+    /// What the person is asked: first what they can answer here. And how many
+    /// more there are.
+    fn asks(&self) -> Value {
+        let first = self.wants.iter().find(|(_, ask)| !ask["id"].is_null()).or(self.wants.first());
+        let mut ask = first.map_or_else(|| json!({"text": self.waits}), |(_, ask)| ask.clone());
+        if self.wants.len() > 1 {
+            ask["more"] = json!(self.wants.len() - 1);
         }
-        Some(ask)
+        ask
     }
 
     /// That, if Claude Code has said that it waits.
     fn now_asks(&mut self) -> Option<Value> {
-        let ask = self.asks().filter(|_| self.about.get("state").is_some_and(|s| s == "asks"))?;
+        let ask = self.about.get("state").filter(|s| *s == "asks").map(|_| self.asks())?;
         self.about.insert("ask".into(), ask.clone());
         Some(json!({"state": "asks", "ask": ask}))
     }
@@ -566,30 +568,41 @@ mod tests {
         let ask = |n: u64, command: &str| json!({"is": "ask", "n": n, "whole": true, "tool": "Bash", "input": {"command": command}});
         let now = |v: Option<Value>| v.map(|v| (v["ask"]["id"].as_u64(), v["ask"]["text"].as_str().unwrap().to_string(), v["ask"]["more"].as_u64()));
         let waits = json!({"is": "state", "status": "waiting", "waitingFor": "permission prompt"});
-        let over = |n: u64, here: bool| json!({"is": "asked", "n": n, "here": here});
+        let over = |n: u64| json!({"is": "asked", "n": n});
+        let free = |n: u64| json!({"is": "asked", "n": n, "here": true});
+        let is = |id: Option<u64>, text: &str, more: Option<u64>| Some((id, text.to_string(), more));
         let mut s = after(&[ask(1, "one"), waits.clone()]);
-        let (one, two) = ((Some(1), "one".to_string(), None), (Some(2), "two".to_string(), None));
-        assert_eq!(now(s.take(&ask(2, "two"), 1.0)), Some((Some(1), "one".into(), Some(1))));
-        assert_eq!(now(s.take(&over(1, false), 1.0)), Some(two.clone()));
-        assert_eq!(s.take(&over(1, false), 1.0), None);
+        assert_eq!(now(s.take(&ask(2, "two"), 1.0)), is(Some(1), "one", Some(1)));
+        assert_eq!(now(s.take(&over(1), 1.0)), is(Some(2), "two", None));
+        assert_eq!(s.take(&over(1), 1.0), None);
         // Allowed here, but Claude Code still waits: that is for its terminal.
-        assert_eq!(now(s.take(&over(2, true), 1.0)), Some((None, "two".into(), None)));
-        assert_eq!(now(s.take(&ask(3, "three"), 1.0)), Some((Some(3), "three".into(), None)));
-        // Once it goes on, none of them is open.
+        assert_eq!(now(s.take(&free(2), 1.0)), is(None, "two", None));
+        // First what can be answered here.
+        assert_eq!(now(s.take(&ask(3, "three"), 1.0)), is(Some(3), "three", Some(1)));
+        assert_eq!(now(s.take(&over(3), 1.0)), is(None, "two", None));
+        assert_eq!(now(s.take(&ask(3, "three"), 1.0)), is(Some(3), "three", Some(1)));
+        assert_eq!(now(s.take(&over(2), 1.0)), is(Some(3), "three", None));
+        assert_eq!(now(s.take(&free(3), 1.0)), is(None, "three", None));
+        // None is shown unless it waits; the plugin says which are over.
         s.take(&json!({"is": "state", "status": "busy"}), 2.0);
         assert!(s.whole()["ask"].is_null());
-        assert_eq!(s.take(&over(3, false), 2.0), None);
+        assert_eq!(s.take(&over(3), 2.0), None);
         assert_eq!(s.take(&waits, 2.0).unwrap()["ask"], json!({"text": "permission prompt"}));
         // By the number that goes outside, and never one from before.
         s.first = 100;
-        assert_eq!(now(s.take(&ask(1, "one"), 1.0)), Some((Some(101), "one".into(), None)));
+        assert_eq!(now(s.take(&ask(1, "one"), 1.0)), is(Some(101), "one", None));
         assert_eq!(s.answer(&json!({"ask": 101, "allow": true, "always": "session"})), Some(json!({"do": "answer", "n": 1, "allow": true, "always": "session"})));
         assert_eq!(s.answer(&json!({"ask": 1, "allow": true})), None);
-        assert_eq!(s.take(&over(1, false), 1.0), None);
-        assert!(s.wants.is_empty());
+        // The last one is over, but Claude Code hasn't said so yet: nothing else
+        // is taken for it.
+        assert_eq!(now(s.take(&over(1), 1.0)), is(None, "permission prompt", None));
+        assert!(s.whole()["ask"]["id"].is_null(), "{}", s.whole()["ask"]);
         // In the order they came, also if Claude Code says later that it waits.
-        let mut s = after(&[ask(1, "one"), ask(2, "two"), over(2, false)]);
-        assert_eq!(now(s.take(&waits, 3.0)), Some(one));
+        let mut s = after(&[ask(1, "one"), ask(2, "two"), over(2)]);
+        assert_eq!(now(s.take(&waits, 3.0)), is(Some(1), "one", None));
+        // An agent in the background asks while Claude goes on.
+        let mut s = after(&[json!({"is": "state", "status": "busy"}), ask(1, "one"), free(1), json!({"is": "state", "status": "idle"})]);
+        assert_eq!(now(s.take(&waits, 3.0)), is(None, "one", None));
     }
 
     fn row(door: &str, uuid: &str, text: &str) -> Value {
