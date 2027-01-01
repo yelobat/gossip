@@ -571,7 +571,9 @@ Return whether it is open."
            (left (- (length lines) gossip-status--few)))
       (dolist (l (seq-take lines gossip-status--few)) (gossip-status--fact "" (string-replace "\t" "    " l)))
       (when (> left 0) (gossip-status--fact "" (format "and %d more lines" left) 'gossip-dim-face)))
-    (gossip-status--fact "" "Answer it in the terminal" 'gossip-dim-face)))
+    (let ((more (or (plist-get (plist-get s :ask) :more) 0)))
+      (when (> more 0) (gossip-status--fact "" (format "and %d more after this" more) 'gossip-dim-face)))
+    (gossip-status--fact "" (if (plist-get (plist-get s :ask) :id) "a answers it, d refuses" "Answer it in the terminal") 'gossip-dim-face)))
 
 (defun gossip-status--people (id title people &optional also)
   "Add the section ID: TITLE, PEOPLE as far as they are shown, and ALSO."
@@ -1344,28 +1346,34 @@ If that is what is shown, show everything again."
 
 (defun gossip-status--offer ()
   "The offer that is marked or at point, or else the oldest one."
-  (let* ((chosen (gossip-status--chosen)) (files (gossip-status--files-in chosen)))
-    (when (seq-some (lambda (on) (and (eq (car on) 'session) (plist-get (gossip-sessions--with (cdr on)) :ask))) chosen)
-      (user-error "Answer it in the terminal it runs in"))
+  (let ((files (gossip-status--files-in (gossip-status--chosen))))
     (or (if files (seq-find (lambda (f) (gossip-status--state-p f "asked")) files) (car (gossip-status--offers)))
         (user-error "No file is waiting for an answer"))))
 
+(defun gossip-status--that-ask ()
+  "The ids of the sessions, marked or at point, that ask something."
+  (cl-loop for (kind . id) in (gossip-status--chosen)
+           when (and (eq kind 'session) (plist-get (gossip-sessions--with id) :ask)) collect id))
+
 (defun gossip-status-accept ()
-  "Save the file that is offered."
+  "Answer what a session asks, or save the file that is offered."
   (interactive nil gossip-status-mode)
-  (gossip-status--accepting (gossip-status--offer)))
+  (if-let* ((ids (gossip-status--that-ask))) (gossip-answer ids)
+    (gossip-status--accepting (gossip-status--offer))))
 
 (defun gossip-status-decline ()
   "Decline the file at point, or those that are marked; their senders are told.
-Anywhere else, ask about the oldest one."
+Or refuse what a session asks.  Anywhere else, ask about the oldest file."
   (interactive nil gossip-status-mode)
-  (if-let* ((files (seq-filter (lambda (f) (gossip-status--state-p f "asked")) (gossip-status--files-in (gossip-status--chosen)))))
-      (progn
-        (mapc #'gossip-status--decline files)
-        (setq gossip-status--marked nil)
-        (gossip-status--draw))
-    ;; The menu says which file it is.
-    (gossip-status--accepting (gossip-status--offer))))
+  (let ((files (seq-filter (lambda (f) (gossip-status--state-p f "asked")) (gossip-status--files-in (gossip-status--chosen))))
+        (sessions (gossip-status--that-ask)))
+    (cond (files (mapc #'gossip-status--decline files))
+          (sessions (gossip-answer-refuse sessions))
+          ;; The menu says which file it is.
+          (t (gossip-status--accepting (gossip-status--offer))))
+    (when (or files sessions)
+      (setq gossip-status--marked nil)
+      (gossip-status--draw))))
 
 (defun gossip-status--decline (f)
   "Decline F, which is offered."
@@ -1654,6 +1662,7 @@ Anywhere else, ask about the oldest one."
      `(("n" "My name" ,gossip-status--me ,(lambda () (call-interactively #'gossip-set-name) (gossip-status--fetch)))
        ("d" "Folder for received files" "" ,(lambda () (call-interactively #'gossip-set-downloads-directory)))
        ("b" "Back up my profile" "" ,(lambda () (call-interactively #'gossip-export-profile)))
+       ("c" "Allow here what Claude asks to do" ,(if gossip-answer--approving "on" "off") ,#'gossip-answer-switch)
        ("1" "Files from everyone: ask me" "" ,(lambda () (gossip-set-file-policy "ask")))
        ("2" "Files from everyone: save them" "" ,(lambda () (gossip-set-file-policy "accept")))
        ("3" "Files from everyone: don't take them" "" ,(lambda () (gossip-set-file-policy "reject")))
@@ -1681,8 +1690,8 @@ Anywhere else, ask about the oldest one."
     ("y" "copy" gossip-status-copy)]
    ["Files"
     ("s" "send" gossip-status-send)
-    ("a" "accept" gossip-status-accept)
-    ("d" "decline" gossip-status-decline)
+    ("a" "accept; answer a session" gossip-status-accept)
+    ("d" "decline; refuse" gossip-status-decline)
     ("z" "pause, or go on" gossip-status-pause)
     ("x" "stop" gossip-status-stop)]
    ["Move and mark"

@@ -107,7 +107,7 @@
     (st-is "only-release"))
   (st-with 120
     (st-answer '(:identity/get (:node-id "gsp1-me" :display-name "luke") :contact/list [] :conversation/list [] :group/list []
-                 :label/list (:labels [] :on nil) :trust/list [] :file/recent [] :msg/recent [] :session/list []))
+                 :label/list (:labels [] :on nil) :trust/list [] :file/recent [] :msg/recent [] :session/approving (:on :json-false) :session/list []))
     (st-is "empty")))
 
 (ert-deftest st-the-cursor-and-the-marks-stay-on-what-they-were-on ()

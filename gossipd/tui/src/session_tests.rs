@@ -53,7 +53,7 @@ fn what_it_asks_needs_you() {
     assert!(here(&mut d).contains("asks"), "{}", here(&mut d));
     let page = text(&mut d);
     let needs = &page[..page.find("Sessions").unwrap()];
-    assert!(needs.contains("Needs you (4)") && needs.contains("rm -r cache") && needs.contains("Answer it in the terminal"), "{page}");
+    assert!(needs.contains("Needs you (4)") && needs.contains("rm -r cache") && needs.contains("a answers it, d refuses"), "{page}");
     // Answered there.
     d.note("session/changed", json!({"id": "s-2", "name": "site", "folder": "/srv/docs", "state": "working", "last": "Bash: Remove the old build", "ts": 5.0}));
     assert!(text(&mut d).contains("Needs you (3)"));
@@ -658,14 +658,251 @@ fn f5_asks_for_everything_again() {
     d.sees("Two of them");
 }
 
-/// It is about a command, not about somebody's file.
+/// The page with the cursor on the session that asks, and allowing switched on.
+fn asked(width: u16, height: u16) -> Desk {
+    let mut d = desk(width);
+    d.app.size = (width, height);
+    d.note("session/approving", json!({"on": true}));
+    to(&mut d, "site asks");
+    d
+}
+
+fn asks(ask: Value) -> Value {
+    json!({"id": "s-2", "name": "site", "folder": "/srv/docs", "state": "asks", "last": "", "ts": 5.0, "takes": true, "ask": ask})
+}
+
+/// What was answered, and nothing else was.
+fn said(d: &mut Desk) -> Value {
+    let (_, params) = d.take("session/answer").expect("nothing was answered");
+    assert!(d.take("session/answer").is_none());
+    params
+}
+
 #[test]
-fn a_question_is_answered_where_it_is_asked() {
+fn what_it_asks_is_answered_on_the_page() {
+    let mut d = asked(100, 30);
+    keys(&mut d, "a");
+    for what in ["site asks: Bash: Remove the old build", "rm -r dist", "rm -r cache", "y  Allow it, this once", "a  Always allow", "n  Refuse it", "w  Refuse it, and say what to do instead"] {
+        d.sees(what);
+    }
+    assert!(d.take("session/answer").is_none());
+    keys(&mut d, "y");
+    assert_eq!(said(&mut d), json!({"id": "s-2", "ask": 7, "allow": true}));
+    assert!(d.app.over.is_none());
+
+    // What it may do from then on is shown before it may.
+    keys(&mut d, "a");
+    d.misses("Bash(rm -r *)");
+    keys(&mut d, "a");
+    for what in ["without asking", "Bash(rm -r *)", "y  Allow it in this session", "g  Allow it for good", "in this folder"] {
+        d.sees(what);
+    }
+    assert!(d.take("session/answer").is_none());
+    keys(&mut d, "g");
+    assert_eq!(said(&mut d), json!({"id": "s-2", "ask": 7, "allow": true, "always": "saved"}));
+    keys(&mut d, "aay");
+    assert_eq!(said(&mut d)["always"], "session");
+
+    keys(&mut d, "an");
+    assert_eq!(said(&mut d), json!({"id": "s-2", "ask": 7, "allow": false}));
+    keys(&mut d, "d");
+    assert_eq!(said(&mut d), json!({"id": "s-2", "ask": 7, "allow": false}));
+    keys(&mut d, "aw");
+    d.sees("instead");
+    keys(&mut d, "Use make\n");
+    assert_eq!(said(&mut d), json!({"id": "s-2", "ask": 7, "allow": false, "text": "Use make"}));
+    // Without always there is none.
+    d.note("session/changed", asks(json!({"id": 8, "kind": "allow", "tool": "Bash", "text": "x", "input": "x"})));
+    keys(&mut d, "a");
+    d.misses("Always");
+    keys(&mut d, "a");
+    assert!(d.take("session/answer").is_none() && d.app.over.is_some());
+    // What is pasted is no key.
+    d.go(Event::Paste("y\n".into()));
+    assert!(d.take("session/answer").is_none());
+}
+
+#[test]
+fn allowing_is_off_until_it_is_switched_on() {
+    let mut d = asked(100, 30);
+    d.note("session/approving", json!({"on": false}));
+    keys(&mut d, "a");
+    d.misses("Always allow");
+    keys(&mut d, "y");
+    d.sees("Allow things from here?");
+    assert!(d.take("session/answer").is_none() && d.take("session/approving").is_none());
+    d.key(KeyCode::Esc, NONE);
+    assert!(d.app.over.is_none());
+    keys(&mut d, "ayy");
+    assert_eq!(d.take("session/approving").unwrap().1, json!({"on": true}));
+    // That was a yes to the switch, not to the command.
+    assert!(d.take("session/answer").is_none());
+    d.sees("rm -r cache");
+    d.note("session/approving", json!({"on": true}));
+    keys(&mut d, "y");
+    assert_eq!(said(&mut d)["allow"], true);
+    // Refusing needs no switch.
+    d.note("session/approving", json!({"on": false}));
+    keys(&mut d, "d");
+    assert_eq!(said(&mut d)["allow"], false);
+    // And in the settings, both ways.
+    keys(&mut d, ",c");
+    d.sees("Allow things from here?");
+    keys(&mut d, "y");
+    assert_eq!(d.take("session/approving").unwrap().1, json!({"on": true}));
+    d.note("session/approving", json!({"on": true}));
+    assert!(d.app.over.is_none());
+    keys(&mut d, ",c");
+    assert_eq!(d.take("session/approving").unwrap().1, json!({"on": false}));
+}
+
+/// What one reads is what one answers.
+#[test]
+fn another_request_is_never_answered_by_mistake() {
+    let next = json!({"id": 8, "kind": "allow", "tool": "Bash", "text": "Push", "input": "git push"});
+    let mut d = asked(100, 30);
+    keys(&mut d, "a");
+    d.note("session/changed", asks(next.clone()));
+    assert!(d.app.over.is_none() && d.app.toast.as_ref().is_some_and(|t| t.text.contains("no longer asks")), "the box is still there");
+    keys(&mut d, "y");
+    assert!(d.take("session/answer").is_none());
+    // Others that come behind it change nothing.
+    d.note("session/changed", asks(next.clone()));
+    keys(&mut d, "a");
+    let mut more = next.clone();
+    more["more"] = json!(2);
+    d.note("session/changed", asks(more));
+    d.sees("git push");
+    d.sees("2 more");
+    d.note("session/gone", json!({"id": "s-2"}));
+    assert!(d.app.over.is_none());
+    // What one was writing is kept.
+    let mut d = asked(100, 30);
+    keys(&mut d, "awUse make");
+    d.note("session/changed", asks(next));
+    assert!(d.app.over.is_none());
+    keys(&mut d, "\n");
+    d.sees("Use make");
+}
+
+#[test]
+fn all_that_will_run_can_be_read() {
+    for (w, h) in [(60, 12), (100, 30)] {
+        let mut d = asked(w, h);
+        let input: Vec<String> = (0..100).map(|i| format!("step {i}.")).collect();
+        d.note("session/changed", asks(json!({"id": 9, "kind": "allow", "tool": "Bash", "text": "x", "input": input.join("\n")})));
+        keys(&mut d, "a");
+        d.sees("step 0.");
+        d.sees("more lines");
+        d.sees("n  Refuse it");
+        d.misses("step 99.");
+        let mut seen = d.screen();
+        for _ in 0..100 {
+            d.key(KeyCode::PageDown, NONE);
+            seen += &d.screen();
+        }
+        d.sees("step 99.");
+        d.misses("more lines");
+        for i in 0..100 {
+            assert!(seen.contains(&format!("step {i}.")), "step {i} is never shown");
+        }
+        d.key(KeyCode::PageUp, NONE);
+        d.sees("more lines");
+        keys(&mut d, "n");
+        assert_eq!(said(&mut d)["ask"], 9);
+    }
+}
+
+fn question(text: &str, options: &[(&str, &str)], many: bool) -> Value {
+    json!({"question": text, "options": options, "many": many})
+}
+
+#[test]
+fn questions_are_answered() {
+    let mut d = asked(80, 24);
+    d.note("session/approving", json!({"on": false}));
+    let one = question("Which colour?", &[("Red", "warm, and seen from far away"), ("Blue", "")], false);
+    d.note("session/changed", asks(json!({"id": 9, "kind": "question", "tool": "Question", "text": "Which colour?", "input": "", "questions": [one]})));
+    keys(&mut d, "a");
+    for what in ["Which colour?", "1. Red: warm, and seen from far away", "2  Blue", "o  Something else", "n  Don't answer"] {
+        d.sees(what);
+    }
+    keys(&mut d, "2");
+    assert_eq!(said(&mut d), json!({"id": "s-2", "ask": 9, "allow": true, "answers": ["Blue"]}));
+    keys(&mut d, "ao");
+    d.sees("Which colour?");
+    d.key(KeyCode::Esc, NONE);
+    d.sees("2  Blue");
+    keys(&mut d, "oGreen, as grass\n");
+    assert_eq!(said(&mut d)["answers"], json!(["Green, as grass"]));
+    keys(&mut d, "an");
+    assert_eq!(said(&mut d), json!({"id": "s-2", "ask": 9, "allow": false}));
+
+    // One after the other, and several answers to one of them.
+    let sizes = question("Which sizes?", &[("S", ""), ("M", ""), ("L", "")], true);
+    let last = question("When?", &[("Now", ""), ("Later", "")], false);
+    d.note("session/changed", asks(json!({"id": 10, "kind": "question", "tool": "Question", "text": "x", "input": "", "questions": [sizes, last]})));
+    keys(&mut d, "a");
+    d.sees("1 of 2");
+    keys(&mut d, "132");
+    d.sees("[x] S");
+    keys(&mut d, "2");
+    d.sees("[ ] M");
+    assert!(d.take("session/answer").is_none());
+    keys(&mut d, "\n");
+    d.sees("2 of 2");
+    d.sees("When?");
+    keys(&mut d, "1");
+    assert_eq!(said(&mut d)["answers"], json!(["S, L", "Now"]));
+    // None of them is no answer; with own words.
+    keys(&mut d, "a");
+    keys(&mut d, "\n");
+    d.sees("1 of 2");
+    keys(&mut d, "1oXXL\n");
+    d.sees("When?");
+    d.key(KeyCode::Down, NONE);
+    keys(&mut d, "\n");
+    assert_eq!(said(&mut d)["answers"], json!(["S, XXL", "Later"]));
+}
+
+#[test]
+fn a_plan_is_approved() {
+    let mut d = asked(80, 24);
+    d.note("session/changed", asks(json!({"id": 9, "kind": "plan", "tool": "Plan", "text": "Greet them", "input": "# Greet them\n\n1. Write hello.txt"})));
+    keys(&mut d, "a");
+    d.sees("1. Write hello.txt");
+    d.misses("Always");
+    keys(&mut d, "y");
+    assert_eq!(said(&mut d), json!({"id": "s-2", "ask": 9, "allow": true}));
+}
+
+#[test]
+fn it_is_answered_in_the_session_too() {
+    let mut d = open(80);
+    let ask = json!({"id": 9, "kind": "allow", "tool": "Bash", "text": "Remove it", "input": "rm -r old"});
+    let now = json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "asks", "last": "", "ts": 5.0, "takes": true, "ask": ask});
+    d.note("session/approving", json!({"on": true}));
+    d.note("session/changed", now);
+    d.sees("F2");
+    d.misses("in the terminal");
+    d.key(KeyCode::F(2), NONE);
+    keys(&mut d, "y");
+    assert_eq!(said(&mut d), json!({"id": "s-1", "ask": 9, "allow": true}));
+    d.key(KeyCode::F(4), NONE);
+    assert_eq!(said(&mut d), json!({"id": "s-1", "ask": 9, "allow": false}));
+    // And back to what one was writing.
+    d.sees("To physics");
+}
+
+/// Some can only be answered where the session runs.
+#[test]
+fn what_only_the_terminal_can_answer_is_not_answered_here() {
     for key in ["a", "d"] {
-        let mut d = desk(120);
-        to(&mut d, "site asks");
+        let mut d = asked(120, 30);
+        d.note("session/changed", asks(json!({"tool": "Bash", "text": "x", "input": "x"})));
         keys(&mut d, key);
         assert!(d.app.over.is_none() && d.app.toast.as_ref().is_some_and(|t| t.text.contains("terminal it runs in")), "{key}");
+        assert!(d.take("session/answer").is_none());
     }
 }
 

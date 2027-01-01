@@ -134,6 +134,7 @@ impl App {
             choice('n', "My name", self.name.clone(), Action::Prompt(What::MyName)),
             choice('d', "Folder for received files", "", Action::Downloads),
             choice('b', "Back up my profile", "", Action::Backup),
+            choice('c', "Allow here what Claude asks to do", if self.approving { "on" } else { "off" }, Action::Approving(!self.approving)),
             choice('1', "Files from everyone: ask me", "", Action::FilesFromAll("ask")),
             choice('2', "Files from everyone: save them", "", Action::FilesFromAll("accept")),
             choice('3', "Files from everyone: don't take them", "", Action::FilesFromAll("reject")),

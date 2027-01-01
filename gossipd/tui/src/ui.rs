@@ -10,7 +10,7 @@ use ratatui::style::Style;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{account, join, words, App, Choice, Did, Form, Over, Page, Person, Session, Talk, What, COMMANDS, VIEW};
+use crate::app::{about_approving, account, join, words, Answer, App, Choice, Did, Form, Over, Page, Person, Session, Talk, What, COMMANDS, VIEW};
 use crate::edit::Edit;
 use crate::page::{fate, state, Ink, Line, On, FEW};
 use crate::theme::Theme;
@@ -321,7 +321,7 @@ fn blocks(app: &App, s: &Session, theme: Theme, width: u16, need: usize) -> Vec<
         let mut all = vec![blank()];
         all.extend(para(&format!("{} asks: {}", s.name, ask.line), width, theme.accent()));
         all.extend(quote(&ask.input, width, theme.text()));
-        all.extend(para("Answer it in the terminal it runs in.", width, theme.dim()));
+        all.extend(para(if ask.id.is_some() { "F2 answers it, F4 refuses." } else { "Answer it in the terminal it runs in." }, width, theme.dim()));
         blocks.push(only(Spot::Ask, all));
     }
     let by = |r: &Did| if r.who == "tool" { "claude".to_string() } else { r.who.clone() };
@@ -686,6 +686,8 @@ fn talk_keys(app: &App) -> &'static [(&'static str, &'static str)] {
         &[("↑ ↓", "choose"), ("Tab, Enter", "fill in")]
     } else if !app.slashes().is_empty() {
         &[("↑ ↓", "choose"), ("Tab", "fill in"), ("Enter", "run")]
+    } else if app.reading().and_then(|s| s.ask.as_ref()).is_some_and(|a| a.id.is_some()) {
+        &[("F2", "answer"), ("F4", "refuse"), ("Esc", "back"), ("Tab", "what it did"), ("↑ ↓", "scroll"), ("Ctrl+K", "find"), ("F1", "all keys")]
     } else if app.reading().is_some_and(|s| s.here() && s.no().is_none() && s.state != "idle") {
         &[("Esc", "back"), ("Ctrl+X", "stop it"), ("Tab", "what it did"), ("↑ ↓", "scroll"), ("Ctrl+Y", "copy the code"), ("Ctrl+K", "find"), ("F1", "all keys")]
     } else if app.reading().is_some() {
@@ -864,7 +866,7 @@ fn overlay(app: &App, pen: &mut Pen, over: &Over) -> (u16, Option<(u16, u16)>) {
             }
             r
         }
-        Over::Pick { title, list, pick } => several(app, pen, &[row([(title, t.head())])], list, *pick),
+        Over::Pick { title, list, pick } => several(app, pen, &[row([(title, t.head())])], list, *pick, CHOOSE),
         Over::Trust { agent, id, until, pick } => {
             let (title, about, list) = app.trust_panel(agent, id, *until);
             let mut rows: Vec<Row> = para(&title, w, t.head()).collect();
@@ -872,9 +874,15 @@ fn overlay(app: &App, pen: &mut Pen, over: &Over) -> (u16, Option<(u16, u16)>) {
             if h as usize > list.len() + 9 {
                 rows.extend(para(&about, w, t.dim()));
             }
-            several(app, pen, &rows, &list, (*pick).min(list.len() - 1))
+            several(app, pen, &rows, &list, (*pick).min(list.len() - 1), CHOOSE)
         }
         Over::Send(form) => sending(app, pen, form),
+        Over::Answer(a) => answering(app, pen, a),
+        Over::Switch { pick, .. } => {
+            let mut rows = vec![row([("Allow things from here?", t.head())])];
+            rows.extend(para(about_approving(), w, t.text()));
+            several(app, pen, &rows, &app.switches(), *pick, CHOOSE)
+        }
         Over::Ask { what, edit, pick, pasted } => {
             let list = if what.takes_path() { paths::complete(&edit.text) } else { Vec::new() };
             let (title, about) = asking(app, what);
@@ -916,11 +924,13 @@ fn overlay(app: &App, pen: &mut Pen, over: &Over) -> (u16, Option<(u16, u16)>) {
     (h - r.y + 1, cursor)
 }
 
+const CHOOSE: &str = "Press the letter, or choose with ↑ ↓ and Enter. Esc closes";
+
 /// Things to choose from, each with its key.
-fn several(app: &App, pen: &mut Pen, above: &[Row], list: &[Choice], pick: usize) -> Rect {
+fn several(app: &App, pen: &mut Pen, above: &[Row], list: &[Choice], pick: usize, hint: &str) -> Rect {
     let room = (app.size.1 as usize).saturating_sub(above.len() + 2);
     let height = list.len().min(room.max(1));
-    let r = panel(app, pen, above.len() + height, "Press the letter, or choose with ↑ ↓ and Enter. Esc closes");
+    let r = panel(app, pen, above.len() + height, hint);
     let above = &above[..above.len().min((r.height as usize).saturating_sub(1))];
     for (i, line) in above.iter().enumerate() {
         pen.row(r.x, r.y + i as u16, line, r.width);
@@ -930,6 +940,68 @@ fn several(app: &App, pen: &mut Pen, above: &[Row], list: &[Choice], pick: usize
         option(pen, r, r.y + (above.len() + i) as u16, &list[at], "", at == pick);
     }
     r
+}
+
+/// Paragraphs that stand apart from what is around them.
+fn inset(s: &str, width: u16, style: Style) -> Vec<Row> {
+    let mut rows: Vec<Row> = para(s, width.saturating_sub(4).max(1), style).collect();
+    rows.iter_mut().for_each(|r| r.parts.insert(0, ("    ".into(), style)));
+    rows
+}
+
+/// What a session asks, all of it: above, and the lines one can scroll.
+fn asked_rows(app: &App, t: Theme, a: &Answer) -> (Vec<Row>, Vec<Row>) {
+    let w = app.size.0;
+    let many = a.ask.questions.len();
+    if let Some(q) = a.question() {
+        let at = if many > 1 { format!("{} asks, {} of {many}:", a.name, a.said.len() + 1) } else { format!("{} asks:", a.name) };
+        let mut rows = inset(&q.text, w, t.text());
+        if q.options.iter().any(|o| !o.1.is_empty()) {
+            rows.extend(q.options.iter().enumerate().flat_map(|(i, (name, about))| {
+                let line = if about.is_empty() { format!("{}. {name}", i + 1) } else { format!("{}. {name}: {about}", i + 1) };
+                inset(&line, w, t.dim())
+            }));
+        }
+        return (para(&at, w, t.head()).collect(), rows);
+    }
+    if a.always {
+        let rows = a.ask.always.iter().flat_map(|r| inset(r, w, t.text())).collect();
+        return (para(&format!("From then on {} may do this without asking:", a.name), w, t.head()).collect(), rows);
+    }
+    let mut above: Vec<Row> = para(&format!("{} asks: {}", a.name, a.ask.line), w, t.head()).collect();
+    let more = app.session(&a.session).and_then(|s| s.ask.as_ref()).map_or(0, |ask| ask.more);
+    if more > 0 {
+        above.push(row([(&format!("It asks {more} more after this."), t.dim())]));
+    }
+    (above, inset(&a.ask.input, w, t.text()))
+}
+
+/// How many of those lines there is room for.
+fn answer_room(app: &App, above: &[Row], list: usize) -> usize {
+    (app.size.1 as usize).saturating_sub(above.len() + list + 2).max(2)
+}
+
+/// How far down one can go in them: the last ones are then in view.
+pub fn answer_overflow(app: &App, a: &Answer) -> usize {
+    let (above, all) = asked_rows(app, app.theme, a);
+    let room = answer_room(app, &above, app.replies(a).len());
+    if all.len() <= room { 0 } else { all.len() + 1 - room }
+}
+
+fn answering(app: &App, pen: &mut Pen, a: &Answer) -> Rect {
+    let (mut rows, all) = asked_rows(app, pen.theme, a);
+    let list = app.replies(a);
+    let room = answer_room(app, &rows, list.len());
+    let down = a.down.min(answer_overflow(app, a));
+    let left = all.len() - down;
+    // What is not in view is never left unsaid.
+    let shown = if left > room { room - 1 } else { left };
+    rows.extend(all.into_iter().skip(down).take(shown));
+    if left > shown {
+        rows.push(row([(&format!("and {} more lines: Page Down", left - shown), pen.theme.accent())]));
+    }
+    let hint = if a.question().is_some_and(|q| q.many) { "Mark them with the number or Space, then Enter. Esc closes" } else { CHOOSE };
+    several(app, pen, &rows, &list, a.pick.min(list.len() - 1), hint)
 }
 
 /// Something is about to be sent: what, how, and to whom.
@@ -959,7 +1031,7 @@ fn sending(app: &App, pen: &mut Pen, form: &Form) -> Rect {
     }
     if let Some((read, _)) = form.packing {
         rows.push(row([(&format!("Packing it: {} read", text::size(read)), t.text())]));
-        return several(app, pen, &rows, &[], 0);
+        return several(app, pen, &rows, &[], 0, CHOOSE);
     }
     rows.push(blank());
     let on = |on: bool| if on { ("on", t.accent()) } else { ("off", t.dim()) };
@@ -1046,6 +1118,8 @@ fn asking(app: &App, what: &What) -> (String, String) {
         What::Tell { to } if to.len() > 1 => (format!("To {}", app.names(to, usize::MAX)), "Each gets it as an ordinary message. They aren't told about each other."),
         What::Tell { to } => (format!("To {}", app.names(to, 80)), if to.iter().any(|t| t.starts_with(VIEW)) { "It goes in as if you had typed it there." } else { "" }),
         What::Only => ("Show only".into(), "A label, a group or somebody by name, or messages and files with these words."),
+        What::Own(a) => (a.question().map_or(String::new(), |q| text::line(&q.text)), "Your own answer."),
+        What::Instead(a) => (format!("What should {} do instead?", a.name), "It is refused, and goes in as if you had typed it there."),
         What::MyName => ("What are you called?".into(), "Your contacts see this name."),
         What::NewLabel { ids } if ids.len() == 1 => ("A label".into(), "One or a few words. Only you see it."),
         What::NewLabel { .. } => ("A label for all of them".into(), "One or a few words. Only you see it."),
@@ -1175,7 +1249,7 @@ const STATUS_HELP: &[(&str, &str)] = &[
     ("m u U", "mark this line; unmark it; unmark all"),
     ("s", "send files: these, or to these"),
     ("r", "write to whoever the line is about, or to all marked"),
-    ("a d", "accept an offered file; decline it, or those marked"),
+    ("a d", "answer a session, or accept a file; refuse, or decline it"),
     ("z x", "pause a transfer, or go on; stop it, or what a session does"),
     ("l", "labels"),
     ("M", "move to a group; on the name of a group: change it"),
@@ -1196,6 +1270,7 @@ const TALK_HELP: &[(&str, &str)] = &[
     ("Ctrl+K", "find anyone, or anything you can do"),
     ("Ctrl+O", "send a file, or drop one on the window"),
     ("F2 F3 F4", "a file for you: save, save elsewhere, decline"),
+    ("F2 F4", "what a session asks: answer, refuse"),
     ("Ctrl+Y", "copy the last code or link; again: the one before"),
     ("Tab, Ctrl+X", "in a session: what its tools did; stop it"),
     ("F5", "let somebody give an agent work, for a while"),

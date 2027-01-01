@@ -52,7 +52,7 @@
 (ert-deftest ss-what-it-asks-needs-you ()
   (st-with 120
     (st-to "site asks") (ut-type "TAB")
-    (ss-sees "Needs you (4)") (ss-sees "rm -r cache") (ss-sees "Answer it in the terminal")
+    (ss-sees "Needs you (4)") (ss-sees "rm -r cache") (ss-sees "a answers it, d refuses")
     (ss-hear 'session/changed :id "s-2" :name "site" :folder "/srv/docs" :state "working" :last "Bash: Remove the old build" :ts 5.0)
     (ss-sees "Needs you (3)")))
 
@@ -652,11 +652,188 @@
         (gossip-sessions--shown window)
         (with-current-buffer buffer (ss-sees "unseen"))))))
 
-(ert-deftest ss-a-question-is-answered-where-it-is-asked ()
-  (dolist (key '("a" "d"))
-    (st-with 120
+;;; What it asks is answered here
+
+(defmacro ss-asked (on &rest body)
+  "Run BODY on the line of the session that asks; allowing is switched ON."
+  (declare (indent 1))
+  `(st-with 120
+     (ss-live
+      (ss-hear 'session/approving :on ,(if on t :json-false))
       (st-to "site asks")
-      (should (string-search "terminal it runs in" (cadr (should-error (ut-type key) :type 'user-error)))))))
+      (unwind-protect (progn ,@body)
+        (when (get-buffer gossip-answer--buffer) (kill-buffer gossip-answer--buffer))))))
+
+(defun ss-asks (&rest ask)
+  (ss-hear 'session/changed :id "s-2" :name "site" :folder "/srv/docs" :state "asks" :last "" :ts 5.0 :takes t :ask ask))
+
+(defun ss-said ()
+  "What was answered; nothing else was."
+  (let ((asked (ut-take 'session/answer)))
+    (unless asked (ert-fail "nothing was answered"))
+    (should-not (ut-take 'session/answer))
+    (nth 1 asked)))
+
+(defun ss-gone () (should-not (get-buffer gossip-answer--buffer)))
+
+(ert-deftest ss-what-it-asks-is-answered-on-the-page ()
+  (ss-asked t
+    (ut-type "a")
+    (mapc #'ss-sees '("site asks: Bash: Remove the old build" "rm -r dist" "rm -r cache" "y  Allow it, this once" "a  Always allow"
+                      "n  Refuse it" "w  Refuse it, and say what to do instead"))
+    (should-not (ut-take 'session/answer))
+    (ut-type "y")
+    (should (equal (ss-said) '(:id "s-2" :ask 7 :allow t)))
+    (ss-gone)
+    ;; What it may do from then on is shown before it may.
+    (ut-type "a") (ss-misses "Bash(rm -r *)")
+    (ut-type "a")
+    (mapc #'ss-sees '("without asking" "Bash(rm -r *)" "y  Allow it in this session" "g  Allow it for good  in this folder"))
+    (should-not (ut-take 'session/answer))
+    (ut-type "g")
+    (should (equal (ss-said) '(:id "s-2" :ask 7 :allow t :always "saved")))
+    (ut-type "a") (ut-type "a") (ut-type "y")
+    (should (equal (plist-get (ss-said) :always) "session"))
+    (ut-type "a") (ut-type "n")
+    (should (equal (ss-said) '(:id "s-2" :ask 7 :allow :json-false)))
+    (st-to "site asks")
+    (ut-type "d")
+    (should (equal (ss-said) '(:id "s-2" :ask 7 :allow :json-false)))
+    (ut-type "a")
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) " Use make "))) (ut-type "w"))
+    (let ((asked (ut-take 'session/answer)))
+      (should (equal (nth 1 asked) '(:id "s-2" :ask 7 :allow :json-false :text "Use make"))))
+    ;; RET does what the line says, and nothing elsewhere.
+    (ut-type "a")
+    (should (string-search "Press one of the keys" (cadr (should-error (ut-type "RET") :type 'user-error))))
+    (ut-type "TAB") (ut-type "TAB")
+    (should (string-search "Always allow" (st-line)))
+    (ut-type "<backtab>") (ut-type "<backtab>")
+    (should (string-search "say what to do instead" (st-line)))
+    (ut-type "TAB") (ut-type "RET")
+    (should (equal (plist-get (ss-said) :allow) t))
+    (st-to "site asks")
+    ;; Without always there is none.
+    (ss-asks :id 8 :kind "allow" :tool "Bash" :text "x" :input "x")
+    (ut-type "a") (ss-misses "Always")
+    (should-error (ut-type "a") :type 'user-error)
+    (should-not (ut-take 'session/answer))))
+
+(ert-deftest ss-allowing-is-off-until-it-is-switched-on ()
+  (ss-asked nil
+    (ut-type "a") (ss-misses "Always allow")
+    (ut-type "y") (ss-sees "Allow things from here?") (ss-sees "Any program that runs under your name")
+    (should-not (or (ut-take 'session/answer) (ut-take 'session/approving)))
+    (ut-type "n") (ss-gone)
+    (ut-type "a") (ut-type "y") (ut-type "y")
+    (should (equal (nth 1 (ut-take 'session/approving)) '(:on t)))
+    ;; That was a yes to the switch, not to the command.
+    (should-not (ut-take 'session/answer))
+    (ss-sees "rm -r cache")
+    (ut-type "y")
+    (should (equal (plist-get (ss-said) :allow) t))
+    ;; Refusing needs no switch.
+    (ss-hear 'session/approving :on :json-false)
+    (st-to "site asks") (ut-type "d")
+    (should (equal (plist-get (ss-said) :allow) :json-false))
+    ;; And in the settings, both ways.
+    (gossip-answer-switch) (ss-sees "Allow things from here?") (ut-type "y")
+    (should (equal (nth 1 (ut-take 'session/approving)) '(:on t)))
+    (ss-gone)
+    (gossip-answer-switch)
+    (should (equal (nth 1 (ut-take 'session/approving)) '(:on :json-false)))
+    (ss-gone)))
+
+(ert-deftest ss-another-request-is-never-answered-by-mistake ()
+  (ss-asked t
+    (ut-type "a")
+    (ss-asks :id 8 :kind "allow" :tool "Bash" :text "Push" :input "git push")
+    (ss-gone)
+    (should-not (ut-take 'session/answer))
+    (st-to "site asks") (ut-type "a") (ss-sees "git push")
+    ;; Others that come behind it change nothing.
+    (ss-asks :id 8 :kind "allow" :tool "Bash" :text "Push" :input "git push" :more 2)
+    (ss-sees "git push")
+    (ss-hear 'session/gone :id "s-2")
+    (ss-gone))
+  ;; What one was writing is kept.
+  (ss-asked t
+    (ut-type "a")
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (&rest _) (ss-asks :id 8 :kind "allow" :tool "Bash" :text "Push" :input "git push") "Use make")))
+      (ut-type "w"))
+    (should-not (ut-take 'session/answer))
+    (ss-gone)
+    (with-current-buffer (gossip-sessions--buffer "s-2")
+      (should (equal (gossip-ui--draft) "Use make"))
+      (kill-buffer))))
+
+(ert-deftest ss-all-that-will-run-can-be-read ()
+  (ss-asked t
+    (ss-asks :id 9 :kind "allow" :tool "Bash" :text "x" :input (mapconcat (lambda (i) (format "step %d." i)) (number-sequence 0 99) "\n"))
+    (ut-type "a")
+    (dotimes (i 100) (ss-sees (format "step %d.\n" i)))
+    (should (= (point) (point-min)))
+    (should-not (pos-visible-in-window-p (point-max)))
+    (should (string-search "more below" (format "%s" (eval (cadr (car header-line-format)) t))))))
+
+(ert-deftest ss-questions-are-answered ()
+  (ss-asked nil
+    (ss-asks :id 9 :kind "question" :tool "Question" :text "Which colour?" :input ""
+             :questions [(:question "Which colour?" :options [["Red" "warm, and seen from far away"] ["Blue" ""]] :many :json-false)])
+    (ut-type "a")
+    (mapc #'ss-sees '("Which colour?" "1. Red: warm, and seen from far away" "2  Blue" "o  Something else" "n  Don't answer"))
+    (ut-type "2")
+    (should (equal (ss-said) '(:id "s-2" :ask 9 :allow t :answers ["Blue"])))
+    (ut-type "a")
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "Green, as grass"))) (ut-type "o"))
+    (should (equal (plist-get (ss-said) :answers) ["Green, as grass"]))
+    (ut-type "a") (ut-type "n")
+    (should (equal (ss-said) '(:id "s-2" :ask 9 :allow :json-false)))
+    ;; One after the other, and several answers to one of them.
+    (ss-asks :id 10 :kind "question" :tool "Question" :text "x" :input ""
+             :questions [(:question "Which sizes?" :options [["S" ""] ["M" ""] ["L" ""]] :many t)
+                         (:question "When?" :options [["Now" ""] ["Later" ""]] :many :json-false)])
+    (st-to "site asks")
+    (ut-type "a") (ss-sees "1 of 2")
+    (should (string-search "Mark at least one" (cadr (should-error (ut-type "RET") :type 'user-error))))
+    (ut-type "3") (ut-type "1") (ut-type "2") (ss-sees "[x] M")
+    (ut-type "2") (ss-sees "[x] S") (ss-sees "[ ] M")
+    (ut-type "RET") (ss-sees "2 of 2") (ss-sees "When?")
+    (ut-type "1")
+    (should (equal (plist-get (ss-said) :answers) ["S, L" "Now"]))
+    (ut-type "a") (ut-type "1")
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "XXL"))) (ut-type "o"))
+    (ut-type "2")
+    (should (equal (plist-get (ss-said) :answers) ["S, XXL" "Later"]))))
+
+(ert-deftest ss-a-plan-is-approved ()
+  (ss-asked t
+    (ss-asks :id 9 :kind "plan" :tool "Plan" :text "Greet them" :input "# Greet them\n\n1. Write hello.txt")
+    (ut-type "a") (ss-sees "1. Write hello.txt") (ss-sees "Approve it") (ss-misses "Always")
+    (ut-type "y")
+    (should (equal (ss-said) '(:id "s-2" :ask 9 :allow t)))))
+
+(ert-deftest ss-it-is-answered-in-the-session-too ()
+  (ss-with 80
+    (ss-live
+     (should (string-search "asks nothing" (cadr (should-error (ut-type "C-c C-a") :type 'user-error))))
+     (ss-hear 'session/approving :on t)
+     (ss-hear 'session/changed :id "s-1" :name "physics" :folder "/x" :state "asks" :last "" :ts 5.0 :takes t
+              :ask '(:id 9 :kind "allow" :tool "Bash" :text "Remove it" :input "rm -r old"))
+     (ss-sees "C-c C-a answers it")
+     (ut-type "C-c C-a") (ut-type "y")
+     (should (equal (ss-said) '(:id "s-1" :ask 9 :allow t)))
+     (should (derived-mode-p 'gossip-session-mode))
+     (ut-type "C-c C-d")
+     (should (equal (ss-said) '(:id "s-1" :ask 9 :allow :json-false))))))
+
+(ert-deftest ss-what-only-the-terminal-can-answer ()
+  (ss-asked t
+    (ss-asks :tool "Bash" :text "x" :input "x")
+    (dolist (key '("a" "d"))
+      (should (string-search "terminal it runs in" (cadr (should-error (ut-type key) :type 'user-error)))))
+    (should-not (ut-take 'session/answer))))
 
 (ert-deftest ss-three-hundred-are-listed-at-once ()
   (st-with 100

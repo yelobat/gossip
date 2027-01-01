@@ -13,6 +13,7 @@
 
 (require 'gossip-ui)
 (require 'gossip-rich)
+(require 'gossip-answer)
 
 (declare-function gossip-status--open-p "gossip-status")
 (declare-function gossip-status--draw "gossip-status")
@@ -121,7 +122,9 @@ It is where one writes to it."
 
 (defun gossip-sessions--fetch ()
   "Ask which sessions there are.  An older daemon doesn't know of any."
-  (gossip-ui--ask 'session/list nil #'gossip-sessions--set (lambda (_) (gossip-sessions--set nil))))
+  (gossip-ui--ask 'session/list nil #'gossip-sessions--set (lambda (_) (gossip-sessions--set nil)))
+  (gossip-ui--ask 'session/approving nil (lambda (v) (setq gossip-answer--approving (gossip-ui--true (plist-get v :on))))
+                  (lambda (_) (setq gossip-answer--approving nil))))
 
 (defun gossip-sessions--set (sessions)
   "Take SESSIONS as those there are."
@@ -139,6 +142,7 @@ It is where one writes to it."
                  (gossip-sessions--end s))
                (push s gossip-sessions--all))
              before))
+  (gossip-answer--still)
   (gossip-sessions--sort)
   (gossip-sessions--draw-soon)
   (gossip-status--draw))
@@ -187,6 +191,7 @@ It is where one writes to it."
   (dolist (s gossip-sessions--all)
     (when (gossip-sessions--here-p s) (gossip-sessions--end s "not connected")))
   (setq gossip-sessions--listed nil)
+  (gossip-answer--still)
   (gossip-sessions--draw-soon))
 
 (defun gossip-sessions--add (s new)
@@ -250,7 +255,9 @@ It is where one writes to it."
                (message "gossip: %s ended before it got what you wrote.  It is kept there" name))
              t)
             ;; Without the rest, what is new says little: that is on its way.
-            ('session/rows (when (plist-get s :seen) (gossip-sessions--add s params)) t))
+            ('session/rows (when (plist-get s :seen) (gossip-sessions--add s params)) t)
+            ('session/approving (setq gossip-answer--approving (gossip-ui--true (plist-get params :on))) t))
+      (gossip-answer--still)
       (gossip-sessions--draw-soon)))
   nil)
 
@@ -268,6 +275,8 @@ It is where one writes to it."
     (define-key map (kbd "TAB") #'gossip-session-toggle)
     (define-key map (kbd "<backtab>") #'gossip-session-toggle-all)
     (define-key map (kbd "C-c C-k") #'gossip-session-stop)
+    (define-key map (kbd "C-c C-a") #'gossip-session-answer)
+    (define-key map (kbd "C-c C-d") #'gossip-session-refuse)
     (define-key map (kbd "C-c C-r") #'gossip-session-refresh)
     (define-key map (kbd "C-c C-w") #'gossip-copy-code)
     (define-key map (kbd "C-c C-j") #'gossip-chat)
@@ -279,6 +288,7 @@ It is where one writes to it."
   "A session of Claude Code, as it goes on.
 Write at the bottom: \\<gossip-session-mode-map>\\[gossip-session-send] sends it as if it were typed there.
 What begins with a slash is a command of Claude Code.  \\[gossip-session-stop] stops what it does.
+\\[gossip-session-answer] answers what it asks, and \\[gossip-session-refuse] refuses it.
 \\[gossip-session-toggle] shows what its tools were given and gave back.
 \\{gossip-session-mode-map}"
   (setq-local word-wrap t)
@@ -405,7 +415,9 @@ Each is (ID HEAD KIND . WHAT).  Two that are `equal' look the same."
           (push (list 'writing head 'piece (pop pieces) (null pieces)) blocks)
           (setq head nil))))
     (when asks
-      (push (list 'ask nil 'ask (format "%s asks: %s" (gossip-ui--line (plist-get s :name)) asks) (plist-get (plist-get s :ask) :input)) blocks))
+      (push (list 'ask nil 'ask (format "%s asks: %s" (gossip-ui--line (plist-get s :name)) asks)
+                  (plist-get (plist-get s :ask) :input) (and (plist-get (plist-get s :ask) :id) t))
+            blocks))
     (when-let* ((waiting (plist-get s :waiting)))
       ;; Those behind it, if it ended first.
       (push (list 'waiting (gossip-sessions--heading s "you" 0 (if (gossip-sessions--ended-p s) "not sent" "waiting")) 'waiting waiting) blocks))
@@ -447,7 +459,7 @@ Only the last one changes when more is written, so blocks of code are whole."
       ('tools (apply #'gossip-sessions--tools what))
       ('ask (insert "\n" (propertize (car what) 'face 'gossip-accent-face) "\n")
             (gossip-sessions--quote (cadr what) nil)
-            (insert (gossip-ui--dim "Answer it in the terminal it runs in.") "\n"))
+            (insert (gossip-ui--dim (if (nth 2 what) "C-c C-a answers it, C-c C-d refuses." "Answer it in the terminal it runs in.")) "\n"))
       ('waiting (gossip-sessions--body (gossip-ui--dim (mapconcat (lambda (w) (concat (gossip-ui--text w) "\n")) (car what) ""))))
       ('input (insert (propertize "\n" 'face 'gossip-rule-face) (propertize "› " 'face 'gossip-accent-face))))
     (when id
@@ -563,6 +575,22 @@ What is written already stays there, whatever becomes of the session."
   "Stop what this session does."
   (interactive nil gossip-session-mode)
   (gossip-sessions--stop (list (gossip-sessions--with gossip-sessions--id))))
+
+(defun gossip-session-answer ()
+  "Answer what this session asks."
+  (interactive nil gossip-session-mode)
+  (gossip-sessions--asking #'gossip-answer))
+
+(defun gossip-session-refuse ()
+  "Refuse what this session asks."
+  (interactive nil gossip-session-mode)
+  (gossip-sessions--asking #'gossip-answer-refuse))
+
+(defun gossip-sessions--asking (does)
+  "Call DOES with this session, if it asks something."
+  (let ((s (gossip-sessions--with gossip-sessions--id)))
+    (unless (plist-get s :ask) (user-error "%s asks nothing now" (gossip-ui--line (plist-get s :name))))
+    (funcall does (list gossip-sessions--id))))
 
 (defun gossip-sessions--commands ()
   "Complete a command of Claude Code, where one is being written."

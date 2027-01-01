@@ -20,7 +20,7 @@
 ;; files and messages.  This file talks to the daemon, gossipd, and holds the
 ;; commands; gossip-status.el has the page, gossip-ui.el the conversations,
 ;; gossip-talks.el who talks with whom, gossip-sessions.el the sessions of
-;; Claude Code, and gossip-doc.el edits buffers
+;; Claude Code, gossip-answer.el what they ask, and gossip-doc.el edits buffers
 ;; together.
 ;;
 ;;; Code:
@@ -438,7 +438,7 @@ that uses gossip; one that runs has to be started again."
      (gossip-ui--refresh))
     ;; For the page with everything, which has heard of these already.
     ((or 'group/changed 'label/changed 'file/packing 'transfer/arriving
-         'session/changed 'session/rows 'session/gone 'session/lost))
+         'session/changed 'session/rows 'session/gone 'session/lost 'session/approving))
     ;; transfer/update says the same, and more.
     ((or 'transfer/progress 'transfer/waiting))
     ('transfer/update

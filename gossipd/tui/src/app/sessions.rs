@@ -31,12 +31,6 @@ pub struct Session {
     asked: bool,
 }
 
-pub struct Ask {
-    /// "Bash: Run the tests".
-    pub line: String,
-    pub input: String,
-}
-
 #[derive(Default)]
 pub struct Seen {
     pub rows: Vec<Did>,
@@ -72,7 +66,7 @@ impl Did {
     }
 }
 
-fn named(tool: &str, text: &str) -> String {
+pub(super) fn named(tool: &str, text: &str) -> String {
     let text = text::line(text);
     match (tool, &text[..]) {
         ("", _) => text,
@@ -251,7 +245,7 @@ impl App {
             last: text::line(&s(v, "last")),
             ts: v["ts"].as_f64().unwrap_or(0.0),
             agent: v["agent"].as_str().map(str::to_string),
-            ask: ask.is_object().then(|| Ask { line: named(&text::line(&s(ask, "tool")), &s(ask, "text")), input: s(ask, "input") }),
+            ask: ask.is_object().then(|| Ask::read(ask)),
             takes: v["takes"] == true,
             seen: None,
             asked: false,
@@ -288,6 +282,7 @@ impl App {
     pub(super) fn hear_of_sessions(&mut self, method: &str, p: &Value) {
         match method {
             "session/changed" => self.set_session(p),
+            "session/approving" => self.approving = p["on"] == true,
             "session/rows" => self.set_seen(&s(p, "id"), p, false),
             "session/gone" => self.keeping_place(|app, _| app.sessions.iter_mut().filter(|o| p["id"] == o.id).for_each(Session::end)),
             "session/lost" => {

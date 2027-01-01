@@ -6,7 +6,7 @@ Network   2 online: 1 direct, 1 through a relay
     Asks      Bash: Remove the old build
               rm -r dist
               rm -r cache
-              Answer it in the terminal
+              a answers it, d refuses
   mira                  offers a file   totals.csv, 5.1 kB, for claude                                            14:03
   docs                  1 new           Is the rounding final? 1. It is 2. Not yet                                14:07
   mira                  2 new           Five from the lake.                                                       12:20

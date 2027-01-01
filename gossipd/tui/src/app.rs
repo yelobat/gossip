@@ -11,6 +11,7 @@ use crate::plain::{parse_command, pick_contact, Command};
 use crate::theme::Theme;
 use crate::{paths, rich, text, ui};
 
+mod answer;
 mod files;
 mod groups;
 mod menu;
@@ -18,6 +19,7 @@ mod sessions;
 mod status;
 mod talks;
 mod trust;
+pub use answer::{about_approving, Answer, Ask, Reply};
 pub use files::{File, Form, Picture};
 pub use groups::{join, Group};
 #[cfg(test)]
@@ -79,6 +81,8 @@ pub enum Tag {
     Labels,
     Trust,
     Files,
+    /// Whether what they ask may be allowed here.
+    Approving,
     /// Those of Claude Code, and what is in one.
     Sessions,
     Session(String),
@@ -267,6 +271,10 @@ pub enum Over {
     /// this was opened.
     Trust { agent: String, id: String, until: Option<f64>, pick: usize },
     Send(Form),
+    /// What a session asks.
+    Answer(Answer),
+    /// What it means to allow things here; and what one wanted to allow.
+    Switch { then: Option<Box<Answer>>, pick: usize },
     Page { page: Page, up: usize },
 }
 
@@ -293,6 +301,10 @@ pub enum What {
     /// How long `id` may give our `agent` work; and until when they could as
     /// this was asked.
     Trust { agent: String, id: String, until: Option<f64> },
+    /// One's own answer to a question of Claude's.
+    Own(Box<Answer>),
+    /// What Claude should do instead.
+    Instead(Box<Answer>),
 }
 
 impl What {
@@ -337,6 +349,10 @@ pub enum Action {
     Trust(String, String),
     /// `F5`.
     AskTrust,
+    /// Whether one may allow here what Claude asks to do.
+    Approving(bool),
+    /// To what a session asks; only in the box that shows it.
+    Reply(Reply),
     /// Ask gossipd for this, and say so once it is done.
     Call(&'static str, Value, String),
 }
@@ -429,6 +445,8 @@ pub struct App {
     sessions_known: bool,
     /// Each with its colour, and what has which.
     pub labels: Vec<(String, usize)>,
+    /// Whether the person wants to allow here what Claude asks to do.
+    pub approving: bool,
     pub labelled: HashMap<String, Vec<String>>,
     pub status: Status,
     /// The conversation in view. None: the page with everything.
@@ -492,6 +510,7 @@ impl App {
             sessions: Vec::new(),
             sessions_known: false,
             labels: Vec::new(),
+            approving: false,
             labelled: HashMap::new(),
             status: Status::default(),
             current: None,
@@ -579,6 +598,7 @@ impl App {
         self.ask(Tag::Recent, "msg/recent", json!({"limit": RECENT}));
         self.forget_sessions();
         self.ask(Tag::Sessions, "session/list", json!({}));
+        self.ask(Tag::Approving, "session/approving", json!({}));
         self.ask_files();
     }
 
@@ -595,6 +615,7 @@ impl App {
                 self.ask(Tag::Quiet, "msg/markRead", json!({"peer-id": id}));
             }
         }
+        self.still_asked();
         self.follow_sessions();
         self.slash = self.slash.min(self.slashes().len().saturating_sub(1));
         if self.stale && !self.asked && self.linked {
@@ -847,6 +868,9 @@ impl App {
 
     /// F2, F3, F4. With no offer in view, go to one first instead.
     fn answer_key(&mut self, key: u8) {
+        if let Some(id) = self.reading().filter(|s| s.ask.is_some()).map(|s| s.id.clone()) {
+            return if key == 4 { self.refuse_sessions(&[id]) } else { self.answer_session(&[id]) };
+        }
         let Some(id) = self.offer().map(|o| o.offer.clone()) else {
             let first = self.offers().next().map(|f| self.page_of(&f.from, &f.to));
             match first {
@@ -1185,6 +1209,9 @@ impl App {
         match action {
             Action::Open(id) => self.open(&id),
             Action::Status => self.leave(),
+            Action::Approving(true) => self.show(Over::Switch { then: None, pick: 0 }),
+            Action::Approving(false) => self.approve(false),
+            Action::Reply(_) => {}
             Action::Add => self.prompt(What::Ticket),
             Action::SendFile => match self.person().map(|p| p.id.clone()) {
                 Some(to) if account(&to) == self.me => self.say("Your agents are on this computer: just tell them where the file is"),
@@ -1343,6 +1370,8 @@ impl App {
                 self.over = Some(Over::Find { edit, pick });
             }
             Over::Send(form) => self.key_form(k, form),
+            Over::Answer(a) => self.key_answer(k, a),
+            Over::Switch { then, pick } => self.key_switch(k, then, pick),
             Over::Pick { title, mut list, mut pick } => {
                 match k.code {
                     KeyCode::Esc | KeyCode::Char('q') => return,
@@ -1385,6 +1414,9 @@ impl App {
                     KeyCode::Esc => {
                         if pasted {
                             self.draft_mut().insert(&edit.text);
+                        }
+                        if let What::Own(a) | What::Instead(a) = what {
+                            self.over = Some(Over::Answer(*a));
                         }
                         return;
                     }
@@ -1440,6 +1472,9 @@ impl App {
                     self.tell(to, typed.clone());
                 }
             }
+            what @ (What::Own(_) | What::Instead(_)) if typed.is_empty() => again(self, what, "Write something first, or press Esc"),
+            What::Own(a) => self.own_words(*a, &typed),
+            What::Instead(a) => self.instead(&a, typed),
             What::MyName if typed.is_empty() => again(self, What::MyName, "Type a name, or press Esc"),
             What::MyName => {
                 self.ask(Tag::Done(format!("Others see you as {typed} from now on")), "identity/setName", json!({"name": typed}));
@@ -1525,6 +1560,7 @@ impl App {
                     // An older daemon doesn't keep read marks.
                     Tag::Pairs if e.starts_with("unknown method") => return self.set_pairs(&json!([])),
                     Tag::Sessions => return self.set_sessions(&json!([])),
+                    Tag::Approving => return self.approving = false,
                     // It ended just now; we are told so.
                     Tag::Session(_) if e.contains("gone") => return,
                     Tag::Quiet | Tag::Session(_) | Tag::Recent | Tag::Older | Tag::Files | Tag::Groups | Tag::Labels | Tag::Trust | Tag::About(_) if e.starts_with("unknown method") => return,
@@ -1563,6 +1599,7 @@ impl App {
             Tag::Groups => self.set_groups(&v),
             Tag::Labels => self.set_labels(&v),
             Tag::Sessions => self.set_sessions(&v),
+            Tag::Approving => self.approving = v["on"] == true,
             Tag::Session(id) => self.set_seen(&id, &v, true),
             Tag::Trust => self.set_trust(&v),
             Tag::Files => self.set_files(&v),

@@ -316,7 +316,10 @@ impl<'a> Page<'a> {
         if lines.len() > FEW {
             self.fact("", &format!("and {} more lines", lines.len() - FEW), Ink::Dim);
         }
-        self.fact("", "Answer it in the terminal", Ink::Dim);
+        if ask.more > 0 {
+            self.fact("", &format!("and {} more after this", ask.more), Ink::Dim);
+        }
+        self.fact("", if ask.id.is_some() { "a answers it, d refuses" } else { "Answer it in the terminal" }, Ink::Dim);
     }
 
     /// The width of names.
