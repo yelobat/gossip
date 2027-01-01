@@ -15,6 +15,9 @@ const MOST_LINE: usize = 200;
 /// The tool with which Claude asks the person something.
 const QUESTION: &str = "AskUserQuestion";
 const PLAN: &str = "ExitPlanMode";
+/// Claude Code takes no prompt that begins with a slash, such as a path, from
+/// a plugin. This is nothing that anybody sees.
+const NO_COMMAND: char = '\u{200b}';
 const SHORTER: &str = "the conversation was made shorter";
 
 /// A session as far as we have seen it.
@@ -29,11 +32,23 @@ pub struct Session {
     writing: String,
     /// How many keys were made up.
     made: u64,
+    /// What the person wrote in gossip and has not gone in yet, by its number.
+    waiting: Vec<(u64, String)>,
+    sent: u64,
 }
 
 /// `s` without what a terminal might obey, and at most `max` bytes of it.
 fn clean(s: &str, max: usize) -> String {
-    let mut out: String = s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    let (mut out, mut chars) = (String::new(), s.chars().peekable());
+    while let Some(c) = chars.next() {
+        // Colours and the like: numbers, and a letter.
+        if c == '\u{9b}' || c == '\u{1b}' && chars.next_if_eq(&'[').is_some() {
+            while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
+            chars.next_if(|c| ('@'..='~').contains(c));
+        } else if !c.is_control() || matches!(c, '\n' | '\t') {
+            out.push(c);
+        }
+    }
     if out.len() > max {
         let end = (0..=max).rev().find(|i| out.is_char_boundary(*i)).unwrap_or(0);
         out.truncate(end);
@@ -93,7 +108,7 @@ fn tagged<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
 /// What somebody typed, without the marks around what they pasted.
 fn typed(text: &str) -> String {
     let mark = |l: &&str| l.starts_with("<pasted_content id=") || l.starts_with("</pasted_content id=");
-    let lines: Vec<&str> = text.lines().filter(|l| !mark(l)).collect();
+    let lines: Vec<&str> = text.trim_start_matches(NO_COMMAND).lines().filter(|l| !mark(l)).collect();
     clean(lines.join("\n").trim_start_matches('\n').trim_end(), MOST_TEXT)
 }
 
@@ -111,6 +126,7 @@ fn unwrapped(text: &str) -> Option<(&'static str, String)> {
             let out = [tagged(text, "bash-stdout"), tagged(text, "bash-stderr")].into_iter().flatten().map(str::trim_end);
             ("shell", clean(&out.filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"), MOST_TOOL))
         }
+        _ if is("<local-command-stdout>") => ("shell", clean(tagged(text, "local-command-stdout")?.trim(), MOST_TOOL)),
         _ if is("<command-name>") || is("<command-message>") => {
             let args = typed(tagged(text, "command-args").unwrap_or("").trim_start());
             ("you", format!("{} {args}", typed(tagged(text, "command-name")?)).trim_end().into())
@@ -122,10 +138,20 @@ fn unwrapped(text: &str) -> Option<(&'static str, String)> {
 
 /// The row of a command that the person ran, with what came out of it.
 fn with_output(row: &Value, out: &str) -> Option<Value> {
-    let ran = row["text"].as_str().filter(|t| row["who"] == "you" && t.starts_with("! ") && !out.is_empty())?;
+    let ran = row["text"].as_str().filter(|t| row["who"] == "you" && (t.starts_with("! ") || t.starts_with('/')) && !out.is_empty())?;
     let mut row = row.clone();
     row["text"] = json!(format!("{ran}\n{out}"));
     Some(row)
+}
+
+/// Why Claude Code didn't do what was asked of it, as the person may read it.
+fn reason(why: &str) -> String {
+    let said = why.split_once("$.").and_then(|(_, r)| r.split_once(": ")).map_or(why, |(_, r)| r);
+    match () {
+        _ if said.contains("stopped and nobody has sent input") => "it was stopped with Esc in its terminal. Write something there first".into(),
+        _ if said.starts_with("no turn is running") => "Claude itself does nothing now. What else runs is stopped in its terminal".into(),
+        _ => line(said),
+    }
 }
 
 /// What a tool is called here.
@@ -167,7 +193,29 @@ impl Session {
         if !self.writing.is_empty() {
             all.insert("write".into(), json!(self.writing));
         }
+        if !self.waiting.is_empty() {
+            all.insert("waiting".into(), self.waits());
+        }
         Value::Object(all)
+    }
+
+    fn waits(&self) -> Value {
+        self.waiting.iter().map(|(_, text)| clean(text, MOST_TEXT)).collect()
+    }
+
+    /// The person wrote `text` in gossip: what the plugin has to do, and what
+    /// is new by it. It tells what came of it by the number.
+    pub fn order(&mut self, text: &str) -> (Value, Value) {
+        let text = clean(text, usize::MAX).trim_start_matches('\n').trim_end().to_string();
+        self.sent += 1;
+        let command = text.strip_prefix('/').map(|t| t.split_once(char::is_whitespace).unwrap_or((t, "")));
+        let order = match command.filter(|(name, _)| !name.is_empty() && !name.contains('/')) {
+            Some((name, args)) => json!({"do": "run", "n": self.sent, "command": name, "args": args.trim()}),
+            _ if text.trim_start().starts_with('/') => json!({"do": "say", "n": self.sent, "text": format!("{NO_COMMAND}{text}")}),
+            _ => json!({"do": "say", "n": self.sent, "text": text}),
+        };
+        self.waiting.push((self.sent, text));
+        (order, json!({"waiting": self.waits()}))
     }
 
     /// Take in an event of the plugin. What is new by it, if anything, for
@@ -281,6 +329,27 @@ impl Session {
                 }
                 self.about.insert("ask".into(), self.wants.clone());
                 Some(json!({"state": "asks", "ask": self.wants}))
+            }
+            "takes" => {
+                self.about.insert("takes".into(), json!(true));
+                Some(json!({"takes": true}))
+            }
+            went @ ("in" | "out") => {
+                let at = self.waiting.iter().position(|(n, _)| event["n"] == *n)?;
+                let text = clean(&self.waiting.remove(at).1, MOST_TEXT);
+                let mut rows = vec![json!({"key": self.key(), "who": "you", "text": text, "ts": now})];
+                if went == "out" {
+                    let why = event["why"].as_str().map_or(String::new(), |why| format!(": {}", reason(why)));
+                    rows.push(json!({"key": self.key(), "who": "note", "text": format!("not sent{why}"), "ts": now}));
+                }
+                let mut new = self.rows(rows, false)?;
+                new["waiting"] = self.waits();
+                Some(new)
+            }
+            "stopped" => {
+                let text = event["why"].as_str().map_or("stopped".into(), |why| format!("not stopped: {}", reason(why)));
+                let key = self.key();
+                self.rows(vec![json!({"key": key, "who": "note", "text": text, "ts": now})], false)
             }
             _ => None,
         }
@@ -522,6 +591,72 @@ mod tests {
         assert_eq!(read(&s), ["you from the phone", "note a task ended", "note the conversation was made shorter"]);
     }
 
+    /// What the person wrote in gossip is a row once it went in: where that is,
+    /// nobody knows before.
+    #[test]
+    fn what_was_written_in_gossip() {
+        let mut s = after(&[json!({"is": "prompt", "text": "Run it", "from": "composer"})]);
+        assert_eq!(s.take(&json!({"is": "takes"}), 1.0), Some(json!({"takes": true})));
+        let (order, news) = s.order("Also\u{1b} the docs\n");
+        assert_eq!(order, json!({"do": "say", "n": 1, "text": "Also the docs"}));
+        assert_eq!(news, json!({"waiting": ["Also the docs"]}));
+        let (order, news) = s.order("/rename  the engine ");
+        assert_eq!(order, json!({"do": "run", "n": 2, "command": "rename", "args": "the engine"}));
+        assert_eq!(news["waiting"], json!(["Also the docs", "/rename  the engine"]));
+        assert_eq!((&s.whole()["waiting"], &s.whole()["takes"]), (&news["waiting"], &json!(true)));
+
+        s.take(&json!({"is": "row", "uuid": "u", "door": "response", "content": [{"type": "text", "text": "Running."}]}), 2.0);
+        let news = s.take(&json!({"is": "in", "n": 1}), 3.0).unwrap();
+        assert_eq!(news, json!({"rows": [{"key": "g2", "who": "you", "text": "Also the docs", "ts": 3.0}], "waiting": ["/rename  the engine"]}));
+        s.take(&json!({"is": "in", "n": 2}), 4.0);
+        // What a command says goes with it, as with `!`.
+        s.take(&row("command", "a", "<command-name>/rename</command-name>\n<command-args>the engine</command-args>"), 4.0);
+        s.take(&row("command", "b", "<local-command-stdout>\u{1b}[2mNamed\u{1b}[22m: the engine</local-command-stdout>"), 4.0);
+        assert_eq!(read(&s), ["you Run it", "claude Running.", "you Also the docs", "you /rename  the engine\nNamed: the engine"]);
+        assert_eq!(s.take(&json!({"is": "in", "n": 2}), 5.0), None);
+        assert!(s.whole().get("waiting").is_none());
+    }
+
+    #[test]
+    fn what_did_not_go_in_is_still_there() {
+        let mut s = Session::default();
+        for text in ["/nosuch", "One", "Two\nlines"] {
+            s.order(text);
+        }
+        s.take(&json!({"is": "out", "n": 1, "why": "gossip: $.command.run: no command named /nosuch in this session"}), 1.0);
+        s.take(&json!({"is": "out", "n": 2, "why": "the session was stopped and nobody has sent input since"}), 1.0);
+        let news = s.take(&json!({"is": "out", "n": 3}), 1.0).unwrap();
+        assert_eq!((news["rows"].as_array().unwrap().len(), &news["waiting"]), (2, &json!([])));
+        assert_eq!(read(&s), ["you /nosuch", "note not sent: no command named /nosuch in this session",
+            "you One", "note not sent: it was stopped with Esc in its terminal. Write something there first",
+            "you Two\nlines", "note not sent"]);
+    }
+
+    #[test]
+    fn what_is_a_command_and_what_only_begins_like_one() {
+        let order = |text: &str| Session::default().order(text).0;
+        for (text, command, args) in [("/compact", "compact", ""), ("/superpowers:writing-plans a\nb", "superpowers:writing-plans", "a\nb"), ("/clear ", "clear", "")] {
+            assert_eq!(order(text), json!({"do": "run", "n": 1, "command": command, "args": args}), "{text}");
+        }
+        // Claude Code takes none that begins with a slash, also after a blank.
+        for text in ["/home/me/x is full", "/", "/ is the root", "//x", " /clear"] {
+            assert_eq!(order(text), json!({"do": "say", "n": 1, "text": format!("\u{200b}{text}")}), "{text}");
+        }
+        assert_eq!(order("\n  a\n b")["text"], "  a\n b");
+        // Which nobody has to see.
+        let s = after(&[json!({"is": "past", "rows": [{"role": "user", "uuid": "a", "text": "\u{200b}/home/me/x is full", "toolUses": []}]})]);
+        assert_eq!(read(&s), ["you /home/me/x is full"]);
+    }
+
+    #[test]
+    fn it_was_stopped_from_gossip() {
+        let mut s = Session::default();
+        assert_eq!(s.take(&json!({"is": "stopped"}), 1.0).unwrap()["rows"][0], json!({"key": "g1", "who": "note", "text": "stopped", "ts": 1.0}));
+        s.take(&json!({"is": "stopped", "why": "gossip: $.turn.abort: no turn is running (asked for x)"}), 1.0);
+        s.take(&json!({"is": "stopped", "why": "made up"}), 1.0);
+        assert_eq!(read(&s)[1..], ["note not stopped: Claude itself does nothing now. What else runs is stopped in its terminal", "note not stopped: made up"]);
+    }
+
     #[test]
     fn nothing_gets_too_long_or_moves_the_cursor() {
         let long = "\u{e9}".repeat(MOST_TEXT);
@@ -529,7 +664,7 @@ mod tests {
             json!({"is": "prompt", "text": "a\u{1b}[2J\u{9b}1mb\r\n\tc", "from": "composer"}),
             json!({"is": "row", "uuid": "u", "door": "response", "content": [{"type": "text", "text": long}, {"type": "tool_use", "id": "t", "name": "Write", "input": {"content": long}}]}),
         ]);
-        assert_eq!(s.rows[0]["text"], "a[2J1mb\n\tc");
+        assert_eq!(s.rows[0]["text"], "ab\n\tc");
         assert!(s.rows[1]["text"].as_str().unwrap().len() <= MOST_TEXT + 3);
         assert!(s.rows[2]["input"].as_str().unwrap().len() <= MOST_TOOL + 3);
         assert!(s.rows[2]["text"].as_str().unwrap().len() <= MOST_LINE + 3);

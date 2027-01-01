@@ -17,6 +17,8 @@ const PREFIX: &str = "session:";
 const MOST_ROWS: usize = 400;
 const MOST_WRITING: usize = 200_000;
 const MOST_CHARS: usize = 200;
+/// The longest text that somebody can write to one.
+const MOST_SENT: usize = 200_000;
 
 /// Which session logs in with this name, if one does.
 pub fn id_of(login: &str) -> Option<&str> {
@@ -47,6 +49,9 @@ struct Session {
     rows: VecDeque<Value>,
     /// The reply as far as it is written.
     writing: String,
+    /// It takes what the person writes here, and what of that has not gone in.
+    takes: bool,
+    waiting: Value,
     /// What the person's apps were told last.
     told: Value,
 }
@@ -89,11 +94,18 @@ impl Session {
         if let Some(since) = said["ts"].as_f64() {
             (self.since, self.ts) = (since, self.ts.max(since));
         }
+        if said["takes"].is_boolean() {
+            self.takes = said["takes"] == true;
+        }
         if said["state"].is_string() {
             self.ask = said["ask"].clone();
         }
         if said["fresh"] == true {
             self.rows.clear();
+            self.waiting = json!([]);
+        }
+        if said["waiting"].is_array() {
+            self.waiting = said["waiting"].clone();
         }
         if said["fresh"] == true || said["written"] == true {
             self.writing.clear();
@@ -129,6 +141,9 @@ impl Session {
         let mut line = json!({"id": self.id, "name": self.name, "folder": self.folder, "state": self.state, "last": self.last(), "ts": self.ts});
         if let Some(agent) = agent {
             line["agent"] = json!(agent);
+        }
+        if self.takes {
+            line["takes"] = json!(true);
         }
         if self.ask.is_object() {
             line["ask"] = self.ask.clone();
@@ -182,7 +197,7 @@ pub fn update(shared: &Shared, client: u64, id: &str, said: &Value) -> Result<Va
         };
         sessions.all[at].1.take(said);
         let mut note = json!({"id": id});
-        for key in ["rows", "write", "written", "fresh"] {
+        for key in ["rows", "write", "written", "waiting", "fresh"] {
             if !said[key].is_null() {
                 note[key] = said[key].clone();
             }
@@ -211,9 +226,29 @@ pub fn watch(shared: &Shared, client: u64, params: &Value) -> Result<Value, Stri
         return Ok(json!({"ok": true}));
     }
     let (_, s) = sessions.all.iter().find(|(_, s)| s.id == id).ok_or("that session is gone")?;
-    let seen = json!({"id": id, "rows": s.rows, "writing": s.writing});
+    let seen = json!({"id": id, "rows": s.rows, "writing": s.writing, "waiting": s.waiting});
     sessions.watchers.insert(who);
     Ok(seen)
+}
+
+/// The person writes to a session, or stops what it does: its helper passes
+/// that on. What came of it is in what the helper tells then.
+pub fn order(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> {
+    let sessions = shared.sessions.lock().unwrap();
+    let (helper, s) = sessions.all.iter().find(|(_, s)| params["id"] == s.id).ok_or("that session is gone")?;
+    if !s.takes {
+        return Err(format!("{} runs with an older version of gossip. Start it again to write to it here", s.name));
+    }
+    let text = params["text"].as_str().unwrap_or("").trim_end();
+    let order = match method {
+        "session/stop" if s.state == "idle" => return Err(format!("{} does nothing now", s.name)),
+        "session/stop" => json!({}),
+        _ if text.is_empty() => return Err("there is nothing in it".into()),
+        _ if text.chars().count() > MOST_SENT => return Err(format!("that is too long: {MOST_SENT} letters at most")),
+        _ => json!({"text": text}),
+    };
+    shared.notifier.notify_client(*helper, method, order);
+    Ok(json!({"ok": true}))
 }
 
 /// `client` has disconnected.
@@ -247,7 +282,7 @@ mod tests {
 
     #[test]
     fn a_helper_may_only_tell() {
-        for method in ["session/list", "session/watch", "msg/send", "agent/update", "init", "shutdown", "made/up"] {
+        for method in ["session/list", "session/watch", "session/send", "session/stop", "msg/send", "agent/update", "init", "shutdown", "made/up"] {
             assert!(!may(method), "{method}");
         }
     }

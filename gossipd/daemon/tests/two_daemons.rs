@@ -2998,6 +2998,56 @@ fn sessions_are_seen_by_the_owner() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// What the owner writes to a session goes to its helper, and to nobody else.
+#[test]
+fn the_owner_writes_to_a_session() {
+    let dir = std::env::temp_dir().join(format!("gossipd-it-write-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut app = Daemon::spawn(&dir, 0);
+    let (mut one, mut old) = (Daemon::claude(&dir, "s-1"), Daemon::claude(&dir, "s-2"));
+    one.request("session/update", json!({"fresh": true, "name": "engine", "state": "working", "takes": true, "waiting": ["Then that"]}));
+    old.request("session/update", json!({"fresh": true, "name": "game", "state": "working"}));
+    let list = app.request("session/list", json!({}));
+    assert_eq!((&list[0]["takes"], &list[1]["takes"]), (&json!(true), &Value::Null));
+
+    app.request("session/send", json!({"id": "s-1", "text": "Now this\n  and that \n"}));
+    assert_eq!(one.wait_notification(Duration::from_secs(5), |m, _| m == "session/send"), json!({"text": "Now this\n  and that"}));
+    app.request("session/stop", json!({"id": "s-1"}));
+    assert_eq!(one.wait_notification(Duration::from_secs(5), |m, _| m == "session/stop"), json!({}));
+
+    // What has not gone in yet is there for whoever looks, all of it each time.
+    assert_eq!(app.request("session/watch", json!({"id": "s-1"}))["waiting"], json!(["Then that"]));
+    one.request("session/update", json!({"waiting": ["Then that", "Now this"]}));
+    let note = app.wait_notification(Duration::from_secs(5), |m, _| m == "session/rows");
+    assert_eq!(note, json!({"id": "s-1", "waiting": ["Then that", "Now this"]}));
+    one.request("session/update", json!({"waiting": [], "state": "idle"}));
+    assert_eq!(app.request("session/watch", json!({"id": "s-1"}))["waiting"], json!([]));
+    one.request("session/update", json!({"waiting": ["a"]}));
+    one.request("session/update", json!({"fresh": true}));
+    assert_eq!(app.request("session/watch", json!({"id": "s-1"}))["waiting"], json!([]));
+
+    let mut no = |method: &str, params: Value| app.request_err(method, params)["message"].as_str().unwrap().to_string();
+    assert!(no("session/stop", json!({"id": "s-1"})).contains("does nothing now"));
+    assert!(no("session/send", json!({"id": "s-1", "text": " \n"})).contains("nothing in it"));
+    assert!(no("session/send", json!({"id": "s-1"})).contains("nothing in it"));
+    assert!(no("session/send", json!({"id": "s-1", "text": "x".repeat(200_001)})).contains("too long"));
+    for method in ["session/send", "session/stop"] {
+        assert!(no(method, json!({"id": "s-9", "text": "x"})).contains("gone"));
+        assert!(no(method, json!({"id": "s-2", "text": "x"})).contains("Start it again"));
+    }
+    let mut agent = Daemon::agent(&dir, "claude", json!({}));
+    for (c, method) in [(&mut agent, "session/send"), (&mut old, "session/send")].into_iter() {
+        assert_eq!(c.request_err(method, json!({"id": "s-1", "text": "x"}))["code"], -32001);
+        assert_eq!(c.request_err("session/stop", json!({"id": "s-1"}))["code"], -32001);
+    }
+    for c in [&mut one, &mut old, &mut agent] {
+        c.request("identity/get", json!({}));
+        assert!(!c.stash.iter().any(|n| n["method"].as_str().is_some_and(|m| m.starts_with("session/"))));
+    }
+    app.shutdown();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Every session links, and there are many in the life of a daemon.
 #[test]
 #[cfg(target_os = "linux")]

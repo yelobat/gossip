@@ -1703,6 +1703,65 @@ fn a_helper_ends_with_its_session_though_gossip_hangs() {
     assert!(begin.elapsed() < Duration::from_secs(1), "{:?}", begin.elapsed());
 }
 
+/// What the person writes in gossip comes out of it for the plugin, a line
+/// each, and what has not gone in yet outlives a gossip that is started again.
+#[test]
+fn what_is_written_to_a_session_reaches_the_plugin() {
+    let base = base_dir("written");
+    let (dir, run, port) = (base.join("a"), base.join("run"), fresh_port());
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+        .args(["session", "--data-dir"])
+        .arg(&dir)
+        .envs([("CLAUDE_CODE_SESSION_ID", "s-1"), ("CLAUDE_PROJECT_DIR", "/x/Bridge")])
+        .env_remove("CLAUDE_PID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = helper.stdin.take().unwrap();
+    let mut say = |event: Value| writeln!(stdin, "{event}").unwrap();
+    let mut lines = BufReader::new(helper.stdout.take().unwrap()).lines();
+    let mut order = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    say(json!({"is": "takes"}));
+    say(json!({"is": "state", "status": "busy"}));
+    let seen = |person: &gossip_client::Client, wanted: &dyn Fn(&Value) -> bool| {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let all = person.request("session/watch", json!({"id": "s-1"})).unwrap_or(Value::Null);
+            if wanted(&all) {
+                return all;
+            }
+            assert!(Instant::now() < end, "never as wanted: {all}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    for round in 0..2 {
+        let agent = Agent::in_session("claude", &dir, port, "s-9", &run);
+        let (person, _notes) = person(&dir);
+        if round == 0 {
+            seen(&person, &|all| all.is_object());
+            person.request("session/send", json!({"id": "s-1", "text": "Two\nlines"})).unwrap();
+            person.request("session/send", json!({"id": "s-1", "text": "/rename x"})).unwrap();
+            person.request("session/stop", json!({"id": "s-1"})).unwrap();
+            assert_eq!(order(), json!({"do": "say", "n": 1, "text": "Two\nlines"}));
+            assert_eq!(order(), json!({"do": "run", "n": 2, "command": "rename", "args": "x"}));
+            assert_eq!(order(), json!({"do": "stop"}));
+        }
+        seen(&person, &|all| all["waiting"] == json!(["Two\nlines", "/rename x"]));
+        if round == 1 {
+            say(json!({"is": "in", "n": 1}));
+            say(json!({"is": "out", "n": 2, "why": "no"}));
+            let all = seen(&person, &|all| all["waiting"] == json!([]));
+            let rows: Vec<&Value> = all["rows"].as_array().unwrap().iter().map(|r| &r["text"]).collect();
+            assert_eq!(rows, ["Two\nlines", "/rename x", "not sent: no"]);
+        }
+        person.request("shutdown", json!({})).unwrap();
+        drop(agent);
+    }
+    drop(stdin);
+    assert!(helper.wait().unwrap().success());
+}
+
 /// What our plugin starts beside a session: it waits for a gossip to run, and
 /// tells a new one everything again.
 #[test]

@@ -35,7 +35,7 @@ test('what happens goes to the helper as it happened', ACCOUNT, async ($, on) =>
   await $.session.start(START)
   await clock.advance(10)
   expect(started).toEqual(['gossip-mcp', 'session', '--data-dir', '/home/me/.emacs.d/gossip'])
-  expect(told()[0]).toMatchObject({ is: 'past', rows: [{ text: 'Hi' }] })
+  expect(told()).toMatchObject([{ is: 'takes' }, { is: 'past', rows: [{ text: 'Hi' }] }])
 
   sent = ''
   // The emoji is two letters, and the cut is between them.
@@ -93,7 +93,7 @@ test('a long history is made to fit', async ($, on) => {
   on('session.start', () => ({ cwd: '/x' }))
   await $.session.start(START)
   await clock.advance(10)
-  const { rows } = JSON.parse(sent.join(''))
+  const { rows } = JSON.parse(sent.join('').split('\n')[1]!)
   expect(rows.at(-1).uuid).toBe('299')
   expect(rows.length).toBeGreaterThan(50)
   expect(rows.at(-1).toolUses).toEqual([{ tool_use_id: 't299', tool: 'Read', input: {}, text: 'y'.repeat(4000) + '…' }])
@@ -123,7 +123,124 @@ test('what is written is passed on a little later, all at once', async ($, on) =
     if (piece.kind === 'text') seen += piece.text
   }
   expect(seen).toBe('one two')
-  expect(sent).toEqual([])
+  expect(sent.splice(0).map(s => JSON.parse(s))).toEqual([{ is: 'takes' }])
   await clock.advance(200)
   expect(sent.map(s => JSON.parse(s))).toEqual([{ is: 'text', text: 'one two' }])
+})
+
+// A helper that says what it is told to, in pieces as they come.
+function helper(on: any) {
+  const pieces: string[] = []
+  const told: any[] = []
+  let more = () => {}
+  on('process.open', () => ({ value: { pid: 1 } }))
+  on('process.hookEnv', () => ({ value: {} }))
+  on('process.send', (_: unknown, e: { text: string }) => {
+    told.push(...e.text.split('\n').filter(Boolean).map(line => JSON.parse(line)))
+    return { value: undefined }
+  })
+  on('process.read', async () => {
+    while (!pieces.length) await new Promise<void>(done => (more = done))
+    return { value: { stream: 'stdout', text: pieces.shift()! } }
+  })
+  on('session.messages', () => ({ value: [] }))
+  on('session.start', () => ({ cwd: '/x' }))
+  return { told, say: (piece: string) => (pieces.push(piece), more()) }
+}
+
+test('what was written in gossip goes in as if it was typed', async ($, on) => {
+  const clock = mock.clock(on)
+  const { told, say } = helper(on)
+  const went: unknown[] = []
+  on('prompt.submit', (_, e) => {
+    went.push([e.text, e.origin])
+    return e.text === 'Too late' ? { drop: 'the prompt was removed from the queue before it ran' } : { text: e.text }
+  })
+  on('command.run', (_, e, next) => {
+    went.push([e.command, e.args])
+    // With no answer here it fails, as a command that there isn't.
+    return e.command === 'nosuch' ? next(e) : { text: 'ok' }
+  })
+  await $.session.start(START)
+  await clock.advance(10)
+  told.length = 0
+  const orders = [
+    { do: 'say', n: 1, text: 'Two\nlines 😀' },
+    { do: 'run', n: 2, command: 'rename', args: 'lake' },
+    { do: 'say', n: 3, text: 'Too late' },
+    { do: 'run', n: 4, command: 'nosuch', args: '' },
+  ]
+  // It comes in pieces, and not by the line.
+  const all = orders.map(o => JSON.stringify(o) + '\n').join('') + 'no order\n'
+  for (let i = 0; i < all.length; i += 50) say(all.slice(i, i + 50))
+  await clock.advance(50)
+  expect(went).toEqual([
+    ['Two\nlines 😀', { kind: 'plugin', name: 'gossip', asUser: true }],
+    ['rename', 'lake'],
+    ['Too late', { kind: 'plugin', name: 'gossip', asUser: true }],
+    ['nosuch', ''],
+  ])
+  const of = (n: number) => told.filter(e => e.n === n)
+  expect([of(1), of(2)]).toEqual([[{ is: 'in', n: 1 }], [{ is: 'in', n: 2 }]])
+  expect(told.filter(e => e.is === 'session')).toEqual([{ is: 'session', name: 'lake' }])
+  expect(of(3)).toEqual([{ is: 'out', n: 3, why: 'the prompt was removed from the queue before it ran' }])
+  expect(of(4)).toMatchObject([{ is: 'out', n: 4 }])
+  expect(of(4)[0].why).toContain('command.run')
+  // And it goes on.
+  say('{"do":"say","n":5,"text":"Still there?"}\n')
+  await clock.advance(10)
+  expect(of(5)).toEqual([{ is: 'in', n: 5 }])
+})
+
+test('a turn that is stopped takes its commands with it, and Claude is told', async ($, on) => {
+  const clock = mock.clock(on)
+  const { told, say } = helper(on)
+  const done: unknown[] = []
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('session.append', (_, e, next) => {
+    if (e.door === 'note') done.push(JSON.stringify(e.message.content))
+    return next(e)
+  })
+  on('turn.abort', (_, e) => {
+    done.push(e.turnId)
+    return { value: undefined }
+  })
+  on('tool.call', (_, e) => {
+    done.push(e)
+    return { result: {}, text: '' } as never
+  })
+  await $.session.start(START)
+  await clock.advance(10)
+  say('{"do":"stop"}\n')
+  await clock.advance(10)
+  expect(done).toEqual([])
+  expect(told.at(-1)).toEqual({ is: 'stopped', why: 'no turn is running' })
+
+  await $.turn.start({ text: 'x', turnId: 't1' })
+  await $.turn.start({ text: 'x', turnId: 't2', agentId: 'a' })
+  say('{"do":"stop"}\n')
+  await clock.advance(10)
+  expect(done).toHaveLength(2)
+  expect(done[0]).toContain('The user interrupted you')
+  expect(done[1]).toBe('t1')
+  const row = (id: string) => ({
+    door: 'tool-result',
+    uuid: id,
+    origin: { kind: 'tool', tool: 'Bash' },
+    message: { type: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: `built\nCommand running in background with ID: ${id}. Output is being written to: /x` }] },
+  })
+  await $.session.append(row('b1') as never)
+  await $.session.append(row('b2') as never)
+  await $.turn.complete({ turnId: 't1', answer: '', isAborted: true, reason: 'aborted', durationMs: 1 } as never)
+  await clock.advance(10)
+  expect(done.slice(2)).toMatchObject([{ tool: 'TaskStop', task_id: 'b1' }, { tool: 'TaskStop', task_id: 'b2' }])
+  expect(told.filter(e => e.is === 'stopped' && !e.why)).toHaveLength(1)
+
+  // What goes to the background by itself later stays there.
+  await $.session.append(row('b3') as never)
+  say('{"do":"stop"}\n')
+  await clock.advance(10)
+  expect(done).toHaveLength(4)
+  expect(told.at(-1)).toEqual({ is: 'stopped', why: 'no turn is running' })
 })

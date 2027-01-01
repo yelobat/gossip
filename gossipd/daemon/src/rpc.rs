@@ -211,6 +211,7 @@ impl Daemon {
                 sessions::update(&self.session()?.shared, origin.id(), id, &params).map_err(|e| (-32602, e))
             }
             "session/list" => Ok(sessions::list(&self.session()?.shared)),
+            "session/send" | "session/stop" => sessions::order(&self.session()?.shared, method, &params).map_err(|e| (-32602, e)),
             "session/watch" => sessions::watch(&self.session()?.shared, origin.id(), &params).map_err(|e| (-32602, e)),
             "identity/setName" => {
                 if let Some(name) = params["name"].as_str() {

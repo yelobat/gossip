@@ -2,11 +2,11 @@
 //! plugin, and tells a gossip that runs what goes on in it. It never starts
 //! gossip, and the session never waits for it.
 
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gossip_client::Client;
+use gossip_client::{Client, Notification};
 use serde_json::{json, Value};
 
 use crate::config::Config;
@@ -21,6 +21,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 enum Heard {
     Event(Value),
+    /// The person wrote to it in gossip, or stops it.
+    Order(Notification),
     /// This link to gossip is, by its number.
     Lost(u64),
 }
@@ -101,7 +103,7 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
                 links += 1;
                 let (ends, n) = (ends.clone(), links);
                 std::thread::spawn(move || {
-                    notes.iter().for_each(drop);
+                    notes.iter().filter(|n| matches!(&n.method[..], "session/send" | "session/stop")).for_each(|n| drop(ends.send(Heard::Order(n))));
                     ends.send(Heard::Lost(n)).ok();
                 });
                 link = Some(client).filter(|l| l.request_timeout("session/update", session.whole(), PATIENCE).is_ok());
@@ -120,6 +122,14 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
                     if let Some(new) = session.take(&event, now()) {
                         join(&mut news, new);
                     }
+                }
+                Ok(Heard::Order(n)) => {
+                    let (order, new) = match &n.method[..] {
+                        "session/stop" => (json!({"do": "stop"}), Value::Null),
+                        _ => session.order(n.params["text"].as_str().unwrap_or("")),
+                    };
+                    writeln!(std::io::stdout(), "{order}").ok();
+                    join(&mut news, new);
                 }
                 Ok(Heard::Lost(n)) => drop(link.take_if(|_| n == links)),
                 Err(RecvTimeoutError::Disconnected) => return,

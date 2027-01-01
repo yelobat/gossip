@@ -1,7 +1,7 @@
-// Tells gossip what goes on in this session. Everything is passed on as Claude
-// Code says it, to one helper, `gossip-mcp session`: what it means is decided
-// there (gossipd/mcp/src/rows.rs). Without gossip-mcp, or without gossip, the
-// session is as it was.
+// Tells gossip what goes on in this session, and does here what the person
+// writes there. Everything is passed on as Claude Code says it, to one helper,
+// `gossip-mcp session`: what it means is decided there (gossipd/mcp/src/rows.rs),
+// and what to do. Without gossip-mcp, or without gossip, the session is as it was.
 import type { EngineInterface, Register } from 'claude-code'
 
 // Longer texts are cut: nobody reads them on a page, and pictures are texts here.
@@ -17,6 +17,11 @@ const short = (_: string, v: unknown) => (typeof v === 'string' ? cut(v, MOST) :
 let helper: Parameters<EngineInterface['process']['send']>[0]['token'] | undefined | null
 let before: string[] = []
 let text = ''
+
+// The turn of the conversation itself that runs, and the one that we stop.
+let turn: string | undefined
+let stopped: string | undefined
+const STOPPED = '[The user interrupted you here. What was running was ended. Do not go on with it unless they ask.]'
 
 // Nobody waits for this: a session goes on whatever becomes of its helper.
 function tell($: EngineInterface, event: object) {
@@ -54,16 +59,52 @@ function write($: EngineInterface) {
   text = ''
 }
 
+function named($: EngineInterface, command: string, args = '') {
+  if (command === 'rename' && args.trim()) tell($, { is: 'session', name: args.trim() })
+}
+
+async function stop($: EngineInterface) {
+  if (turn === undefined) throw new Error('no turn is running')
+  stopped = turn
+  // First, so that Claude reads it before a prompt that waits.
+  $.session.append({ message: { type: 'user', content: [{ type: 'text', text: STOPPED }] } }).catch(() => {})
+  await $.turn.abort({ turnId: turn })
+}
+
+// What the helper says: the person wrote something in gossip, or stops it. Our
+// own hooks don't hear of it, so it is said here that it went in.
+async function obey($: EngineInterface, line: string) {
+  const { do: what, n, text, command, args } = JSON.parse(line)
+  try {
+    if (what === 'stop') return await stop($)
+    if (what === 'run') {
+      await $.command.run({ command, args })
+      named($, command, args)
+    } else {
+      // While it works, this goes in at its next step.
+      const { drop } = await $.prompt.submit({ text, asUser: true, wait: false })
+      if (drop !== undefined) throw new Error(drop)
+    }
+    tell($, { is: 'in', n })
+  } catch (e) {
+    tell($, { is: what === 'stop' ? 'stopped' : 'out', n, why: e instanceof Error ? e.message : String(e) })
+  }
+}
+
 async function start($: EngineInterface, account: string) {
   const argv = ['gossip-mcp', 'session', ...(account ? ['--data-dir', account] : [])]
   const { token } = await $.process.open({ argv, env: await $.process.hookEnv() })
   helper = token
   for (const line of before) $.process.send({ token, text: line }).catch(() => {})
   before = []
-  // Read, or it would wait for us once it has much to say.
+  let line = ''
   for (;;) {
     const piece = await $.process.read({ token })
     if ('exit' in piece) break
+    if (!('text' in piece) || piece.stream !== 'stdout') continue
+    const lines = (line + piece.text).split('\n')
+    line = lines.pop() ?? ''
+    for (const one of lines) void obey($, one).catch(() => {})
   }
 }
 
@@ -78,6 +119,7 @@ export const register: Register = (on, options) => {
         helper = null
         before = []
       })
+    tell($, { is: 'takes' })
     void past($, false).catch(() => {})
     return started
   })
@@ -105,7 +147,7 @@ export const register: Register = (on, options) => {
   on('command.run', ($, e, next) => {
     const line = `/${e.command} ${e.args ?? ''}`.trim()
     tell($, { is: 'prompt', text: line, from: e.origin.kind })
-    if (e.command === 'rename' && e.args?.trim()) tell($, { is: 'session', name: e.args.trim() })
+    named($, e.command, e.args)
     return next(e)
   })
 
@@ -120,7 +162,28 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) turn = e.turnId
+    return next(e)
+  })
+
+  on('turn.complete', ($, e, next) => {
+    if (e.turnId === turn) turn = undefined
+    if (e.turnId === stopped) {
+      stopped = undefined
+      tell($, { is: 'stopped' })
+    }
+    return next(e)
+  })
+
   on('session.append', ($, e, next) => {
+    // Claude Code lets a command go on in the background when a plugin ends the
+    // turn, and only says so to Claude: whoever stops it means the command too.
+    if (stopped !== undefined && e.door === 'tool-result') {
+      for (const [, task_id] of JSON.stringify(e.message.content).matchAll(/Command running in background with ID: ([\w-]+)/g)) {
+        if (task_id) $.tool.call({ tool: 'TaskStop', task_id }).catch(() => {})
+      }
+    }
     if (e.agentId === undefined && ['response', 'tool-result', 'compaction', 'note', 'command'].includes(e.door)) {
       write($)
       tell($, { is: 'row', uuid: e.uuid, door: e.door, content: e.message.content })
