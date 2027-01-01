@@ -314,6 +314,23 @@
          (should (equal (plist-get (nth 1 (ut-take 'session/send)) :id) "s-1"))
          (should (equal (plist-get (nth 1 (ut-take 'msg/send)) :to) "gsp1-me/claude")))))))
 
+(ert-deftest ss-while-the-daemon-is-away-nothing-is-said-to-be-over ()
+  (ss-with 80
+    (ss-live
+     (gossip-ui--stopped)
+     (ss-draw)
+     (should (string-search "not connected" (gossip-sessions--header)))
+     (ss-sees "you  waiting")
+     (ut-type "h i")
+     (should (equal (gossip-ui--draft) "hi"))
+     (gossip-status--started)
+     (should (string-search "not connected" (gossip-sessions--header)))
+     (funcall (nth 2 (ut-take 'session/list)) [])
+     (ss-draw)
+     (should (string-search "ended" (gossip-sessions--header)))
+     (ss-sees "you  not sent")
+     (should (equal (gossip-ui--draft) "hi")))))
+
 ;;; What attacks on it found
 
 (defun ss-rows (&rest rows)

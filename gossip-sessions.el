@@ -47,6 +47,10 @@ are here, and `:asked', whether we are told what is new.")
   "Whether S is only here to be read."
   (equal (plist-get s :state) "ended"))
 
+(defun gossip-sessions--here-p (s)
+  "Whether we are told what goes on in S."
+  (not (member (plist-get s :state) '("ended" "not connected"))))
+
 (defun gossip-sessions--did (tool text)
   "What TOOL is used for, by TEXT, in a line."
   (let ((text (gossip-ui--line text)) (tool (gossip-ui--line tool)))
@@ -133,14 +137,15 @@ ELSE is called with the error if it isn't taken."
   "What the buffer that shows S is called."
   (format "*gossip session: %s*" (gossip-ui--line (plist-get s :name))))
 
-(defun gossip-sessions--end (s)
-  "S is over."
-  (plist-put s :state "ended")
+(defun gossip-sessions--end (s &optional state)
+  "S is over, or in STATE."
+  (plist-put s :state (or state "ended"))
   (dolist (key '(:ask :agent :asked)) (plist-put s key nil)))
 
 (defun gossip-sessions--stopped ()
   "The daemon is gone.  Without it there is no telling what they do."
-  (mapc #'gossip-sessions--end gossip-sessions--all)
+  (dolist (s gossip-sessions--all)
+    (when (gossip-sessions--here-p s) (gossip-sessions--end s "not connected")))
   (setq gossip-sessions--listed nil)
   (gossip-sessions--draw-soon))
 
@@ -173,13 +178,13 @@ ELSE is called with the error if it isn't taken."
 (defun gossip-sessions--follow ()
   "Be told what goes on in the sessions that are open, and in no others."
   (setq gossip-sessions--all
-        (seq-remove (lambda (s) (and (gossip-sessions--ended-p s) (not (gossip-sessions--buffer (plist-get s :id)))))
+        (seq-remove (lambda (s) (not (or (gossip-sessions--here-p s) (gossip-sessions--buffer (plist-get s :id)))))
                     gossip-sessions--all))
   (when (and gossip-sessions--listed (gossip--live-p))
     (dolist (s gossip-sessions--all)
       (let* ((id (plist-get s :id))
              (wanted (and (or (gossip-sessions--buffer id) (gossip-sessions--on-page-p id)) t)))
-        (unless (or (gossip-sessions--ended-p s) (eq wanted (plist-get s :asked)))
+        (unless (or (not (gossip-sessions--here-p s)) (eq wanted (plist-get s :asked)))
           (plist-put s :asked wanted)
           (unless wanted
             (dolist (key '(:rows :writing :waiting :commands :seen)) (plist-put s key nil)))

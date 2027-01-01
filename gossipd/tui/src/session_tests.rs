@@ -352,6 +352,29 @@ fn writing_to_a_session_from_the_page() {
     assert_eq!(d.take("msg/send").unwrap().1["to"], "gsp1-me/claude");
 }
 
+/// It goes on without us, and so does what waits in it.
+#[test]
+fn while_the_daemon_is_away_nothing_is_said_to_be_over() {
+    let mut d = open(80);
+    d.go(Event::Lost);
+    d.sees("physics  not connected");
+    d.sees("you  waiting");
+    d.misses("Ctrl+X");
+    d.enter("In the meantime");
+    d.sees("kept here");
+    d.app.toast = None;
+    d.sees("› In the meantime");
+    assert!(d.take("session/send").is_none());
+    // There again, but not yet what sessions there are.
+    d.go(Event::Linked);
+    d.misses("ended");
+    let (tag, _) = d.take("session/list").unwrap();
+    d.go(Event::Reply(tag, Ok(fixture("state")["session/list"].clone())));
+    answer(&mut d);
+    d.key(KeyCode::Enter, NONE);
+    assert_eq!(d.take("session/send").unwrap().1["text"], "In the meantime");
+}
+
 #[test]
 fn a_draft_outlives_its_session() {
     let mut d = open(80);

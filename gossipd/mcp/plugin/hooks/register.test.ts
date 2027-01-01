@@ -220,9 +220,11 @@ test('a turn that is stopped takes its commands with it, and Claude is told', as
 
   await $.turn.start({ text: 'x', turnId: 't1' })
   await $.turn.start({ text: 'x', turnId: 't2', agentId: 'a' })
-  say('{"do":"stop"}\n')
+  // Whoever presses it twice means it once.
+  say('{"do":"stop"}\n{"do":"stop"}\n')
   await clock.advance(10)
   expect(done).toHaveLength(2)
+  expect(told.filter(e => e.is === 'stopped')).toHaveLength(1)
   expect(done[0]).toContain('The user interrupted you')
   expect(done[1]).toBe('t1')
   const row = (id: string) => ({

@@ -682,9 +682,11 @@ fn heading(app: &App, pen: &mut Pen, rows: u16) {
 }
 
 fn talk_keys(app: &App) -> &'static [(&'static str, &'static str)] {
-    if !app.slashes().is_empty() {
+    if app.reading().is_some() && app.slashes().get(app.slash).is_some_and(|c| c.0 != app.draft().text) {
+        &[("↑ ↓", "choose"), ("Tab, Enter", "fill in")]
+    } else if !app.slashes().is_empty() {
         &[("↑ ↓", "choose"), ("Tab", "fill in"), ("Enter", "run")]
-    } else if app.reading().is_some_and(|s| !s.ended() && s.state != "idle") {
+    } else if app.reading().is_some_and(|s| s.here() && s.state != "idle") {
         &[("Esc", "back"), ("Ctrl+X", "stop it"), ("Tab", "what it did"), ("↑ ↓", "scroll"), ("Ctrl+Y", "copy the code"), ("Ctrl+K", "find"), ("F1", "all keys")]
     } else if app.reading().is_some() {
         &[("Esc", "back"), ("Tab", "what it did"), ("↑ ↓", "scroll"), ("Ctrl+Y", "copy the code"), ("Ctrl+K", "find"), ("F1", "all keys")]

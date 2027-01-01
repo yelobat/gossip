@@ -14,7 +14,8 @@ pub struct Session {
     pub id: String,
     pub name: String,
     pub folder: String,
-    /// `working`, `asks` or `idle`; `ended` if it is only here to be read.
+    /// `working`, `asks` or `idle`; `ended` if it is only here to be read, and
+    /// `not connected` while nobody can tell.
     pub state: String,
     /// What it does, or said last.
     pub last: String,
@@ -264,7 +265,10 @@ impl App {
 
     /// Without the daemon there is no telling what they do.
     pub(super) fn end_sessions(&mut self) {
-        self.sessions.iter_mut().for_each(Session::end);
+        for s in self.sessions.iter_mut().filter(|s| s.here()) {
+            s.end();
+            s.state = AWAY.into();
+        }
     }
 
     /// The daemon has to be asked again for all it knows of them.
@@ -277,12 +281,12 @@ impl App {
     pub(super) fn follow_sessions(&mut self) {
         let view = self.current.clone();
         let read = |s: &Session| view.as_deref().and_then(|v| v.strip_prefix(VIEW)) == Some(&s.id);
-        self.sessions.retain(|s| s.state != ENDED || read(s));
+        self.sessions.retain(|s| s.here() || read(s));
         if !self.linked || !self.sessions_known {
             return;
         }
         let mut asks = Vec::new();
-        for s in self.sessions.iter_mut().filter(|s| s.state != ENDED) {
+        for s in self.sessions.iter_mut().filter(|s| s.here()) {
             let wanted = read(s) || self.status.open(&format!("c:{}", s.id));
             if wanted != std::mem::replace(&mut s.asked, wanted) {
                 asks.push((s.id.clone(), wanted));
@@ -304,10 +308,16 @@ impl App {
 }
 
 const ENDED: &str = "ended";
+const AWAY: &str = "not connected";
 
 impl Session {
     pub fn ended(&self) -> bool {
         self.state == ENDED
+    }
+
+    /// Whether we are told what goes on in it.
+    pub fn here(&self) -> bool {
+        self.state != ENDED && self.state != AWAY
     }
 
     /// Why nothing can be written to it, if so.

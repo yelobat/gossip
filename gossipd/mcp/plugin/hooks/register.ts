@@ -71,10 +71,16 @@ function named($: EngineInterface, command: string, args = '') {
 
 async function stop($: EngineInterface) {
   if (turn === undefined) throw new Error('no turn is running')
+  if (stopped === turn) return
   stopped = turn
   // First, so that Claude reads it before a prompt that waits.
   $.session.append({ message: { type: 'user', content: [{ type: 'text', text: STOPPED }] } }).catch(() => {})
-  await $.turn.abort({ turnId: turn })
+  try {
+    await $.turn.abort({ turnId: turn })
+  } catch (e) {
+    stopped = undefined
+    throw e
+  }
 }
 
 // What the helper says: the person wrote something in gossip, or stops it. Our

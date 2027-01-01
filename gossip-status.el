@@ -298,7 +298,7 @@ KIND is `label', `group', `person' or `words'.")
 
 (defun gossip-status--keeps-session (s)
   "Whether the session S is shown.  One that is over is not."
-  (and (not (gossip-sessions--ended-p s))
+  (and (gossip-sessions--here-p s)
        (or (null gossip-status--only)
            (when-let* ((agent (plist-get s :agent))) (gossip-status--keeps agent))
            (and (eq (car gossip-status--only) 'words)
