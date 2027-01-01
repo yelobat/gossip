@@ -14,6 +14,7 @@ const MOST_TOOL: usize = 4_000;
 const MOST_LINE: usize = 200;
 /// The tool with which Claude asks the person something.
 const QUESTION: &str = "AskUserQuestion";
+const PLAN: &str = "ExitPlanMode";
 const SHORTER: &str = "the conversation was made shorter";
 
 /// A session as far as we have seen it.
@@ -109,6 +110,10 @@ fn unwrapped(text: &str) -> Option<(&'static str, String)> {
             let out = [tagged(text, "bash-stdout"), tagged(text, "bash-stderr")].into_iter().flatten().map(str::trim_end);
             ("shell", clean(&out.filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"), MOST_TOOL))
         }
+        _ if is("<command-name>") || is("<command-message>") => {
+            let args = typed(tagged(text, "command-args").unwrap_or("").trim_start());
+            ("you", format!("{} {args}", typed(tagged(text, "command-name")?)).trim_end().into())
+        }
         _ if text.is_empty() || from_the_program(text) => return None,
         _ => ("you", typed(text)),
     })
@@ -124,12 +129,20 @@ fn with_output(row: &Value, out: &str) -> Option<Value> {
 
 /// What a tool is called here.
 fn called(tool: &str) -> String {
-    if tool == QUESTION { "Question".into() } else { line(tool) }
+    match tool {
+        QUESTION => "Question".into(),
+        PLAN => "Plan".into(),
+        _ => line(tool),
+    }
 }
 
 /// What a tool was asked to do, in a line and whole.
 fn asked(tool: &str, input: &Value) -> (String, String) {
     let get = |key: &str| input[key].as_str().filter(|s| !s.trim().is_empty());
+    if let Some(plan) = get("plan").filter(|_| tool == PLAN) {
+        let first = plan.lines().map(|l| l.trim_start_matches('#').trim()).find(|l| !l.is_empty());
+        return (line(first.unwrap_or("")), clean(plan, MOST_TOOL));
+    }
     let whole = match (get("command"), input["questions"].as_array().filter(|_| tool == QUESTION)) {
         (Some(command), _) => command.to_string(),
         (_, Some(all)) => questions(all),
@@ -215,7 +228,7 @@ impl Session {
                     door @ ("note" | "command") => {
                         let row = match unwrapped(&words(&event["content"]))? {
                             ("shell", out) => with_output(self.rows.back()?, &out)?,
-                            (who, text) if who == "note" || door == "command" => json!({"key": uuid, "who": who, "text": text, "ts": now}),
+                            (who, text) if who == "note" || door == "command" && text.starts_with("! ") => json!({"key": uuid, "who": who, "text": text, "ts": now}),
                             // We have heard of it as it was typed.
                             _ => return None,
                         };
@@ -431,6 +444,15 @@ mod tests {
         json!({"is": "row", "uuid": uuid, "door": door, "content": [{"type": "text", "text": text}]})
     }
 
+    #[test]
+    fn a_plan_is_called_one() {
+        let plan = "\n# Greet them\n\n1. Write `hello.txt`\n";
+        let mut s = after(&[json!({"is": "ask", "tool": "ExitPlanMode", "input": {"plan": plan, "planFilePath": "/p.md"}})]);
+        let ask = &s.take(&json!({"is": "state", "status": "waiting", "waitingFor": "permission prompt"}), 1.0).unwrap()["ask"];
+        assert_eq!((&ask["tool"], &ask["text"]), (&json!("Plan"), &json!("Greet them")));
+        assert!(ask["input"].as_str().unwrap().contains("# Greet them\n\n1. Write") && !ask["input"].as_str().unwrap().contains("/p.md"));
+    }
+
     /// Claude Code says that it is idle first, and then what there was.
     #[test]
     fn a_reply_that_was_stopped_is_there_once() {
@@ -458,6 +480,9 @@ mod tests {
         let said = |uuid: &str, text: &str| json!({"role": "user", "uuid": uuid, "text": text, "toolUses": []});
         let past = after(&[json!({"is": "past", "rows": [said("1", task), said("2", paste), said("3", ran), said("4", out)]})]);
         assert_eq!(read(&past), told);
+        let (own, local) = ("<command-message>parrot</command-message>\n<command-name>/parrot</command-name>\n<command-args>hello you</command-args>",
+            "<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>");
+        assert_eq!(read(&after(&[json!({"is": "past", "rows": [said("1", own), said("2", local)]})])), ["you /parrot hello you", "you /compact"]);
     }
 
     #[test]
