@@ -413,6 +413,8 @@ mod tests {
         drop(client);
         theirs.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         theirs.read_to_end(&mut Vec::new()).unwrap();
+        // On Windows our reader only ends once the daemon hangs up too.
+        drop(theirs);
         assert_eq!(next().answer, Some((lost, Err("daemon exited".into()))));
     }
 
