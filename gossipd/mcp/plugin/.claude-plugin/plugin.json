@@ -1,7 +1,7 @@
 {
   "name": "gossip",
-  "version": "0.3.0",
-  "description": "Your Claude Code sessions in gossip, to read and to write to, and a session wakes when it has messages to read",
+  "version": "0.4.0",
+  "description": "Your Claude Code sessions in gossip, to read, write to and answer, and a session wakes when it has messages to read",
   "license": "MIT",
   "userConfig": {
     "account": {

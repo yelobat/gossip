@@ -7,6 +7,7 @@ mod inbox;
 mod listen;
 mod mcp;
 mod outbox;
+mod requests;
 mod rows;
 mod session;
 mod tools;
@@ -465,6 +466,11 @@ fn main() {
     }
     if cfg.command == Command::Session {
         return session::run(&cfg);
+    }
+    if cfg.command == Command::Hold {
+        // Our plugin has this run as long as a request waits for an answer.
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).ok();
+        return;
     }
     if std::env::var_os("GOSSIPD_IDLE_EXIT_MS").is_none() {
         // Still single-threaded here; inherited by the daemon we may spawn.

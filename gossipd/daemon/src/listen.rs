@@ -57,11 +57,12 @@ pub fn may_stop() -> bool {
     alone
 }
 
-fn make_handle(notifier: &Notifier, agent: &str) -> (ClientHandle, mpsc::UnboundedReceiver<Arc<Vec<u8>>>) {
+fn make_handle(notifier: &Notifier, agent: &str, conn: Option<crate::inside::Ports>) -> (ClientHandle, mpsc::UnboundedReceiver<Arc<Vec<u8>>>) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let (tx, rx) = mpsc::unbounded_channel();
     let handle = ClientHandle {
         agent: agent.into(),
+        conn,
         id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         tx,
         waiting: Default::default(),
@@ -72,7 +73,7 @@ fn make_handle(notifier: &Notifier, agent: &str) -> (ClientHandle, mpsc::Unbound
 }
 
 pub fn serve_stdio(requests: Requests, notifier: &Notifier) {
-    let (handle, mut rx) = make_handle(notifier, "");
+    let (handle, mut rx) = make_handle(notifier, "", None);
 
     let waiting = handle.waiting.clone();
     tokio::task::spawn_blocking(move || {
@@ -214,7 +215,7 @@ impl IdleExit {
             // point find no control file and wait for our lock instead.
             std::fs::remove_file(&me.control_file).ok();
             tracing::info!("last client gone, shutting down");
-            let (handle, _rx) = make_handle(&me.notifier, "");
+            let (handle, _rx) = make_handle(&me.notifier, "", None);
             let req = serde_json::json!({"jsonrpc": "2.0", "id": null, "method": "shutdown"});
             me.requests.send((req, handle)).await.ok();
         });
@@ -228,6 +229,8 @@ async fn serve_conn(
     token: Arc<String>,
     idle: IdleExit,
 ) {
+    let port = |a: std::io::Result<std::net::SocketAddr>| a.map_or(0, |a| a.port());
+    let conn = Some((port(stream.peer_addr()), port(stream.local_addr())));
     let (mut read, mut write) = stream.into_split();
     let mut decoder = FrameDecoder::new();
     let Some(agent) = authenticate(&mut read, &mut decoder, &token).await else { return };
@@ -237,7 +240,7 @@ async fn serve_conn(
         idle.joined();
     }
 
-    let (handle, mut rx) = make_handle(&notifier, &agent);
+    let (handle, mut rx) = make_handle(&notifier, &agent, conn);
     let (waiting, cut) = (handle.waiting.clone(), handle.cut.clone());
     tokio::spawn(async move {
         let pass = async {

@@ -40,11 +40,11 @@ test('what happens goes to the helper as it happened', ACCOUNT, async ($, on) =>
 
   sent = ''
   // The emoji is two letters, and the cut is between them.
-  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'x'.repeat(19_999) + '😀'.repeat(9) } })
+  void $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'x'.repeat(19_999) + '😀'.repeat(9) } })
   await $.command.run({ command: 'rename', args: 'engine', origin: { kind: 'plugin', name: 'x' }, presentation: { isFullscreen: false, columns: 80 } })
   await clock.advance(10)
   const [ask, prompt, name] = told()
-  expect(ask).toMatchObject({ is: 'ask', tool: 'Bash' })
+  expect(ask).toMatchObject({ is: 'ask', n: 1, whole: false, tool: 'Bash' })
   expect(ask.input.command).toBe('x'.repeat(19_999) + '…')
   expect(prompt).toMatchObject({ is: 'prompt', text: '/rename engine', from: 'plugin' })
   expect(name).toEqual({ is: 'session', name: 'engine' })
@@ -140,13 +140,23 @@ function helper(on: any) {
     told.push(...e.text.split('\n').filter(Boolean).map(line => JSON.parse(line)))
     return { value: undefined }
   })
-  on('process.read', async () => {
+  const ends = new Map<unknown, () => void>()
+  let first: unknown
+  on('process.read', async (_: unknown, e: { token: unknown }) => {
+    first ??= e.token
+    // What holds a request says nothing until it is over.
+    if (e.token !== first) return new Promise<any>(done => ends.set(e.token, () => done({ value: { exit: { code: 0 } } })))
     while (!pieces.length) await new Promise<void>(done => (more = done))
     return { value: { stream: 'stdout', text: pieces.shift()! } }
   })
+  on('process.close', (_: unknown, e: { token: unknown }) => {
+    ends.get(e.token)?.()
+    ends.delete(e.token)
+    return { value: undefined }
+  })
   on('session.messages', () => ({ value: [] }))
   on('session.start', () => ({ cwd: '/x' }))
-  return { told, say: (piece: string) => (pieces.push(piece), more()) }
+  return { told, held: ends, say: (piece: string) => (pieces.push(piece), more()) }
 }
 
 test('what was written in gossip goes in as if it was typed', async ($, on) => {
@@ -292,4 +302,96 @@ test('a turn that is stopped takes its commands with it, and Claude is told', as
   await clock.advance(10)
   expect(done).toHaveLength(4)
   expect(told.at(-1)).toEqual({ is: 'stopped', why: 'no turn is running' })
+})
+
+const RULE = { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'make *' }], behavior: 'allow', destination: 'localSettings' } as const
+const MAKE = { tool_name: 'Bash', tool_input: { command: 'make test' }, permission_suggestions: [RULE] }
+
+test('what Claude wants to do is answered from gossip', async ($, on) => {
+  const clock = mock.clock(on)
+  const { told, say, held } = helper(on)
+  on('classic.PermissionRequest', () => ({}))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start(START)
+  await clock.advance(10)
+  const ask = async (what: object) => {
+    told.length = 0
+    const answered = $.classic.PermissionRequest(what as never)
+    await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+    // However long they think about it.
+    await clock.advance(3_600_000)
+    return [told.find(e => e.is === 'ask'), answered] as const
+  }
+  const [make, made] = await ask(MAKE)
+  expect(make).toEqual({ is: 'ask', n: 1, whole: true, tool: 'Bash', input: { command: 'make test' }, always: [RULE] })
+  expect(held.size).toBe(1)
+  say('{"do":"answer","n":1,"allow":true}\n')
+  expect(await made).toEqual({ decision: { behavior: 'allow' } })
+  await clock.advance(10)
+  expect(told.at(-1)).toEqual({ is: 'asked', n: 1, here: true })
+  expect(held.size).toBe(0)
+
+  const [, always] = await ask(MAKE)
+  say('{"do":"answer","n":2,"allow":true,"always":"session"}\n')
+  expect(await always).toEqual({ decision: { behavior: 'allow', updatedPermissions: [{ ...RULE, destination: 'session' }] } })
+  const [, saved] = await ask(MAKE)
+  say('{"do":"answer","n":3,"allow":true,"always":"saved"}\n')
+  expect(await saved).toEqual({ decision: { behavior: 'allow', updatedPermissions: [RULE] } })
+  const [, refused] = await ask(MAKE)
+  // To something that is over, and then to this.
+  say('{"do":"answer","n":3,"allow":true}\n{"do":"answer","n":4,"allow":false}\n')
+  expect(await refused).toEqual({ decision: { behavior: 'deny', interrupt: true } })
+
+  // These want to have back what was asked, whole.
+  const input = { plan: 'x'.repeat(30_000), planFilePath: '/p' }
+  const [plan, planned] = await ask({ tool_name: 'ExitPlanMode', tool_input: input })
+  expect(plan).toMatchObject({ n: 5, whole: false, always: [] })
+  say('{"do":"answer","n":5,"allow":true}\n')
+  expect(await planned).toEqual({ decision: { behavior: 'allow', updatedInput: input } })
+  const questions = ['Which?', 'How many?'].map(question => ({ question, header: 'x', multiSelect: false, options: [] }))
+  const [, chosen] = await ask({ tool_name: 'AskUserQuestion', tool_input: { questions } })
+  say('{"do":"answer","n":6,"allow":true,"answers":["This, that","None"]}\n')
+  expect(await chosen).toEqual({ decision: { behavior: 'allow', updatedInput: { questions, answers: { 'Which?': 'This, that', 'How many?': 'None' } } } })
+})
+
+test('a request that is settled elsewhere is over here', async ($, on) => {
+  const clock = mock.clock(on)
+  const { told, held } = helper(on)
+  on('classic.PermissionRequest', (_, e) => (e.tool_name === 'Read' ? { decision: { behavior: 'allow' } } : {}))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('tool.run', () => ({ result: {}, text: '' }) as never)
+  await $.session.start(START)
+  await clock.advance(10)
+  const over = () => told.filter(e => e.is === 'asked').map(e => e.n)
+  const all = ['a', 'b', 'c'].map(command => $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command }, agent_id: command } as never))
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(5000)
+  expect([held.size, over()]).toEqual([3, []])
+  // Allowed in the terminal: that one runs, and the others still wait.
+  await $.tool.run({ tool: 'Bash', command: 'b', agentId: 'b', tool_use_id: 't' } as never)
+  expect(await all[1]).toEqual({})
+  await clock.advance(10)
+  expect([held.size, over()]).toEqual([2, [2]])
+  await $.session.state({ status: 'busy' })
+  expect(await Promise.all(all)).toEqual([{}, {}, {}])
+  await clock.advance(10)
+  expect([held.size, over()]).toEqual([0, [2, 1, 3]])
+  // A hook of theirs decides, as without us.
+  expect(await $.classic.PermissionRequest({ tool_name: 'Read', tool_input: {} })).toEqual({ decision: { behavior: 'allow' } })
+  // Nobody is asked after all, as with an agent in the background.
+  const nobody = $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'd' } })
+  await clock.advance(5000)
+  expect(await nobody).toEqual({})
+})
+
+test('where nobody can be asked, nothing waits for gossip', async ($, on) => {
+  const clock = mock.clock(on)
+  const { told, held } = helper(on)
+  on('classic.PermissionRequest', () => ({}))
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  await clock.advance(10)
+  expect(await $.classic.PermissionRequest(MAKE)).toEqual({})
+  await clock.advance(10)
+  expect(held.size).toBe(0)
+  expect(told.at(-1)).toEqual({ is: 'ask', whole: true, tool: 'Bash', input: { command: 'make test' }, always: [RULE] })
 })

@@ -3054,6 +3054,129 @@ fn the_owner_writes_to_a_session() {
 }
 
 /// The helper of a session may be gone before it has read what was passed on.
+/// Claude's questions, and what it may not do by itself, are answered by the
+/// owner: what they saw, once, and only if they want that here.
+#[test]
+fn the_owner_answers_a_session() {
+    let dir = std::env::temp_dir().join(format!("gossipd-it-answer-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut app = Daemon::spawn(&dir, 0);
+    let mut other = Daemon::attach(&dir);
+    let mut one = Daemon::claude(&dir, "s-1");
+    one.request("session/update", json!({"fresh": true, "name": "engine", "state": "working", "takes": true}));
+    let asks = |one: &mut Daemon, ask: Value| one.request("session/update", json!({"state": "asks", "ask": ask}));
+    let answer = |ask: u64, allow: bool| json!({"id": "s-1", "ask": ask, "allow": allow});
+    let why = |app: &mut Daemon, params: Value| app.request_err("session/answer", params)["message"].as_str().unwrap().to_string();
+    let passed = |one: &mut Daemon| one.wait_notification(Duration::from_secs(5), |m, _| m == "session/answer");
+    let run = |id: u64| json!({"id": id, "kind": "allow", "tool": "Bash", "text": "x", "input": "x", "always": ["Bash(x)"]});
+
+    assert!(why(&mut app, answer(1, false)).contains("asks nothing"));
+    asks(&mut one, run(1));
+    // Off until the owner wants it. Refusing is always possible.
+    assert_eq!(app.request("session/approving", json!({})), json!({"on": false}));
+    assert!(why(&mut app, answer(1, true)).contains("switched off"));
+    app.request("session/answer", answer(1, false));
+    assert_eq!(passed(&mut one), json!({"ask": 1, "allow": false}));
+    assert_eq!(app.request("session/approving", json!({"on": true})), json!({"on": true}));
+    assert_eq!(other.wait_notification(Duration::from_secs(5), |m, _| m == "session/approving"), json!({"on": true}));
+    assert_eq!(other.request("session/approving", json!({})), json!({"on": true}));
+
+    // Once, and what they saw.
+    assert!(why(&mut app, answer(1, true)).contains("answered already"));
+    asks(&mut one, run(2));
+    assert!(why(&mut app, answer(1, true)).contains("something else"));
+    assert!(why(&mut app, json!({"id": "s-1", "allow": true})).contains("something else"));
+    for params in [json!({"id": "s-1", "ask": 2}), json!({"id": "s-1", "ask": 2, "allow": "no"})] {
+        assert!(why(&mut app, params).contains("allow"));
+    }
+    app.request("session/answer", answer(2, true));
+    assert_eq!(passed(&mut one), json!({"ask": 2, "allow": true}));
+    // For good only if that can be.
+    asks(&mut one, run(3));
+    let always = |ask: u64, how: &str| json!({"id": "s-1", "ask": ask, "allow": true, "always": how});
+    for how in ["saved", "ever"] {
+        assert!(why(&mut app, always(3, how)).contains("always"), "{how}");
+    }
+    app.request("session/answer", always(3, "session"));
+    assert_eq!(passed(&mut one), json!({"ask": 3, "allow": true, "always": "session"}));
+    asks(&mut one, json!({"id": 4, "kind": "plan", "tool": "Plan", "text": "x", "input": "x"}));
+    assert!(why(&mut app, always(4, "session")).contains("always"));
+    app.request("session/answer", answer(4, true));
+    passed(&mut one);
+    // Only its terminal can answer this one.
+    asks(&mut one, json!({"tool": "Bash", "text": "x", "input": "x"}));
+    assert!(why(&mut app, answer(4, true)).contains("terminal"));
+    assert!(why(&mut app, json!({"id": "s-1", "allow": true, "ask": null})).contains("terminal"));
+
+    // Questions need no switch, but an answer to each.
+    app.request("session/approving", json!({"on": false}));
+    let two = json!({"id": 5, "kind": "question", "tool": "Question", "text": "x", "input": "x", "questions": [{"question": "a", "options": []}, {"question": "b", "options": []}]});
+    asks(&mut one, two);
+    let say = |answers: Value| json!({"id": "s-1", "ask": 5, "allow": true, "answers": answers});
+    for answers in [Value::Null, json!([]), json!(["a"]), json!(["a", " "]), json!(["a", 1]), json!(["a", "b", "c"]), json!(["a", "x".repeat(200_001)])] {
+        assert!(why(&mut app, say(answers)).contains("answer"));
+    }
+    app.request("session/answer", say(json!(["a, c", "own words"])));
+    assert_eq!(passed(&mut one), json!({"ask": 5, "allow": true, "answers": ["a, c", "own words"]}));
+
+    // No, and what to do instead: both, or neither if it is over.
+    asks(&mut one, run(6));
+    let instead = |ask: u64, text: &str| json!({"id": "s-1", "ask": ask, "allow": false, "text": text});
+    assert!(why(&mut app, instead(5, "Use make")).contains("something else"));
+    assert!(why(&mut app, instead(6, &"x".repeat(200_001))).contains("too long"));
+    app.request("session/answer", instead(6, "Use make \n"));
+    assert_eq!(passed(&mut one), json!({"ask": 6, "allow": false}));
+    let sent = one.wait_notification(Duration::from_secs(5), |m, _| m == "session/send");
+    assert_eq!(sent["text"], "Use make");
+    drop(one);
+    let lost = app.wait_notification(Duration::from_secs(5), |m, _| m == "session/lost");
+    assert_eq!(lost["text"], "Use make");
+    let mut one = Daemon::claude(&dir, "s-1");
+
+    // Not for agents, nor for the sessions themselves.
+    let mut agent = Daemon::agent(&dir, "claude", json!({}));
+    for c in [&mut agent, &mut one] {
+        for method in ["session/answer", "session/approving"] {
+            assert_eq!(c.request_err(method, json!({"id": "s-1", "on": true}))["code"], -32001);
+        }
+    }
+    app.shutdown();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// What a session starts is not the owner, whatever it logs in as.
+#[test]
+#[cfg(target_os = "linux")]
+fn what_a_session_starts_does_not_speak_for_the_owner() {
+    let dir = std::env::temp_dir().join(format!("gossipd-it-inside-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut app = Daemon::spawn(&dir, 0);
+    let mut attached = Daemon::attach(&dir);
+    let mut one = Daemon::claude(&dir, "s-1");
+    let orders = [
+        ("session/send", json!({"id": "s-1", "text": "x"})),
+        ("session/stop", json!({"id": "s-1"})),
+        ("session/approving", json!({"on": true})),
+        ("session/answer", json!({"id": "s-1", "ask": 1, "allow": false})),
+    ];
+    let ask = json!({"id": 1, "kind": "allow", "tool": "Bash", "text": "x", "input": "x"});
+    // As if this test ran in it.
+    one.request("session/update", json!({"fresh": true, "name": "engine", "state": "asks", "takes": true, "ask": ask, "claude": std::process::id()}));
+    for c in [&mut app, &mut attached] {
+        for (method, params) in &orders {
+            let e = c.request_err(method, params.clone());
+            assert!(e["message"].as_str().unwrap().contains("started by engine"), "{method}: {e}");
+        }
+        assert_eq!(c.request("session/approving", json!({})), json!({"on": false}));
+    }
+    one.request("session/update", json!({"claude": 0}));
+    for c in [&mut app, &mut attached] {
+        c.request("session/send", json!({"id": "s-1", "text": "x"}));
+    }
+    app.shutdown();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Whoever wrote it, and nobody else, has it back then.
 #[test]
 fn what_a_session_never_got_goes_back_to_who_wrote_it() {

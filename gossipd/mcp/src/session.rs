@@ -82,6 +82,7 @@ pub fn run(cfg: &Config) {
     let ends = to.clone();
     std::thread::spawn(move || listen(to));
     let mut session = Session::default();
+    session.first = (now() * 1000.0) as u64;
     let folder = env("CLAUDE_PROJECT_DIR").unwrap_or_else(|| std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
     session.about.insert("folder".into(), json!(folder));
     session.about.insert("state".into(), json!("idle"));
@@ -107,7 +108,7 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
                 links += 1;
                 let (ends, n) = (ends.clone(), links);
                 std::thread::spawn(move || {
-                    notes.iter().filter(|n| matches!(&n.method[..], "session/send" | "session/stop")).for_each(|n| drop(ends.send(Heard::Order(n))));
+                    notes.iter().filter(|n| matches!(&n.method[..], "session/send" | "session/stop" | "session/answer")).for_each(|n| drop(ends.send(Heard::Order(n))));
                     ends.send(Heard::Lost(n)).ok();
                 });
                 link = Some(client).filter(|l| l.request_timeout("session/update", session.whole(), PATIENCE).is_ok());
@@ -130,6 +131,7 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
                 Ok(Heard::Order(n)) => {
                     let (order, new) = match &n.method[..] {
                         "session/stop" => (Some(json!({"do": "stop"})), Value::Null),
+                        "session/answer" => (session.answer(&n.params), Value::Null),
                         _ => session.order(n.params["text"].as_str().unwrap_or("")),
                     };
                     if let Some(order) = order {

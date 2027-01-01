@@ -12,6 +12,8 @@ pub enum Command {
     Listen,
     /// Tell gossip what goes on in a session of Claude Code.
     Session,
+    /// Do nothing until told that it is over.
+    Hold,
     PrintTicket,
     /// Grant or extend trust for a contact (name or id), for `secs`.
     Trust { contact: String, secs: f64 },
@@ -138,6 +140,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         ([], None, false) => Command::Serve,
         ([l], None, false) if l == "listen" => Command::Listen,
         ([s], None, false) if s == "session" => Command::Session,
+        ([s], None, false) if s == "hold" => Command::Hold,
         ([t], None, true) if t == "trust" => Command::TrustList,
         ([t, c], Some(secs), false) if t == "trust" => Command::Trust { contact: c.clone(), secs },
         ([t, _], None, false) if t == "trust" => {

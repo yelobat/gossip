@@ -30,6 +30,38 @@ const STOPPED = '[The user interrupted you here. The command you were waiting fo
 let commanded: Promise<unknown> = Promise.resolve()
 let prompted: Promise<unknown> = Promise.resolve()
 
+// What Claude may not do without asking, as long as it can be answered from gossip
+// too. Whoever answers first, counts.
+interface Answer {
+  allow: boolean
+  always?: 'session' | 'saved'
+  answers?: string[]
+}
+interface Request {
+  agent: string | undefined
+  tool: string
+  input: Record<string, unknown>
+  done: (answer?: Answer) => void
+}
+const requests = new Map<number, Request>()
+let asked = 0
+// Whether somebody is at its terminal, and whether it waits for them.
+let person = false
+let waits = false
+
+// Questions and plans are only answered if all that was asked is given back with it.
+function decision(e: { tool_name: string; tool_input: unknown; permission_suggestions?: readonly object[] }, { allow, always, answers }: Answer) {
+  if (!allow) return { behavior: 'deny', interrupt: true } as const
+  const input = e.tool_input as Record<string, unknown> & { questions?: { question: string }[] }
+  const said = answers && { answers: Object.fromEntries((input.questions ?? []).map((q, i) => [q.question, answers[i] ?? ''])) }
+  const rules = always && (e.permission_suggestions ?? []).map(rule => (always === 'session' ? { ...rule, destination: 'session' } : rule))
+  return {
+    behavior: 'allow',
+    ...((said || e.tool_name === 'ExitPlanMode') && { updatedInput: { ...input, ...said } }),
+    ...(rules && { updatedPermissions: rules as never }),
+  } as const
+}
+
 // Nobody waits for this: a session goes on whatever becomes of its helper.
 function tell($: EngineInterface, event: object) {
   if (helper === null) return
@@ -98,9 +130,11 @@ async function stop($: EngineInterface) {
 // What the helper says: the person wrote something in gossip, or stops it. Our
 // own hooks don't hear of it, so it is said here that it went in.
 async function obey($: EngineInterface, line: string) {
-  const { do: what, n, text, command, args } = JSON.parse(line)
+  const { do: what, n, text, command, args, allow, always, answers } = JSON.parse(line)
   try {
     if (what === 'stop') return await stop($)
+    // If it is over, that was said.
+    if (what === 'answer') return requests.get(n)?.done({ allow, always, answers })
     if (what === 'run') {
       const run = Promise.all([commanded, prompted]).then(() => $.command.run({ command, args }))
       commanded = run.catch(() => {})
@@ -141,6 +175,7 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
+    person = e.isInteractive
     void start($, account)
       .catch(() => {})
       .finally(() => {
@@ -186,6 +221,8 @@ export const register: Register = (on, options) => {
   })
 
   on('session.state', ($, e, next) => {
+    waits = e.status === 'waiting'
+    if (!waits) for (const request of requests.values()) request.done()
     write($)
     tell($, { is: 'state', ...e })
     return next(e)
@@ -232,8 +269,47 @@ export const register: Register = (on, options) => {
     return step.result
   })
 
-  on('classic.PermissionRequest', ($, e, next) => {
-    tell($, { is: 'ask', tool: e.tool_name, input: e.tool_input })
+  // Allowed in the terminal, while others still wait.
+  on('tool.run', ($, e, next) => {
+    const same = (r: Request) => r.agent === e.agentId && r.tool === e.tool && Object.entries(r.input).every(([k, v]) => JSON.stringify((e as Record<string, unknown>)[k]) === JSON.stringify(v))
+    if (requests.size) [...requests.values()].find(same)?.done()
     return next(e)
+  })
+
+  on('classic.PermissionRequest', async ($, e, next) => {
+    // Other hooks of theirs decide as they would without us.
+    const below = next(e)
+    const input = (e.tool_input ?? {}) as Record<string, unknown>
+    const always = e.permission_suggestions ?? []
+    const ask = { is: 'ask', whole: JSON.stringify([input, always]).length <= MOST, tool: e.tool_name, input, always }
+    // `claude -p` would wait for ever.
+    if (!person || !helper) {
+      tell($, ask)
+      return below
+    }
+    const n = ++asked
+    const answer = new Promise<Answer | undefined>(done => requests.set(n, { agent: e.agent_id, tool: e.tool_name, input, done }))
+    const over = () => requests.get(n)?.done()
+    tell($, { ...ask, n })
+    next.signal.addEventListener('abort', over)
+    // Nobody is asked after all, as with some agents in the background.
+    $.clock.after(3000, () => {
+      if (!waits) over()
+    })
+    let said: Answer | undefined
+    try {
+      // Claude Code lets a hook take its time only while something runs for it.
+      const { token } = await $.process.open({ argv: ['gossip-mcp', 'hold'] })
+      const ended = $.process.read({ token }).then(() => undefined, () => undefined)
+      said = await Promise.race([answer, ended, below.then(r => (r.decision ? undefined : answer))])
+      $.process.close({ token }).catch(() => {})
+      if (said) return { decision: decision(e, said) }
+    } catch {
+      // Without gossip-mcp there is only the terminal.
+    } finally {
+      requests.delete(n)
+      tell($, { is: 'asked', n, here: said?.allow === true })
+    }
+    return below
   })
 }

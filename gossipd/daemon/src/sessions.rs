@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::agents::address;
 use crate::state::Shared;
+use crate::{inside, ClientHandle};
 
 /// What such a helper logs in as, before the id of its session. No agent can
 /// be called that.
@@ -19,6 +20,8 @@ const MOST_WRITING: usize = 200_000;
 const MOST_CHARS: usize = 200;
 /// The longest text that somebody can write to one.
 const MOST_SENT: usize = 200_000;
+/// Whether the person may allow here what Claude asks to do.
+const APPROVING: &str = "approving";
 
 /// Which session logs in with this name, if one does.
 pub fn id_of(login: &str) -> Option<&str> {
@@ -42,7 +45,10 @@ struct Session {
     /// The process of Claude Code it runs in.
     claude: Option<u64>,
     state: String,
+    /// What it asks the person; with an `id` if they can answer it here. And the
+    /// one that they answered last.
     ask: Value,
+    answered: Option<u64>,
     /// When it was begun or resumed, and when something was said last.
     since: f64,
     ts: f64,
@@ -68,6 +74,10 @@ pub struct Sessions {
     /// Who reads along, by client, and in which ones.
     watchers: HashSet<(u64, String)>,
     sent: u64,
+}
+
+fn empty(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || c.is_control())
 }
 
 fn first_line(s: &str) -> String {
@@ -132,6 +142,48 @@ impl Session {
         if let Some(more) = said["write"].as_str().filter(|_| self.writing.len() < MOST_WRITING) {
             self.writing += more;
         }
+    }
+
+    /// The order with what the person said to what it asks. They saw the one that
+    /// `said` names, and nothing else is answered by it.
+    fn answer(&mut self, said: &Value, may_allow: bool) -> Result<Value, String> {
+        let (name, ask) = (&self.name, &self.ask);
+        if !ask.is_object() {
+            return Err(format!("{name} asks nothing any more"));
+        }
+        let Some(id) = ask["id"].as_u64() else { return Err(format!("only the terminal that {name} runs in can answer this")) };
+        if said["ask"] != id {
+            return Err(format!("{name} asks something else now"));
+        }
+        if self.answered == Some(id) {
+            return Err("that was answered already".into());
+        }
+        let Some(allow) = said["allow"].as_bool() else { return Err("say whether to allow it".into()) };
+        let mut order = json!({"ask": id, "allow": allow});
+        if allow && ask["kind"] == "question" {
+            let (answers, questions) = (said["answers"].as_array(), ask["questions"].as_array().map_or(0, Vec::len));
+            let good = |a: &Value| a.as_str().is_some_and(|a| !empty(a) && a.chars().count() <= MOST_SENT);
+            let answers = answers.filter(|a| a.len() == questions && a.iter().all(good)).ok_or("that is no answer to each of its questions")?;
+            order["answers"] = json!(answers);
+        } else if allow {
+            if !may_allow {
+                return Err("allowing things from gossip is switched off".into());
+            }
+            let can = match said["always"].as_str() {
+                None => said["always"].is_null(),
+                Some("session") => ask["always"].is_array(),
+                Some("saved") => ask["always"].is_array() && ask["saved"].is_string(),
+                _ => false,
+            };
+            if !can {
+                return Err("that can't always be allowed from here".into());
+            }
+            if !said["always"].is_null() {
+                order["always"] = said["always"].clone();
+            }
+        }
+        self.answered = Some(id);
+        Ok(order)
     }
 
     /// What it does, or said last.
@@ -245,28 +297,57 @@ pub fn watch(shared: &Shared, client: u64, params: &Value) -> Result<Value, Stri
     Ok(seen)
 }
 
-/// The person writes to a session, or stops what it does: its helper passes
-/// that on. What came of it is in what the helper tells then.
-pub fn order(shared: &Shared, client: u64, method: &str, params: &Value) -> Result<Value, String> {
+/// Whoever `app` is: what a session started doesn't speak for the person.
+fn by_the_person(sessions: &Sessions, app: &ClientHandle) -> Result<(), String> {
+    if sessions.all.is_empty() {
+        return Ok(());
+    }
+    let known: Vec<_> = sessions.all.iter().map(|(_, s)| (s.id.clone(), s.claude)).collect();
+    match inside::started_by(app.conn(), &known)? {
+        Some(at) => Err(format!("this was started by {}, and only you can do that: use gossip in a terminal of your own, or Emacs", sessions.all[at].1.name)),
+        None => Ok(()),
+    }
+}
+
+/// Whether the person may allow things here, after they said so if they did.
+pub fn approving(shared: &Shared, app: &ClientHandle, params: &Value) -> Result<Value, String> {
+    let Some(on) = params["on"].as_bool() else {
+        return Ok(json!({"on": shared.store.lock().unwrap().meta_get(APPROVING).is_some_and(|v| v == "yes")}));
+    };
+    by_the_person(&shared.sessions.lock().unwrap(), app)?;
+    shared.store.lock().unwrap().meta_set(APPROVING, if on { "yes" } else { "no" });
+    shared.notifier.notify("session/approving", json!({"on": on}));
+    Ok(json!({"on": on}))
+}
+
+/// The person writes to a session, stops what it does or answers what it asks:
+/// its helper passes that on. What came of it is in what the helper tells then.
+pub fn order(shared: &Shared, app: &ClientHandle, method: &str, params: &Value) -> Result<Value, String> {
+    let may_allow = method == "session/answer" && approving(shared, app, &json!({}))?["on"] == true;
     let mut sessions = shared.sessions.lock().unwrap();
+    by_the_person(&sessions, app)?;
     let n = sessions.sent + 1;
     let (helper, s) = sessions.all.iter_mut().find(|(_, s)| params["id"] == s.id).ok_or("that session is gone")?;
     if !s.takes {
         return Err(format!("{} runs with an older version of gossip. Start it again to write to it here", s.name));
     }
     let text = params["text"].as_str().unwrap_or("").trim_end();
-    let order = match method {
+    if text.chars().count() > MOST_SENT {
+        return Err(format!("that is too long: {MOST_SENT} letters at most"));
+    }
+    match method {
         "session/stop" if s.state == "idle" => return Err(format!("{} does nothing now", s.name)),
-        "session/stop" => json!({}),
-        _ if text.chars().all(|c| c.is_whitespace() || c.is_control()) => return Err("there is nothing in it".into()),
-        _ if text.chars().count() > MOST_SENT => return Err(format!("that is too long: {MOST_SENT} letters at most")),
-        _ => {
-            s.on_its_way.push((n, client, text.to_string()));
-            json!({"n": n, "text": text})
-        }
-    };
-    shared.notifier.notify_client(*helper, method, order);
-    sessions.sent = n;
+        "session/stop" => shared.notifier.notify_client(*helper, method, json!({})),
+        "session/send" if empty(text) => return Err("there is nothing in it".into()),
+        "session/send" => {}
+        _ => shared.notifier.notify_client(*helper, method, s.answer(params, may_allow)?),
+    }
+    // Also with a no: what to do instead.
+    if method == "session/send" || method == "session/answer" && params["allow"] == false && !empty(text) {
+        s.on_its_way.push((n, app.id(), text.to_string()));
+        shared.notifier.notify_client(*helper, "session/send", json!({"n": n, "text": text}));
+        sessions.sent = n;
+    }
     Ok(json!({"ok": true}))
 }
 
@@ -313,7 +394,7 @@ mod tests {
 
     #[test]
     fn a_helper_may_only_tell() {
-        for method in ["session/list", "session/watch", "session/send", "session/stop", "msg/send", "agent/update", "init", "shutdown", "made/up"] {
+        for method in ["session/list", "session/watch", "session/send", "session/stop", "session/answer", "session/approving", "msg/send", "agent/update", "init", "shutdown", "made/up"] {
             assert!(!may(method), "{method}");
         }
     }
