@@ -37,8 +37,9 @@ pub struct Ask {
 #[derive(Default)]
 pub struct Seen {
     pub rows: Vec<Did>,
-    /// The reply as far as it is written.
+    /// The reply as far as it is written, and as it was drawn last.
     pub writing: String,
+    pub laid: RefCell<Option<ui::Laid>>,
 }
 
 /// Something somebody said or did.
@@ -98,6 +99,7 @@ impl Seen {
                 None => self.rows.push(did),
             }
         }
+        self.laid = RefCell::default();
         for more in [&v["writing"], &v["write"]] {
             self.writing += more.as_str().unwrap_or("");
         }

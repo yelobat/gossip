@@ -1,5 +1,6 @@
 //! Draws what the app knows. Reads the state, changes nothing.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
@@ -256,27 +257,31 @@ impl Block {
     }
 }
 
-/// What a `Did` looked like last.
+/// What something long looked like last.
 pub struct Laid {
     theme: Theme,
     width: u16,
     rows: Rc<[Row]>,
 }
 
-/// The rows of `did` itself, which change only with the window.
-fn laid(did: &Did, theme: Theme, width: u16) -> Rc<[Row]> {
-    let mut laid = did.laid.borrow_mut();
-    // Who counts them has no theme, and doesn't care.
-    if let Some(l) = laid.as_ref().filter(|l| l.width == width && (l.theme == theme || theme == Theme::Mono)) {
+/// What was kept, unless the window is another now: then what `make` makes.
+fn laid(kept: &RefCell<Option<Laid>>, theme: Theme, width: u16, make: impl FnOnce() -> Rc<[Row]>) -> Rc<[Row]> {
+    let mut kept = kept.borrow_mut();
+    if let Some(l) = kept.as_ref().filter(|l| l.width == width && l.theme == theme) {
         return l.rows.clone();
     }
-    let rows: Rc<[Row]> = match &did.who[..] {
+    let rows = make();
+    *kept = Some(Laid { theme, width, rows: rows.clone() });
+    rows
+}
+
+/// The rows of `did` itself.
+fn body(did: &Did, theme: Theme, width: u16) -> Rc<[Row]> {
+    laid(&did.laid, theme, width, || match &did.who[..] {
         "tool" => quote(&did.input, width, theme.text()).into_iter().chain(quote(&did.result, width, theme.dim())).collect(),
         "you" => para(&did.text, width, theme.text()).collect(),
         _ => formatted(&did.text, theme, width),
-    };
-    *laid = Some(Laid { theme, width, rows: rows.clone() });
-    rows
+    })
 }
 
 fn formatted(text: &str, theme: Theme, width: u16) -> Rc<[Row]> {
@@ -308,7 +313,7 @@ fn blocks(app: &App, s: &Session, theme: Theme, width: u16, need: usize) -> Vec<
     if !seen.writing.is_empty() {
         let goes_on = seen.rows.last().is_some_and(|r| by(r) == "claude");
         let name = if goes_on { Vec::new() } else { head("claude", app.clock) };
-        blocks.push(Block { at: Spot::Writing, name, lines: Vec::new(), body: formatted(&seen.writing, theme, width) });
+        blocks.push(Block { at: Spot::Writing, name, lines: Vec::new(), body: laid(&seen.laid, theme, width, || formatted(&seen.writing, theme, width)) });
     }
     let (mut end, mut rows) = (seen.rows.len(), blocks.iter().map(Block::len).sum::<usize>());
     while end > 0 && rows < need {
@@ -326,7 +331,7 @@ fn blocks(app: &App, s: &Session, theme: Theme, width: u16, need: usize) -> Vec<
                 let mut all: Vec<Block> = group.iter().take(if whole { group.len() } else { 0 }).map(|r| {
                     let style = if r.failed { theme.warn() } else { theme.text() };
                     let line = row([("  ", theme.text()), (&text::clip(&r.line(), wide.saturating_sub(2)), style)]);
-                    Block { at: at(r), name: Vec::new(), lines: if group.len() > 1 { vec![line] } else { Vec::new() }, body: laid(r, theme, width) }
+                    Block { at: at(r), name: Vec::new(), lines: if group.len() > 1 { vec![line] } else { Vec::new() }, body: body(r, theme, width) }
                 }).collect();
                 if all.is_empty() {
                     all.push(only(at(first), Vec::new()));
@@ -340,7 +345,7 @@ fn blocks(app: &App, s: &Session, theme: Theme, width: u16, need: usize) -> Vec<
                 let said = time + &text::line(&first.text);
                 blocks.push(only(at(first), vec![blank(), rule(&text::clip(&said, wide.saturating_sub(6)), width, theme.line(), theme.dim())]));
             }
-            _ => blocks.push(Block { at: at(first), name, lines: Vec::new(), body: laid(first, theme, width) }),
+            _ => blocks.push(Block { at: at(first), name, lines: Vec::new(), body: body(first, theme, width) }),
         }
         rows += blocks[before..].iter().map(Block::len).sum::<usize>();
         end = from;
@@ -357,7 +362,7 @@ pub type Place = (Spot, isize);
 
 fn all_blocks(app: &App) -> Option<(Vec<Block>, usize, usize)> {
     let talk = talk_area(app);
-    let blocks = blocks(app, app.reading()?, Theme::Mono, talk.width, usize::MAX);
+    let blocks = blocks(app, app.reading()?, app.theme, talk.width, usize::MAX);
     let rows: usize = blocks.iter().map(Block::len).sum();
     Some((blocks, rows, rows.saturating_sub(talk.height as usize)))
 }
@@ -483,6 +488,7 @@ fn rule(label: &str, width: u16, line: Style, style: Style) -> Row {
 
 /// Draw everything; returns where the cursor belongs.
 pub fn draw(app: &mut App, theme: Theme, buf: &mut Buffer) -> Option<(u16, u16)> {
+    app.theme = theme;
     let mut pen = Pen { buf, theme };
     let (w, h) = app.size;
     if w == 0 || h == 0 {

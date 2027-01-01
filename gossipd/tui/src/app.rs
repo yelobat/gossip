@@ -8,6 +8,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::edit::Edit;
 use crate::plain::{parse_command, pick_contact, Command};
+use crate::theme::Theme;
 use crate::{paths, rich, text, ui};
 
 mod files;
@@ -395,6 +396,8 @@ pub struct App {
     packs: u64,
     pub clock: f64,
     pub size: (u16, u16),
+    /// What it was drawn in last.
+    pub theme: Theme,
     pub me: String,
     /// What the person is called.
     pub name: String,
@@ -464,6 +467,7 @@ impl App {
             packs: 0,
             clock: 0.0,
             size: (80, 24),
+            theme: Theme::Mono,
             me,
             name: "You".into(),
             linked: false,
