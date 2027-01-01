@@ -378,4 +378,15 @@
         (should (= sorts 1)))
       (should (equal (seq-take (mapcar (lambda (s) (plist-get s :name)) gossip-sessions--all) 3) '("session 0" "session 1" "session 10"))))))
 
+;; Found with a real session, when nothing else complained.
+(ert-deftest ss-nobody-says-it-is-unknown ()
+  (ss-with 80
+    (let (said)
+      (cl-letf (((symbol-function 'message) (lambda (f &rest args) (when f (push (apply #'format f args) said)) nil)))
+        (gossip--dispatch-notification nil 'session/changed '(:id "s-1" :name "physics" :folder "/x" :state "working" :last "" :ts 5.0))
+        (gossip--dispatch-notification nil 'session/rows '(:id "s-1" :write " live"))
+        (ss-draw) (ss-sees "live")
+        (gossip--dispatch-notification nil 'session/gone '(:id "s-1")))
+      (should-not said))))
+
 (provide 'session-test)

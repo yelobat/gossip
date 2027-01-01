@@ -437,7 +437,8 @@ that uses gossip; one that runs has to be started again."
      (run-hook-with-args 'gossip-queue-functions params)
      (gossip-ui--refresh))
     ;; For the page with everything, which has heard of these already.
-    ((or 'group/changed 'label/changed 'file/packing 'transfer/arriving))
+    ((or 'group/changed 'label/changed 'file/packing 'transfer/arriving
+         'session/changed 'session/rows 'session/gone))
     ;; transfer/update says the same, and more.
     ((or 'transfer/progress 'transfer/waiting))
     ('transfer/update
