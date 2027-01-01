@@ -1197,7 +1197,7 @@ ALL of them are named where something goes to them: that can't be taken back."
 (defun gossip-status--do (method params &optional said)
   "Ask the daemon for METHOD with PARAMS, and say SAID once it is done."
   (gossip-ensure)
-  (gossip-ui--ask method params (if said (lambda (_) (message "%s" said)) #'ignore)))
+  (gossip-ui--ask method params (if said (lambda (_) (gossip-ui--tell said)) #'ignore)))
 
 ;; Marks
 
@@ -1365,15 +1365,22 @@ If that is what is shown, show everything again."
   "Decline the file at point, or those that are marked; their senders are told.
 Or refuse what a session asks.  Anywhere else, ask about the oldest file."
   (interactive nil gossip-status-mode)
+  (gossip-status--steady)
   (let ((files (seq-filter (lambda (f) (gossip-status--state-p f "asked")) (gossip-status--files-in (gossip-status--chosen))))
         (sessions (gossip-status--that-ask)))
-    (cond (files (mapc #'gossip-status--decline files))
-          (sessions (gossip-answer-refuse sessions))
-          ;; The menu says which file it is.
-          (t (gossip-status--accepting (gossip-status--offer))))
-    (when (or files sessions)
+    ;; The menu says which file it is.
+    (if (not (or files sessions)) (gossip-status--accepting (gossip-status--offer))
+      ;; These first: if they can't be refused now, nothing happens.
+      (when sessions (gossip-answer-refuse sessions))
+      (mapc #'gossip-status--decline files)
       (setq gossip-status--marked nil)
       (gossip-status--draw))))
+
+(defun gossip-status--steady ()
+  "What was under the cursor a moment ago is meant, not what came there since."
+  (when (and (null gossip-status--marked) (< (- (float-time) gossip-status--fell) 1))
+    (setq gossip-status--fell (float-time))
+    (user-error "What you pointed at is gone")))
 
 (defun gossip-status--decline (f)
   "Decline F, which is offered."
@@ -1410,8 +1417,7 @@ Or refuse what a session asks.  Anywhere else, ask about the oldest file."
   "Stop sending something, for good; or what a session does."
   (interactive nil gossip-status-mode)
   ;; It can't be taken back, and wasn't meant for the next one.
-  (when (and (null gossip-status--marked) (< (- (float-time) gossip-status--fell) 1))
-    (user-error "What you pointed at is gone"))
+  (gossip-status--steady)
   (let* ((on (gossip-status--chosen)) (sessions (gossip-status--sessions-in on)))
     (when (or (null sessions) (gossip-status--files-in on))
       (gossip-status--hold (lambda (_) 'transfer/stop)))

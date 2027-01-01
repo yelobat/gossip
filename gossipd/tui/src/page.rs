@@ -311,7 +311,7 @@ impl<'a> Page<'a> {
         self.fact("Asks", &ask.line, Ink::Needs);
         let lines = text::wrap(&ask.input, self.width.saturating_sub(15) as usize);
         for l in lines.iter().take(FEW) {
-            self.fact("", &l.replace('\t', "    "), Ink::Text);
+            self.fact("", &l, Ink::Text);
         }
         if lines.len() > FEW {
             self.fact("", &format!("and {} more lines", lines.len() - FEW), Ink::Dim);
@@ -472,7 +472,7 @@ impl<'a> Page<'a> {
             if open {
                 let whole = if m.kind == "chat" { m.body.clone() } else { words(&m.kind, &m.body) };
                 for l in text::wrap(&whole, self.width.saturating_sub(5) as usize) {
-                    let row = self.row(4).run(&l.replace('\t', "    "), Ink::Text);
+                    let row = self.row(4).run(&l, Ink::Text);
                     self.more(row);
                 }
                 let mut say = date(m.ts);

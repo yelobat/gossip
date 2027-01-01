@@ -119,8 +119,10 @@ pub fn flow(s: &str, max: usize) -> Vec<Range<usize>> {
 
 /// The rows of `s`, for showing. Indentation and blank lines are kept, as
 /// code gets pasted into chats.
-pub fn wrap(s: &str, max: usize) -> Vec<&str> {
-    flow(s, max).into_iter().map(|r| s[r].trim_end()).collect()
+pub fn wrap(s: &str, max: usize) -> Vec<String> {
+    // Before they are measured: a tab is as wide as it is drawn.
+    let s = s.replace('\t', "    ");
+    flow(&s, max).into_iter().map(|r| s[r].trim_end().to_string()).collect()
 }
 
 /// 18400000 -> "18.4 MB"

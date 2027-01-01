@@ -664,7 +664,19 @@ fn asked(width: u16, height: u16) -> Desk {
     d.app.size = (width, height);
     d.note("session/approving", json!({"on": true}));
     to(&mut d, "site asks");
+    // It was there for a while.
+    d.app.now += 2.0;
     d
+}
+
+/// Another request of that session, which one has had time to see.
+fn then(d: &mut Desk, ask: Value) {
+    d.note("session/changed", asks(ask));
+    d.app.now += 2.0;
+}
+
+fn toast(d: &Desk) -> String {
+    d.app.toast.as_ref().map(|t| t.text.clone()).unwrap_or_default()
 }
 
 fn asks(ask: Value) -> Value {
@@ -694,7 +706,7 @@ fn what_it_asks_is_answered_on_the_page() {
     keys(&mut d, "a");
     d.misses("Bash(rm -r *)");
     keys(&mut d, "a");
-    for what in ["without asking", "Bash(rm -r *)", "y  Allow it in this session", "g  Allow it for good", "in this folder"] {
+    for what in ["without asking", "Bash(rm -r *)", "y  Allow it in this session", "g  Allow it for good", "For good: in every session in this project."] {
         d.sees(what);
     }
     assert!(d.take("session/answer").is_none());
@@ -712,7 +724,7 @@ fn what_it_asks_is_answered_on_the_page() {
     keys(&mut d, "Use make\n");
     assert_eq!(said(&mut d), json!({"id": "s-2", "ask": 7, "allow": false, "text": "Use make"}));
     // Without always there is none.
-    d.note("session/changed", asks(json!({"id": 8, "kind": "allow", "tool": "Bash", "text": "x", "input": "x"})));
+    then(&mut d, json!({"id": 8, "kind": "allow", "tool": "Bash", "text": "x", "input": "x"}));
     keys(&mut d, "a");
     d.misses("Always");
     keys(&mut d, "a");
@@ -727,28 +739,46 @@ fn allowing_is_off_until_it_is_switched_on() {
     let mut d = asked(100, 30);
     d.note("session/approving", json!({"on": false}));
     keys(&mut d, "a");
-    d.misses("Always allow");
-    keys(&mut d, "y");
+    d.sees("first this has to be switched on");
+    keys(&mut d, "yyyy\n");
+    assert!(d.app.over.is_none(), "what is marked is to leave it off");
+    keys(&mut d, "aa");
+    d.sees("Allow things from here?");
+    d.key(KeyCode::Esc, NONE);
+    keys(&mut d, "ay");
     d.sees("Allow things from here?");
     assert!(d.take("session/answer").is_none() && d.take("session/approving").is_none());
     d.key(KeyCode::Esc, NONE);
     assert!(d.app.over.is_none());
-    keys(&mut d, "ayy");
+    keys(&mut d, "ays");
     assert_eq!(d.take("session/approving").unwrap().1, json!({"on": true}));
-    // That was a yes to the switch, not to the command.
+    // That was a yes to the switch, not to the command: nor is any key that is
+    // held down a yes to both.
     assert!(d.take("session/answer").is_none());
     d.sees("rm -r cache");
     d.note("session/approving", json!({"on": true}));
     keys(&mut d, "y");
     assert_eq!(said(&mut d)["allow"], true);
+    // Switched off elsewhere while the rules are in view.
+    keys(&mut d, "aa");
+    d.note("session/approving", json!({"on": false}));
+    keys(&mut d, "g");
+    d.sees("Allow things from here?");
+    assert!(d.take("session/answer").is_none());
+    d.key(KeyCode::Esc, NONE);
     // Refusing needs no switch.
     d.note("session/approving", json!({"on": false}));
     keys(&mut d, "d");
     assert_eq!(said(&mut d)["allow"], false);
+    // Not where one can't read what it means.
+    d.app.size = (40, 9);
+    keys(&mut d, "ays");
+    assert!(d.take("session/approving").is_none());
+    d.app.size = (100, 30);
     // And in the settings, both ways.
     keys(&mut d, ",c");
     d.sees("Allow things from here?");
-    keys(&mut d, "y");
+    keys(&mut d, "s");
     assert_eq!(d.take("session/approving").unwrap().1, json!({"on": true}));
     d.note("session/approving", json!({"on": true}));
     assert!(d.app.over.is_none());
@@ -763,9 +793,13 @@ fn another_request_is_never_answered_by_mistake() {
     let mut d = asked(100, 30);
     keys(&mut d, "a");
     d.note("session/changed", asks(next.clone()));
-    assert!(d.app.over.is_none() && d.app.toast.as_ref().is_some_and(|t| t.text.contains("no longer asks")), "the box is still there");
-    keys(&mut d, "y");
-    assert!(d.take("session/answer").is_none());
+    // Keys that were meant for it do nothing, nor to what is behind it.
+    keys(&mut d, "y\nd");
+    d.sees("site no longer asks that");
+    d.misses("rm -r cache");
+    assert!(d.take("session/answer").is_none() && d.take("session/watch").is_none());
+    d.key(KeyCode::Esc, NONE);
+    assert!(d.app.over.is_none());
     // Others that come behind it change nothing.
     d.note("session/changed", asks(next.clone()));
     keys(&mut d, "a");
@@ -775,42 +809,197 @@ fn another_request_is_never_answered_by_mistake() {
     d.sees("git push");
     d.sees("2 more");
     d.note("session/gone", json!({"id": "s-2"}));
-    assert!(d.app.over.is_none());
-    // What one was writing is kept.
+    d.sees("no longer asks");
+}
+
+/// `d` refuses at once, so it must be meant for what it refuses.
+#[test]
+fn what_was_not_seen_is_not_refused() {
+    let next = json!({"id": 8, "kind": "allow", "tool": "Bash", "text": "Push", "input": "git push"});
     let mut d = asked(100, 30);
-    keys(&mut d, "awUse make");
     d.note("session/changed", asks(next));
-    assert!(d.app.over.is_none());
-    keys(&mut d, "\n");
-    d.sees("Use make");
+    for _ in 0..5 {
+        d.app.now += 0.9;
+        keys(&mut d, "d");
+        assert!(d.take("session/answer").is_none() && toast(&d).contains("look at it first"), "{}", toast(&d));
+    }
+    d.app.now += 1.1;
+    keys(&mut d, "d");
+    assert_eq!(said(&mut d)["ask"], 8);
+    // Nor what comes under the cursor because it is gone: someone's file.
+    d.note("session/changed", asks(Value::Null));
+    for _ in 0..5 {
+        d.app.now += 0.9;
+        keys(&mut d, "d");
+        assert!(d.take("file/respond").is_none() && toast(&d).contains("is gone"), "{}", toast(&d));
+    }
+    d.app.now += 1.1;
+    keys(&mut d, "d");
+    assert!(d.take("file/respond").is_some());
 }
 
 #[test]
-fn all_that_will_run_can_be_read() {
-    for (w, h) in [(60, 12), (100, 30)] {
-        let mut d = asked(w, h);
-        let input: Vec<String> = (0..100).map(|i| format!("step {i}.")).collect();
-        d.note("session/changed", asks(json!({"id": 9, "kind": "allow", "tool": "Bash", "text": "x", "input": input.join("\n")})));
-        keys(&mut d, "a");
-        d.sees("step 0.");
-        d.sees("more lines");
-        d.sees("n  Refuse it");
-        d.misses("step 99.");
-        let mut seen = d.screen();
-        for _ in 0..100 {
-            d.key(KeyCode::PageDown, NONE);
-            seen += &d.screen();
+fn with_ctrl_or_alt_a_letter_is_no_answer() {
+    let mut d = asked(100, 30);
+    for on in [CTRL, KeyModifiers::ALT] {
+        keys(&mut d, "aa");
+        for c in "yg".chars() {
+            d.key(KeyCode::Char(c), on);
         }
-        d.sees("step 99.");
-        d.misses("more lines");
-        for i in 0..100 {
-            assert!(seen.contains(&format!("step {i}.")), "step {i} is never shown");
-        }
-        d.key(KeyCode::PageUp, NONE);
-        d.sees("more lines");
-        keys(&mut d, "n");
-        assert_eq!(said(&mut d)["ask"], 9);
+        d.sees("Bash(rm -r *)");
+        assert!(d.take("session/answer").is_none());
+        d.key(KeyCode::Esc, NONE);
+        d.key(KeyCode::Esc, NONE);
     }
+}
+
+/// Whatever becomes of it, what one wrote is where one writes to the session.
+#[test]
+fn own_words_are_never_lost() {
+    let draft = |d: &Desk| d.app.talks.values().find(|t| !t.draft.text.is_empty()).map(|t| t.draft.text.clone());
+    let q = |t: &str| question(t, &[("A", ""), ("B", "")], false);
+    let two = json!({"id": 9, "kind": "question", "tool": "Question", "text": "x", "input": "", "questions": [q("Which?"), q("When?")]});
+    // Another app was first.
+    let mut d = asked(100, 30);
+    keys(&mut d, "awUse make\n");
+    let (tag, _) = d.take("session/answer").unwrap();
+    d.go(Event::Reply(tag, Err("that was answered already".into())));
+    assert_eq!(draft(&d).as_deref(), Some("Use make"));
+    assert!(toast(&d).contains("answered already") && toast(&d).contains("is kept"), "{}", toast(&d));
+    // It is over while one writes: nothing happens to it until one is done.
+    let mut d = asked(100, 30);
+    keys(&mut d, "awUse m");
+    d.note("session/changed", asks(Value::Null));
+    keys(&mut d, "ake\n");
+    assert!(d.take("session/answer").is_none());
+    d.sees("What you wrote is kept there");
+    assert_eq!(draft(&d).as_deref(), Some("Use make"));
+    // And while one is at the second question.
+    let mut d = asked(100, 30);
+    then(&mut d, two.clone());
+    keys(&mut d, "aoLong and careful\n");
+    d.sees("When?");
+    d.note("session/changed", asks(Value::Null));
+    assert_eq!(draft(&d).as_deref(), Some("Long and careful"));
+    // Or one doesn't answer after all.
+    let mut d = asked(100, 30);
+    then(&mut d, two.clone());
+    keys(&mut d, "aoLong and careful\n");
+    d.key(KeyCode::Esc, NONE);
+    assert!(d.take("session/answer").is_none() && d.app.over.is_none());
+    assert_eq!(draft(&d).as_deref(), Some("Long and careful"));
+    // Keys that go elsewhere, and what is pasted, leave it.
+    let mut d = asked(100, 30);
+    then(&mut d, two);
+    keys(&mut d, "aoLong and careful");
+    for (c, on) in [('k', CTRL), ('n', CTRL), ('t', CTRL), ('o', CTRL)] {
+        d.key(KeyCode::Char(c), on);
+        d.sees("Long and careful");
+    }
+    keys(&mut d, "\n");
+    d.key(KeyCode::Char('k'), CTRL);
+    d.go(Event::Paste("Some words".into()));
+    d.sees("When?");
+    keys(&mut d, "1");
+    assert_eq!(said(&mut d)["answers"], json!(["Long and careful", "A"]));
+}
+
+/// All that are marked get the same, and what came of it is said of each.
+#[test]
+fn several_are_refused_at_once() {
+    let physics = |ask: Value| json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "asks", "last": "", "ts": 5.0, "takes": true, "ask": ask});
+    let build = json!({"id": 5, "kind": "allow", "tool": "Bash", "text": "Build it", "input": "make"});
+    let mark = |d: &mut Desk, what: &str| {
+        to(d, what);
+        keys(d, "m");
+    };
+    let mut d = asked(100, 60);
+    d.note("session/changed", physics(build.clone()));
+    d.app.now += 2.0;
+    for what in ["physics asks", "site asks", "offers a file"] {
+        mark(&mut d, what);
+    }
+    keys(&mut d, "d");
+    assert!(d.take("file/respond").is_some());
+    while let Some((tag, p)) = d.take("session/answer") {
+        d.go(Event::Reply(tag, if p["ask"] == 5 { Err("that was answered already".into()) } else { Ok(json!({"ok": true})) }));
+    }
+    assert!(toast(&d).contains("physics: that was answered already") && toast(&d).contains("site waits for you"), "{}", toast(&d));
+    // One of them only its terminal can answer.
+    let mut d = asked(100, 60);
+    d.note("session/changed", physics(build));
+    d.note("session/changed", asks(json!({"tool": "Bash", "text": "x", "input": "x"})));
+    d.app.now += 2.0;
+    for what in ["physics asks", "site asks"] {
+        mark(&mut d, what);
+    }
+    keys(&mut d, "d");
+    assert_eq!(said(&mut d)["id"], "s-1");
+    assert!(toast(&d).contains("Answer site in the terminal"), "{}", toast(&d));
+    // One of them nobody has seen yet: then nothing happens, and all stay marked.
+    let mut d = asked(100, 60);
+    for what in ["site asks", "offers a file"] {
+        mark(&mut d, what);
+    }
+    d.note("session/changed", asks(json!({"id": 8, "kind": "allow", "tool": "Bash", "text": "Push", "input": "git push"})));
+    keys(&mut d, "d");
+    assert!(d.take("session/answer").is_none() && d.take("file/respond").is_none());
+    assert_eq!(d.app.status.marked.len(), 2);
+}
+
+/// In every window, or it can't be answered there.
+#[test]
+fn all_that_will_run_can_be_read() {
+    let lines: Vec<String> = (0..60).map(|i| format!("step{i}.\t{}|", "x".repeat(i % 50))).collect();
+    let options: Vec<(&str, &str)> = ["A", "B", "C", "D"].iter().map(|o| (*o, "what it means")).collect();
+    let run = json!({"id": 9, "kind": "allow", "tool": "Bash", "text": "x", "input": lines.join("\n"), "always": ["Bash(x)"]});
+    let choose = json!({"id": 9, "kind": "question", "tool": "Question", "text": "x", "input": "", "questions": [question(&lines.join("\n"), &options, false)]});
+    for (ask, yes) in [(run, "y"), (choose, "1")] {
+        for (w, h) in [60, 80, 100].into_iter().flat_map(|w| (5..=40).map(move |h| (w, h))) {
+            let mut d = asked(w, h);
+            then(&mut d, ask.clone());
+            keys(&mut d, "a");
+            if d.screen().contains("Make this window larger") {
+                assert!(h < 8, "{w}x{h}");
+                keys(&mut d, yes);
+                assert!(d.take("session/answer").is_none());
+                continue;
+            }
+            let mut now = d.screen();
+            let (mut seen, mut pages) = (now.clone(), 0);
+            while now.contains("more lines") {
+                d.key(KeyCode::PageDown, NONE);
+                (now, pages) = (d.screen(), pages + 1);
+                seen += &now;
+                assert!(pages < 200, "{w}x{h}: it never ends");
+            }
+            assert!(pages > 0);
+            // And no further.
+            d.key(KeyCode::PageDown, NONE);
+            assert_eq!(d.screen(), now);
+            for i in 0..60 {
+                assert!(seen.contains(&format!("step{i}.")), "{w}x{h}: step {i} is never shown\n{}", d.screen());
+            }
+            // To the end of each line, tabs or not.
+            assert_eq!((seen.matches('|').count() >= 60, seen.lines().any(|l| l.starts_with("    ") && l.ends_with('…'))), (true, false), "{w}x{h}");
+            d.key(KeyCode::PageUp, NONE);
+            d.sees("more lines");
+            keys(&mut d, yes);
+            assert_eq!(said(&mut d)["allow"], true);
+        }
+    }
+}
+
+/// What one chooses from may be longer than a line, or more than there are keys for.
+#[test]
+fn every_option_can_be_read() {
+    let long = "Keep the old one and write the new one next to it, then compare both, and delete neither of them";
+    let mut d = asked(60, 20);
+    then(&mut d, json!({"id": 9, "kind": "question", "tool": "Question", "text": "x", "input": "", "questions": [question("Which?", &[(long, ""), ("No", "")], false)]}));
+    keys(&mut d, "a");
+    d.sees("neither of them");
+    keys(&mut d, "1");
+    assert_eq!(said(&mut d)["answers"], json!([long]));
 }
 
 fn question(text: &str, options: &[(&str, &str)], many: bool) -> Value {
@@ -883,6 +1072,7 @@ fn it_is_answered_in_the_session_too() {
     let now = json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "asks", "last": "", "ts": 5.0, "takes": true, "ask": ask});
     d.note("session/approving", json!({"on": true}));
     d.note("session/changed", now);
+    d.app.now += 2.0;
     d.sees("F2");
     d.misses("in the terminal");
     d.key(KeyCode::F(2), NONE);

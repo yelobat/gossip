@@ -99,6 +99,8 @@ pub enum Tag {
     Added,
     Removed(String),
     Sent { to: String, name: String, text: String },
+    /// An answer to what `name` asks, with what one wrote for it.
+    Answered { to: String, name: String, words: String, done: String },
     /// Say this if it worked, with `{field}` filled in from the answer.
     Say(&'static str),
     Done(String),
@@ -260,6 +262,8 @@ pub struct Toast {
     pub text: String,
     pub bad: bool,
     pub until: f64,
+    /// When it was said what came of something.
+    told: Option<f64>,
 }
 
 /// What is asked at the bottom of the screen.
@@ -275,6 +279,8 @@ pub enum Over {
     Answer(Answer),
     /// What it means to allow things here; and what one wanted to allow.
     Switch { then: Option<Box<Answer>>, pick: usize },
+    /// What one was answering is over, with what to say of it.
+    Gone(String),
     Page { page: Page, up: usize },
 }
 
@@ -740,7 +746,18 @@ impl App {
 
     fn toast(&mut self, text: String, bad: bool) {
         let read = 2.5 + text.chars().count() as f64 * 0.05;
-        self.toast = Some(Toast { text, bad, until: self.now + read });
+        self.toast = Some(Toast { text, bad, until: self.now + read, told: None });
+    }
+
+    /// What came of something. For several things at once, such as all that were
+    /// marked, it is said together.
+    fn told(&mut self, text: String, bad: bool) {
+        let before = self.toast.take().filter(|t| t.told.is_some_and(|at| self.now - at < 0.5) && t.text != text);
+        match before {
+            Some(t) => self.toast(format!("{}. {text}", t.text), t.bad || bad),
+            None => self.toast(text, bad),
+        }
+        self.toast.as_mut().into_iter().for_each(|t| t.told = Some(self.now));
     }
 
     fn show(&mut self, over: Over) {
@@ -869,7 +886,11 @@ impl App {
     /// F2, F3, F4. With no offer in view, go to one first instead.
     fn answer_key(&mut self, key: u8) {
         if let Some(id) = self.reading().filter(|s| s.ask.is_some()).map(|s| s.id.clone()) {
-            return if key == 4 { self.refuse_sessions(&[id]) } else { self.answer_session(&[id]) };
+            match key {
+                4 => drop(self.refuse_sessions(&[id])),
+                _ => self.answer_session(&[id]),
+            }
+            return;
         }
         let Some(id) = self.offer().map(|o| o.offer.clone()) else {
             let first = self.offers().next().map(|f| self.page_of(&f.from, &f.to));
@@ -891,6 +912,11 @@ impl App {
     fn key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL) && !k.modifiers.contains(KeyModifiers::ALT);
         let alt = k.modifiers.contains(KeyModifiers::ALT) && !k.modifiers.contains(KeyModifiers::CONTROL);
+        // These leave what one is at, and with it what was written there.
+        let leaves = matches!(k.code, KeyCode::Char('k' | 'n' | 't' | 'o') if ctrl) || matches!(k.code, KeyCode::F(1 | 6));
+        if leaves && self.writes_in_a_box() {
+            return self.say("Finish what you write first. Esc drops it");
+        }
         match k.code {
             KeyCode::Char('q') if ctrl => return self.out.push(Effect::Quit),
             KeyCode::Char('c') if ctrl => {
@@ -1008,6 +1034,9 @@ impl App {
         let p = if is_ticket(&p) { p.split_whitespace().collect() } else { p };
         if let Some(Over::Find { edit, .. } | Over::Ask { edit, .. }) = &mut self.over {
             return edit.insert(text::clean(&p).trim());
+        }
+        if matches!(&self.over, Some(Over::Answer(_) | Over::Switch { .. } | Over::Gone(_))) {
+            return self.say("To write an answer of your own, press its letter first");
         }
         if let Some(Over::Send(form)) = &mut self.over {
             if paths::dropped(&p).is_some() && form.packing.is_none() {
@@ -1209,7 +1238,7 @@ impl App {
         match action {
             Action::Open(id) => self.open(&id),
             Action::Status => self.leave(),
-            Action::Approving(true) => self.show(Over::Switch { then: None, pick: 0 }),
+            Action::Approving(true) => self.show(Over::Switch { then: None, pick: 1 }),
             Action::Approving(false) => self.approve(false),
             Action::Reply(_) => {}
             Action::Add => self.prompt(What::Ticket),
@@ -1338,9 +1367,29 @@ impl App {
         hits.into_iter().map(|(_, c)| c).collect()
     }
 
+    /// Something is written for what is asked at the bottom, and only there.
+    fn writes_in_a_box(&self) -> bool {
+        match &self.over {
+            Some(Over::Ask { what: What::Own(_) | What::Instead(_) | What::Tell { .. }, edit, .. }) if !edit.text.trim().is_empty() => true,
+            Some(Over::Ask { what: What::Own(a), .. }) => !a.own.is_empty(),
+            Some(Over::Answer(a)) => !a.own.is_empty(),
+            _ => false,
+        }
+    }
+
     fn key_over(&mut self, k: KeyEvent) {
+        let writes = matches!(&self.over, Some(Over::Ask { .. } | Over::Find { .. }));
+        if !writes && matches!(k.code, KeyCode::Char(_)) && k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            // Ctrl+G is no "g": whoever presses it means something else.
+            return;
+        }
         let Some(over) = self.over.take() else { return };
         match over {
+            Over::Gone(said) => {
+                if !matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) {
+                    self.over = Some(Over::Gone(said));
+                }
+            }
             Over::Page { page, up } => {
                 let most = ui::page_overflow(self, page) as isize;
                 let by = match k.code {
@@ -1474,7 +1523,7 @@ impl App {
             }
             what @ (What::Own(_) | What::Instead(_)) if typed.is_empty() => again(self, what, "Write something first, or press Esc"),
             What::Own(a) => self.own_words(*a, &typed),
-            What::Instead(a) => self.instead(&a, typed),
+            What::Instead(a) => self.instead(*a, typed),
             What::MyName if typed.is_empty() => again(self, What::MyName, "Type a name, or press Esc"),
             What::MyName => {
                 self.ask(Tag::Done(format!("Others see you as {typed} from now on")), "identity/setName", json!({"name": typed}));
@@ -1555,6 +1604,13 @@ impl App {
                     Tag::Sent { to, name, text } => {
                         self.returned(to, &name, &text);
                         return self.warn(format!("Not sent to {name}: {e}"));
+                    }
+                    Tag::Answered { to, name, words, .. } => {
+                        let kept = if words.is_empty() { "" } else { ". What you wrote is kept there" };
+                        if !words.is_empty() {
+                            self.returned(to, &name, &words);
+                        }
+                        return self.told(format!("{name}: {e}{kept}"), true);
                     }
                     _ if !self.linked && !matches!(tag, Tag::Say(_) | Tag::Done(_) | Tag::Added | Tag::Removed(_) | Tag::Ticket) => return,
                     // An older daemon doesn't keep read marks.
@@ -1659,7 +1715,7 @@ impl App {
                 };
                 self.say(format!("{before}{value}{after}"));
             }
-            Tag::Done(said) => self.say(said),
+            Tag::Done(said) | Tag::Answered { done: said, .. } => self.told(said, false),
             Tag::Sent { .. } | Tag::Packed(_) | Tag::Picture(_) | Tag::Quiet => {}
         }
     }

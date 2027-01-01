@@ -224,19 +224,28 @@ shown as *waiting*. On the page, `r` writes to the session on that line.
 **Answering.** When a session asks something, press `a` on its line. You see all of
 what it wants to do, or its question with the choices, and answer with one key.
 `d` refuses at once. The terminal shows the same box meanwhile. Whoever answers
-first counts, and the other box closes.
+first counts, and the other box closes or says so.
 
 - **Questions** can be answered here from the start, with your own words too, and
-  so can *refuse*, if you like with what to do instead.
+  so can *refuse*, if you like with what to do instead. If it is over before you
+  are done, what you wrote is kept where you write to that session.
 - **To allow something here** you have to switch that on once. gossip asks the
-  first time, and `,` then `c` changes it. Until then, allow it in the terminal.
+  first time (`s` switches it on), and `,` then `c` changes it. Until then, allow
+  it in the terminal.
 - **Always allow** first shows exactly what would be allowed from then on, for
-  this session or for good.
+  this session or for good. *In this project* means the whole git repository that
+  the session's folder is in.
+- **A plan** that you approve here starts in the mode that asks before it changes
+  files, whatever was set before.
+- **Agents in the background** show what they ask in the terminal one after the
+  other. Here you can answer the others before it is their turn.
 - **Some things only the terminal can answer**, such as very long input that
   can't be shown whole here. gossip then says so.
 - **What a Claude session starts can't answer.** gossip refuses it, and also what
-  it tries to write to a session. This works on Linux only, and a program that
-  means harm can get round it, as any program that runs under your name can.
+  it tries to write to a session. This works on Linux only, and it is no wall: a
+  program that means harm can get round it (with `systemd-run`, for example), as
+  any program that runs under your name can. The same goes for Emacs or tmux if
+  Claude started them: start gossip in a terminal of your own.
 
 Sessions that were open before you installed or updated the plugin have to be
 started again.

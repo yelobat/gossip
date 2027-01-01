@@ -123,8 +123,8 @@ It is where one writes to it."
 (defun gossip-sessions--fetch ()
   "Ask which sessions there are.  An older daemon doesn't know of any."
   (gossip-ui--ask 'session/list nil #'gossip-sessions--set (lambda (_) (gossip-sessions--set nil)))
-  (gossip-ui--ask 'session/approving nil (lambda (v) (setq gossip-answer--approving (gossip-ui--true (plist-get v :on))))
-                  (lambda (_) (setq gossip-answer--approving nil))))
+  (gossip-ui--ask 'session/approving nil (lambda (v) (gossip-answer--set (gossip-ui--true (plist-get v :on))))
+                  (lambda (_) (gossip-answer--set nil))))
 
 (defun gossip-sessions--set (sessions)
   "Take SESSIONS as those there are."
@@ -160,7 +160,10 @@ It is where one writes to it."
   (when-let* ((buffer (gossip-sessions--buffer (plist-get new :id)))
               ((not (equal (plist-get new :name) (plist-get old :name)))))
     (with-current-buffer buffer (rename-buffer (gossip-sessions--buffer-name new) t)))
-  (append new (cl-loop for key in '(:rows :writing :waiting :commands :seen :asked) append (list key (plist-get old key)))))
+  (append new
+          ;; Since when it asks that.
+          (list :ask-at (if (equal (plist-get (plist-get new :ask) :id) (plist-get (plist-get old :ask) :id)) (plist-get old :ask-at) (float-time)))
+          (cl-loop for key in '(:rows :writing :waiting :commands :seen :asked) append (list key (plist-get old key)))))
 
 (defun gossip-sessions--sort ()
   "Put the sessions in the order of their names."
@@ -256,7 +259,7 @@ It is where one writes to it."
              t)
             ;; Without the rest, what is new says little: that is on its way.
             ('session/rows (when (plist-get s :seen) (gossip-sessions--add s params)) t)
-            ('session/approving (setq gossip-answer--approving (gossip-ui--true (plist-get params :on))) t))
+            ('session/approving (gossip-answer--set (gossip-ui--true (plist-get params :on))) t))
       (gossip-answer--still)
       (gossip-sessions--draw-soon)))
   nil)
@@ -293,6 +296,7 @@ What begins with a slash is a command of Claude Code.  \\[gossip-session-stop] s
 \\{gossip-session-mode-map}"
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
+  (setq-local truncate-partial-width-windows nil)
   (setq-local fringe-indicator-alist '((continuation nil nil)))
   (setq header-line-format '((:eval (gossip-sessions--header))))
   (setq-local filter-buffer-substring-function #'gossip-ui--copied-text)
@@ -589,6 +593,7 @@ What is written already stays there, whatever becomes of the session."
 (defun gossip-sessions--asking (does)
   "Call DOES with this session, if it asks something."
   (let ((s (gossip-sessions--with gossip-sessions--id)))
+    (when (equal (plist-get s :state) "not connected") (user-error "gossip is not connected now"))
     (unless (plist-get s :ask) (user-error "%s asks nothing now" (gossip-ui--line (plist-get s :name))))
     (funcall does (list gossip-sessions--id))))
 

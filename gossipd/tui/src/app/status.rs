@@ -404,20 +404,22 @@ impl App {
                     }
                 }
             },
-            KeyCode::Char('d') if files.iter().any(|key| self.file(key).is_some_and(|f| f.state == "asked")) => {
-                let asked = files.iter().filter_map(|key| self.file(key)).filter(|f| f.state == "asked");
-                let ids: Vec<String> = asked.map(|f| f.offer.clone()).collect();
-                self.status.marked.clear();
-                ids.into_iter().for_each(|id| self.answer(id, false, ""));
+            // It can't be taken back, and wasn't meant for the next one.
+            KeyCode::Char('d' | 'x') if self.status.marked.is_empty() && self.status.fell.is_some_and(|t| self.now - t < 1.0) => {
+                self.status.fell = Some(self.now);
+                self.say("What you pointed at is gone");
             }
-            KeyCode::Char(c @ ('a' | 'd')) if !self.that_ask(&on).is_empty() => {
+            KeyCode::Char('a') if !self.that_ask(&on).is_empty() => {
                 let ids = self.that_ask(&on);
-                match c {
-                    'a' => self.answer_session(&ids),
-                    _ => {
-                        self.status.marked.clear();
-                        self.refuse_sessions(&ids);
-                    }
+                self.answer_session(&ids);
+            }
+            KeyCode::Char('d') if !self.that_ask(&on).is_empty() || files.iter().any(|key| self.file(key).is_some_and(|f| f.state == "asked")) => {
+                let asked = files.iter().filter_map(|key| self.file(key)).filter(|f| f.state == "asked");
+                let (ids, sessions): (Vec<String>, _) = (asked.map(|f| f.offer.clone()).collect(), self.that_ask(&on));
+                // These first: if they can't be refused now, nothing happens.
+                if sessions.is_empty() || self.refuse_sessions(&sessions) {
+                    self.status.marked.clear();
+                    ids.into_iter().for_each(|id| self.answer(id, false, ""));
                 }
             }
             // The menu says which file it is: they may not have pointed at one.
@@ -428,8 +430,6 @@ impl App {
                 }
                 None => self.say("No file is waiting for an answer"),
             },
-            // It can't be taken back, and wasn't meant for the next one.
-            KeyCode::Char('x') if self.status.marked.is_empty() && self.status.fell.is_some_and(|t| self.now - t < 1.0) => self.say("What you pointed at is gone"),
             KeyCode::Char('x') if on.iter().any(|on| matches!(on, On::Session(_))) => {
                 let ids: Vec<String> = on.iter().filter_map(|on| if let On::Session(id) = on { Some(id.clone()) } else { None }).collect();
                 self.status.marked.clear();

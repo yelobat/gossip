@@ -109,8 +109,8 @@ fn blank() -> Row {
 }
 
 /// Paragraphs as rows.
-fn para(s: &str, width: u16, style: Style) -> impl Iterator<Item = Row> + '_ {
-    text::wrap(s, width as usize).into_iter().map(move |l| row([(&l.replace('\t', "    "), style)]))
+fn para(s: &str, width: u16, style: Style) -> impl Iterator<Item = Row> {
+    text::wrap(s, width as usize).into_iter().map(move |l| row([(&l, style)]))
 }
 
 /// One long word, as full rows.
@@ -881,8 +881,12 @@ fn overlay(app: &App, pen: &mut Pen, over: &Over) -> (u16, Option<(u16, u16)>) {
         Over::Switch { pick, .. } => {
             let mut rows = vec![row([("Allow things from here?", t.head())])];
             rows.extend(para(about_approving(), w, t.text()));
+            if !switch_fits(app) {
+                rows = vec![row([("Make this window larger to read what it means", t.text())])];
+            }
             several(app, pen, &rows, &app.switches(), *pick, CHOOSE)
         }
+        Over::Gone(said) => several(app, pen, &para(said, w, t.text()).collect::<Vec<_>>(), &[], 0, "Esc closes"),
         Over::Ask { what, edit, pick, pasted } => {
             let list = if what.takes_path() { paths::complete(&edit.text) } else { Vec::new() };
             let (title, about) = asking(app, what);
@@ -931,7 +935,7 @@ fn several(app: &App, pen: &mut Pen, above: &[Row], list: &[Choice], pick: usize
     let room = (app.size.1 as usize).saturating_sub(above.len() + 2);
     let height = list.len().min(room.max(1));
     let r = panel(app, pen, above.len() + height, hint);
-    let above = &above[..above.len().min((r.height as usize).saturating_sub(1))];
+    let above = &above[..above.len().min((r.height as usize).saturating_sub(list.len().min(1)))];
     for (i, line) in above.iter().enumerate() {
         pen.row(r.x, r.y + i as u16, line, r.width);
     }
@@ -949,14 +953,15 @@ fn inset(s: &str, width: u16, style: Style) -> Vec<Row> {
     rows
 }
 
-/// What a session asks, all of it: above, and the lines one can scroll.
-fn asked_rows(app: &App, t: Theme, a: &Answer) -> (Vec<Row>, Vec<Row>) {
+/// What a session asks, all of it: who, and the lines one can scroll. With the
+/// `options` of a question, if what one chooses from doesn't say all of them.
+fn asked_rows(app: &App, t: Theme, a: &Answer, options: bool) -> (Vec<Row>, Vec<Row>) {
     let w = app.size.0;
     let many = a.ask.questions.len();
     if let Some(q) = a.question() {
         let at = if many > 1 { format!("{} asks, {} of {many}:", a.name, a.said.len() + 1) } else { format!("{} asks:", a.name) };
         let mut rows = inset(&q.text, w, t.text());
-        if q.options.iter().any(|o| !o.1.is_empty()) {
+        if options || q.options.len() > 9 || q.options.iter().any(|(name, about)| !about.is_empty() || text::width(name) + 10 > w as usize) {
             rows.extend(q.options.iter().enumerate().flat_map(|(i, (name, about))| {
                 let line = if about.is_empty() { format!("{}. {name}", i + 1) } else { format!("{}. {name}: {about}", i + 1) };
                 inset(&line, w, t.dim())
@@ -965,43 +970,66 @@ fn asked_rows(app: &App, t: Theme, a: &Answer) -> (Vec<Row>, Vec<Row>) {
         return (para(&at, w, t.head()).collect(), rows);
     }
     if a.always {
-        let rows = a.ask.always.iter().flat_map(|r| inset(r, w, t.text())).collect();
+        let mut rows: Vec<Row> = a.ask.always.iter().flat_map(|r| inset(r, w, t.text())).collect();
+        if !a.ask.saved.is_empty() {
+            rows.extend(inset(&format!("For good: {}.", a.ask.saved), w, t.dim()));
+        }
         return (para(&format!("From then on {} may do this without asking:", a.name), w, t.head()).collect(), rows);
     }
     let mut above: Vec<Row> = para(&format!("{} asks: {}", a.name, a.ask.line), w, t.head()).collect();
     let more = app.session(&a.session).and_then(|s| s.ask.as_ref()).map_or(0, |ask| ask.more);
     if more > 0 {
-        above.push(row([(&format!("It asks {more} more after this."), t.dim())]));
+        above.extend(para(&format!("It asks {more} more after this."), w, t.dim()));
     }
     (above, inset(&a.ask.input, w, t.text()))
 }
 
-/// How many of those lines there is room for.
-fn answer_room(app: &App, above: &[Row], list: usize) -> usize {
-    (app.size.1 as usize).saturating_sub(above.len() + list + 2).max(2)
+/// How that is laid out in this window: what stays at the top, what one can
+/// scroll, and so many rows of that. None if the window is too small to show a
+/// line of it and that there is more.
+fn answer_view(app: &App, t: Theme, a: &Answer) -> Option<(Vec<Row>, Vec<Row>, usize)> {
+    let (most, list) = ((app.size.1 as usize).saturating_sub(2), app.replies(a).len());
+    let (head, rows) = asked_rows(app, t, a, false);
+    if head.len() + rows.len() + list <= most {
+        let room = rows.len();
+        return Some((head, rows, room));
+    }
+    let few = list.min((most / 2).max(1));
+    let (mut head, mut rows) = asked_rows(app, t, a, few < list);
+    let mut room = most.saturating_sub(few);
+    if head.len() * 3 > room {
+        rows = std::mem::take(&mut head).into_iter().chain(rows).collect();
+    }
+    room -= head.len();
+    (room >= 2).then_some((head, rows, room))
 }
 
-/// How far down one can go in them: the last ones are then in view.
-pub fn answer_overflow(app: &App, a: &Answer) -> usize {
-    let (above, all) = asked_rows(app, app.theme, a);
-    let room = answer_room(app, &above, app.replies(a).len());
-    if all.len() <= room { 0 } else { all.len() + 1 - room }
+/// How far down one can go in it, and how far at once so that nothing is passed over.
+pub fn answer_pages(app: &App, a: &Answer) -> Option<(usize, usize)> {
+    let (_, rows, room) = answer_view(app, app.theme, a)?;
+    Some((rows.len().saturating_sub(room), room.saturating_sub(1).max(1)))
+}
+
+/// Whether there is room for all that is said about the switch.
+pub fn switch_fits(app: &App) -> bool {
+    text::wrap(about_approving(), app.size.0 as usize).len() + 5 <= app.size.1 as usize
 }
 
 fn answering(app: &App, pen: &mut Pen, a: &Answer) -> Rect {
-    let (mut rows, all) = asked_rows(app, pen.theme, a);
+    let Some((mut above, rows, room)) = answer_view(app, pen.theme, a) else {
+        return several(app, pen, &[row([("Make this window larger to answer", pen.theme.text())])], &[], 0, "Esc closes");
+    };
     let list = app.replies(a);
-    let room = answer_room(app, &rows, list.len());
-    let down = a.down.min(answer_overflow(app, a));
-    let left = all.len() - down;
+    let down = a.down.min(rows.len().saturating_sub(room));
+    let left = rows.len() - down;
     // What is not in view is never left unsaid.
     let shown = if left > room { room - 1 } else { left };
-    rows.extend(all.into_iter().skip(down).take(shown));
+    above.extend(rows.into_iter().skip(down).take(shown));
     if left > shown {
-        rows.push(row([(&format!("and {} more lines: Page Down", left - shown), pen.theme.accent())]));
+        above.push(row([(&format!("and {} more lines: Page Down", left - shown), pen.theme.accent())]));
     }
     let hint = if a.question().is_some_and(|q| q.many) { "Mark them with the number or Space, then Enter. Esc closes" } else { CHOOSE };
-    several(app, pen, &rows, &list, a.pick.min(list.len() - 1), hint)
+    several(app, pen, &above, &list, a.pick.min(list.len() - 1), hint)
 }
 
 /// Something is about to be sent: what, how, and to whom.

@@ -600,6 +600,7 @@ With an empty NAME they have their own again."
 \\{gossip-chat-mode-map}"
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
+  (setq-local truncate-partial-width-windows nil)
   (setq-local fringe-indicator-alist '((continuation nil nil)))
   (setq header-line-format '((:eval (gossip-ui--header))))
   ;; What is copied is the text as it was written, and nothing but text.
@@ -1064,6 +1065,15 @@ See `gossip-ui--answer'."
   (gossip-ui--answer-here nil))
 
 ;;; What the daemon says
+
+(defvar gossip-ui--told nil "What was last said of something that was done, and when.")
+
+(defun gossip-ui--tell (said)
+  "Say what came of something: SAID.
+For several things at once, it is said together."
+  (let ((before (car gossip-ui--told)) (now (float-time)))
+    (setq gossip-ui--told (cons (if (and before (not (equal before said)) (< (- now (cdr gossip-ui--told)) 0.5)) (concat before ".  " said) said) now))
+    (message "%s" (car gossip-ui--told))))
 
 (defun gossip-ui--ask (method params then &optional else)
   "Ask the daemon METHOD with PARAMS without waiting; call THEN or ELSE."

@@ -22,8 +22,9 @@ pub struct Session {
     pub ts: f64,
     /// The address of the agent that runs in it.
     pub agent: Option<String>,
-    /// What it wants to do and may not without asking.
+    /// What it wants to do and may not without asking, and since when.
     pub ask: Option<Ask>,
+    pub asked_at: f64,
     /// What is written here goes into it.
     takes: bool,
     /// What is in it, once it is here; and whether it was asked for.
@@ -246,6 +247,7 @@ impl App {
             ts: v["ts"].as_f64().unwrap_or(0.0),
             agent: v["agent"].as_str().map(str::to_string),
             ask: ask.is_object().then(|| Ask::read(ask)),
+            asked_at: self.now,
             takes: v["takes"] == true,
             seen: None,
             asked: false,
@@ -253,6 +255,9 @@ impl App {
         let set = |app: &mut Self, _| match app.sessions.iter_mut().find(|o| o.id == new.id) {
             Some(old) => {
                 (new.seen, new.asked) = (old.seen.take(), old.asked);
+                if old.ask.as_ref().map(|a| a.id) == new.ask.as_ref().map(|a| a.id) {
+                    new.asked_at = old.asked_at;
+                }
                 *old = new;
             }
             None => app.sessions.push(new),

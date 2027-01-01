@@ -42,6 +42,8 @@ pub struct Answer {
     pub always: bool,
     /// The answers to the questions before this one, and those marked for it.
     pub said: Vec<String>,
+    /// What one wrote oneself for them: never lost, whatever becomes of it.
+    pub own: Vec<String>,
     pub on: Vec<bool>,
     pub pick: usize,
     /// So many lines further down.
@@ -103,7 +105,7 @@ impl App {
         let s = self.session(id)?;
         let ask = s.ask.clone().filter(|a| a.id.is_some())?;
         let on = vec![false; ask.questions.first().map_or(0, |q| q.options.len())];
-        Some(Answer { session: s.id.clone(), name: s.name.clone(), ask, always: false, said: Vec::new(), on, pick: 0, down: 0 })
+        Some(Answer { session: s.id.clone(), name: s.name.clone(), ask, always: false, said: Vec::new(), own: Vec::new(), on, pick: 0, down: 0 })
     }
 
     /// Those of `ids` that ask something.
@@ -118,19 +120,38 @@ impl App {
         }
     }
 
-    pub(super) fn refuse_sessions(&mut self, ids: &[String]) {
+    pub(super) fn refuse_sessions(&mut self, ids: &[String]) -> bool {
         let all: Vec<Answer> = ids.iter().filter_map(|id| self.asking(id)).collect();
         if all.is_empty() {
-            return self.say("Answer it in the terminal it runs in");
+            self.say("Answer it in the terminal it runs in");
+            return false;
         }
-        if !self.cut_off() {
-            all.iter().for_each(|a| self.pass_on(a, json!({"allow": false}), format!("Refused. {} waits for you", a.name)));
+        // It was pressed for what was there a moment ago.
+        let (now, mut new) = (self.now, Vec::new());
+        for s in self.sessions.iter_mut().filter(|s| now - s.asked_at < 1.0 && all.iter().any(|a| a.session == s.id)) {
+            s.asked_at = now;
+            new.push(s.name.clone());
         }
+        if !new.is_empty() {
+            self.say(format!("{} {} something new: look at it first", join(&new, usize::MAX), if new.len() > 1 { "ask" } else { "asks" }));
+            return false;
+        }
+        if self.cut_off() {
+            return false;
+        }
+        let there: Vec<String> = ids.iter().filter(|id| all.iter().all(|a| a.session != **id)).filter_map(|id| Some(self.session(id)?.name.clone())).collect();
+        if !there.is_empty() {
+            self.told(format!("Answer {} in the terminal it runs in", join(&there, usize::MAX)), false);
+        }
+        all.iter().for_each(|a| self.pass_on(a, json!({"allow": false}), format!("Refused. {} waits for you", a.name)));
+        true
     }
 
+    /// What one wrote comes back if it can't be passed on.
     fn pass_on(&mut self, a: &Answer, mut said: Value, done: String) {
         (said["id"], said["ask"]) = (json!(a.session), json!(a.ask.id));
-        self.ask(Tag::Done(done), "session/answer", said);
+        let tag = Tag::Answered { to: format!("{VIEW}{}", a.session), name: a.name.clone(), words: a.own.join("\n"), done };
+        self.ask(tag, "session/answer", said);
     }
 
     /// What can be answered.
@@ -144,21 +165,24 @@ impl App {
             list.push(can('n', "Don't answer", "it stops and waits for you", Reply::Refuse));
             return list;
         }
+        // As many whether it is switched on or not: nothing moves under the cursor.
+        let allow = |key, name, note, reply| match self.approving {
+            true => can(key, name, note, reply),
+            false => can(key, name, "first this has to be switched on", Reply::SwitchOn),
+        };
         if a.always {
-            let mut list = vec![can('y', "Allow it in this session", "", Reply::Allow(Some("session")))];
+            let mut list = vec![allow('y', "Allow it in this session", "", Reply::Allow(Some("session")))];
             if !a.ask.saved.is_empty() {
-                list.push(can('g', "Allow it for good", &a.ask.saved, Reply::Allow(Some("saved"))));
+                list.push(allow('g', "Allow it for good", "", Reply::Allow(Some("saved"))));
             }
             return list;
         }
-        let plan = a.ask.kind == "plan";
-        let yes = if plan { "Approve it" } else { "Allow it, this once" };
-        let mut list = vec![match self.approving {
-            true => can('y', yes, if plan { "it starts to work" } else { "" }, Reply::Allow(None)),
-            false => can('y', yes, "first this has to be switched on", Reply::SwitchOn),
+        let mut list = vec![match a.ask.kind == "plan" {
+            true => allow('y', "Approve it", "it starts to work, and asks before it changes files", Reply::Allow(None)),
+            false => allow('y', "Allow it, this once", "", Reply::Allow(None)),
         }];
-        if self.approving && !a.ask.always.is_empty() {
-            list.push(can('a', "Always allow such things", "shows what exactly", Reply::Always));
+        if !a.ask.always.is_empty() {
+            list.push(allow('a', "Always allow such things", "shows what exactly", Reply::Always));
         }
         list.push(can('n', "Refuse it", "it stops and waits for you", Reply::Refuse));
         list.push(can('w', "Refuse it, and say what to do instead", "", Reply::Instead));
@@ -167,7 +191,7 @@ impl App {
 
     pub(super) fn reply_with(&mut self, mut a: Answer, reply: Reply) {
         match reply {
-            Reply::SwitchOn => return self.show(Over::Switch { then: Some(Box::new(a)), pick: 0 }),
+            Reply::SwitchOn => return self.show(Over::Switch { then: Some(Box::new(a)), pick: 1 }),
             Reply::Own => return self.prompt(What::Own(Box::new(a))),
             Reply::Instead => return self.prompt(What::Instead(Box::new(a))),
             Reply::Always => {
@@ -217,16 +241,22 @@ impl App {
         }
     }
 
-    pub(super) fn own_words(&mut self, a: Answer, typed: &str) {
+    pub(super) fn own_words(&mut self, mut a: Answer, typed: &str) {
+        if !self.asked_still(&a, typed) {
+            return;
+        }
         let all = Self::marked_and(&a, typed);
+        a.own.push(typed.to_string());
         self.answer_with(a, all);
     }
 
-    /// Refuse it, with what to do instead. Should that be over by now, one has
-    /// the words back.
-    pub(super) fn instead(&mut self, a: &Answer, text: String) {
-        let params = json!({"id": a.session, "ask": a.ask.id, "allow": false, "text": text});
-        self.ask(Tag::Sent { to: format!("{VIEW}{}", a.session), name: a.name.clone(), text }, "session/answer", params);
+    /// Refuse it, with what to do instead.
+    pub(super) fn instead(&mut self, mut a: Answer, text: String) {
+        if self.asked_still(&a, &text) {
+            let (said, done) = (json!({"allow": false, "text": text}), format!("Refused. {} was told what to do instead", a.name));
+            a.own.push(text);
+            self.pass_on(&a, said, done);
+        }
     }
 
     pub(super) fn key_answer(&mut self, k: KeyEvent, mut a: Answer) {
@@ -234,9 +264,22 @@ impl App {
         a.pick = a.pick.min(list.len() - 1);
         let chosen = |list: &mut Vec<Choice>, i| if let Action::Reply(r) = list.swap_remove(i).action { r } else { Reply::Refuse };
         let many = a.question().is_some_and(|q| q.many);
-        let page = (self.size.1 / 3).max(1) as usize;
+        let Some((most, page)) = ui::answer_pages(self, &a) else {
+            // What can't be read there can't be answered.
+            if !matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) {
+                self.over = Some(Over::Answer(a));
+            }
+            return;
+        };
+        a.down = a.down.min(most);
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => return,
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if !a.own.is_empty() {
+                    self.returned(format!("{VIEW}{}", a.session), &a.name, &a.own.join("\n"));
+                    self.say(format!("{} still waits. What you wrote is kept there", a.name));
+                }
+                return;
+            }
             KeyCode::Char(' ') if many => {
                 if let Reply::Option(i) = chosen(&mut list, a.pick) {
                     return self.reply_with(a, Reply::Option(i));
@@ -257,22 +300,23 @@ impl App {
             },
             KeyCode::Up | KeyCode::BackTab => a.pick = (a.pick + list.len() - 1) % list.len(),
             KeyCode::Down | KeyCode::Tab => a.pick = (a.pick + 1) % list.len(),
-            KeyCode::PageDown => a.down = (a.down + page).min(ui::answer_overflow(self, &a)),
-            KeyCode::PageUp => a.down = a.down.min(ui::answer_overflow(self, &a)).saturating_sub(page),
+            KeyCode::PageDown => a.down = (a.down + page).min(most),
+            KeyCode::PageUp => a.down = a.down.saturating_sub(page),
             _ => {}
         }
         self.over = Some(Over::Answer(a));
     }
 
     pub fn switches(&self) -> Vec<Choice> {
-        vec![choice('y', "Switch it on", "", Action::Approving(true)), choice('n', "Leave it off", "", Action::Status)]
+        // Another letter than the one that allows: that may still be held down.
+        vec![choice('s', "Switch it on", "", Action::Approving(true)), choice('n', "Leave it off", "", Action::Status)]
     }
 
     pub(super) fn key_switch(&mut self, k: KeyEvent, then: Option<Box<Answer>>, mut pick: usize) {
         let n = self.switches().len();
         let yes = match k.code {
-            KeyCode::Char('y') => true,
-            KeyCode::Enter => pick == 0,
+            KeyCode::Char('s') => ui::switch_fits(self),
+            KeyCode::Enter => pick == 0 && ui::switch_fits(self),
             KeyCode::Esc | KeyCode::Char('q' | 'n') => return,
             _ => {
                 if matches!(k.code, KeyCode::Up | KeyCode::BackTab | KeyCode::Down | KeyCode::Tab) {
@@ -292,26 +336,32 @@ impl App {
         self.ask(Tag::Done(said.into()), "session/approving", json!({"on": on}));
     }
 
-    /// What one is answering has been answered elsewhere, or is over: the next
-    /// key must not go to another request.
-    pub(super) fn still_asked(&mut self) {
-        let (a, words) = match &self.over {
-            Some(Over::Answer(a)) => (a, None),
-            Some(Over::Switch { then: Some(a), .. }) => (&**a, None),
-            Some(Over::Ask { what: What::Own(a) | What::Instead(a), edit, .. }) => (&**a, Some(edit.text.clone())),
-            _ => return,
-        };
+    /// Whether that is still asked. If not, what one wrote is where one writes
+    /// to the session, with the `words` one has just written.
+    fn asked_still(&mut self, a: &Answer, words: &str) -> bool {
         if self.session(&a.session).and_then(|s| s.ask.as_ref()).is_some_and(|ask| ask.id == a.ask.id) {
-            return;
+            return true;
         }
-        let (id, name) = (format!("{VIEW}{}", a.session), a.name.clone());
-        self.over = None;
-        match words.filter(|w| !w.trim().is_empty()) {
-            Some(words) => {
-                self.returned(id, &name, &words);
-                self.warn(format!("{name} no longer asks that. What you wrote is kept there"));
-            }
-            None => self.say(format!("{name} no longer asks that")),
+        let words: Vec<&str> = a.own.iter().map(String::as_str).chain((!words.is_empty()).then_some(words)).collect();
+        let mut said = format!("{} no longer asks that", a.name);
+        if !words.is_empty() {
+            self.returned(format!("{VIEW}{}", a.session), &a.name, &words.join("\n"));
+            said += ". What you wrote is kept there";
+        }
+        // It stays until it is closed: the next key was meant for what was here.
+        self.show(Over::Gone(said));
+        false
+    }
+
+    /// What one is answering may have been answered elsewhere, or be over. What
+    /// one is writing for it is left alone until that is done.
+    pub(super) fn still_asked(&mut self) {
+        if let Some(Over::Answer(a)) = &self.over {
+            let a = a.clone();
+            self.asked_still(&a, "");
+        } else if let Some(Over::Switch { then: Some(a), .. }) = &self.over {
+            let a = (**a).clone();
+            self.asked_still(&a, "");
         }
     }
 }
