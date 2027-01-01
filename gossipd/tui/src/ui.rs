@@ -284,7 +284,8 @@ fn did(block: &[Did], whole: bool, theme: Theme, width: u16) -> Vec<Row> {
 fn quote(s: &str, width: u16, style: Style) -> Vec<Row> {
     let lines = text::wrap(s, (width as usize).saturating_sub(4).max(1));
     let left = lines.len().saturating_sub(FEW);
-    let more = (left > 0).then(|| format!("and {left} more lines"));
+    // What is cut already has more than we know of.
+    let more = (left > 0).then(|| if s.ends_with('…') { "and more".into() } else { format!("and {left} more lines") });
     let lines = lines.into_iter().filter(|_| !s.is_empty()).take(FEW).map(|l| l.replace('\t', "    "));
     lines.chain(more).map(|l| row([("    ", style), (&l, style)])).collect()
 }

@@ -114,6 +114,14 @@
     (ss-misses "asks") (ss-sees "Two of them")
     (should-not (string-search "Remove it" (with-current-buffer "*gossip*" (buffer-string))))))
 
+(ert-deftest ss-what-was-cut-has-no-count ()
+  (ss-with 80
+    (let ((long (mapconcat #'number-to-string (number-sequence 1 30) "\n")))
+      (ss-hear 'session/rows :id "s-1" :fresh t :rows (vector (list :key "1" :who "tool" :tool "Bash" :text "a" :input "seq" :result long :ts 1.0)))
+      (ut-type "TAB") (ss-sees "and 20 more lines")
+      (ss-hear 'session/rows :id "s-1" :rows (vector (list :key "1" :who "tool" :tool "Bash" :text "a" :input "seq" :result (concat long "…") :ts 1.0)))
+      (ss-sees "and more\n") (ss-misses "more lines"))))
+
 (ert-deftest ss-what-has-no-time-shows-none ()
   (ss-with 80
     (ss-hear 'session/rows :id "s-1" :rows [(:key "20" :who "note" :text "stopped" :ts 0.0)])

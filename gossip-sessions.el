@@ -329,7 +329,10 @@ While a reply is written, only that: what is above it can be long."
   (let* ((lines (split-string (gossip-ui--text (or text "")) "\n")) (left (- (length lines) gossip-sessions--few)))
     (unless (equal lines '(""))
       (insert (propertize (concat (mapconcat (lambda (l) (concat "    " l "\n")) (seq-take lines gossip-sessions--few) "")
-                                  (if (> left 0) (format "    and %d more lines\n" left) ""))
+                                  (cond ((<= left 0) "")
+                                        ;; What is cut already has more than we know of.
+                                        ((string-suffix-p "…" text) "    and more\n")
+                                        (t (format "    and %d more lines\n" left))))
                           'face (or face 'default))))))
 
 (defun gossip-sessions--texts ()

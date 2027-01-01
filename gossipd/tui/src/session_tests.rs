@@ -197,3 +197,16 @@ fn keys_on_a_session_act_on_its_agent() {
     keys(&mut d, "/physics\n");
     assert!(text(&mut d).contains("Sessions (1)"));
 }
+
+#[test]
+fn what_was_cut_has_no_count() {
+    let mut d = open(80);
+    let long = (1..=30).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
+    let row = |result: String| json!({"id": "s-1", "fresh": true, "rows": [{"key": "1", "who": "tool", "tool": "Bash", "text": "a", "input": "seq", "result": result, "ts": 1.0}]});
+    d.note("session/rows", row(long.clone()));
+    d.key(KeyCode::Tab, NONE);
+    d.sees("and 20 more lines");
+    d.note("session/rows", row(long + "…"));
+    d.sees("and more");
+    d.misses("more lines");
+}

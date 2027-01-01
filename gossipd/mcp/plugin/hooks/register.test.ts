@@ -95,7 +95,7 @@ test('a long history is made to fit', async ($, on) => {
   const { rows } = JSON.parse(sent.join(''))
   expect(rows.at(-1).uuid).toBe('299')
   expect(rows.length).toBeGreaterThan(50)
-  expect(rows.at(-1).toolUses).toEqual([{ tool_use_id: 't299', tool: 'Read', input: {}, text: 'y'.repeat(4000) }])
+  expect(rows.at(-1).toolUses).toEqual([{ tool_use_id: 't299', tool: 'Read', input: {}, text: 'y'.repeat(4001) }])
 })
 
 test('what is written is passed on a little later, all at once', async ($, on) => {

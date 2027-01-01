@@ -6,7 +6,8 @@ import type { EngineInterface, Register } from 'claude-code'
 
 // Longer texts are cut: nobody reads them on a page, and pictures are texts here.
 const MOST = 20_000
-const MOST_TOOL = 4_000
+// One more than the helper keeps, for it to see that there is more.
+const MOST_TOOL = 4_001
 // In letters; no more than 4 MiB can be sent at once.
 const MOST_PAST = 1_000_000
 const cut = (_: string, v: unknown) => (typeof v === 'string' && v.length > MOST ? v.slice(0, MOST) : v)
@@ -119,7 +120,7 @@ export const register: Register = (on, options) => {
   })
 
   on('session.append', ($, e, next) => {
-    if (e.agentId === undefined && ['response', 'tool-result', 'compaction'].includes(e.door)) {
+    if (e.agentId === undefined && ['response', 'tool-result', 'compaction', 'note', 'command'].includes(e.door)) {
       write($)
       tell($, { is: 'row', uuid: e.uuid, door: e.door, content: e.message.content })
     }

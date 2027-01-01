@@ -82,6 +82,46 @@ fn from_the_program(text: &str) -> bool {
         || ["[Image: original ", "Base directory for this skill:", "Another Claude session sent a message:"].iter().any(|s| text.starts_with(s))
 }
 
+/// What is between `<tag>` and its end in `text`.
+fn tagged<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let (_, rest) = text.split_once(&format!("<{tag}>"))?;
+    Some(rest.split_once(&format!("</{tag}>"))?.0)
+}
+
+/// What somebody typed, without the marks around what they pasted.
+fn typed(text: &str) -> String {
+    let mark = |l: &&str| l.starts_with("<pasted_content id=") || l.starts_with("</pasted_content id=");
+    let lines: Vec<&str> = text.lines().filter(|l| !mark(l)).collect();
+    clean(lines.join("\n").trim_start_matches('\n').trim_end(), MOST_TEXT)
+}
+
+/// Who says what in a message under the person's name; "shell": what came out
+/// of the command they ran. The rest is between the program and the model.
+fn unwrapped(text: &str) -> Option<(&'static str, String)> {
+    let text = text.trim_end();
+    let is = |start: &str| text.trim_start().starts_with(start);
+    Some(match () {
+        _ if is("[Request interrupted by user") => ("note", "stopped".into()),
+        _ if is("This session is being continued from a previous") => ("note", SHORTER.into()),
+        _ if is("<task-notification>") => ("note", line(tagged(text, "summary")?)),
+        _ if is("<bash-input>") => ("you", format!("! {}", typed(tagged(text, "bash-input")?.trim_start()))),
+        _ if is("<bash-stdout>") => {
+            let out = [tagged(text, "bash-stdout"), tagged(text, "bash-stderr")].into_iter().flatten().map(str::trim_end);
+            ("shell", clean(&out.filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"), MOST_TOOL))
+        }
+        _ if text.is_empty() || from_the_program(text) => return None,
+        _ => ("you", typed(text)),
+    })
+}
+
+/// The row of a command that the person ran, with what came out of it.
+fn with_output(row: &Value, out: &str) -> Option<Value> {
+    let ran = row["text"].as_str().filter(|t| row["who"] == "you" && t.starts_with("! ") && !out.is_empty())?;
+    let mut row = row.clone();
+    row["text"] = json!(format!("{ran}\n{out}"));
+    Some(row)
+}
+
 /// What a tool is called here.
 fn called(tool: &str) -> String {
     if tool == QUESTION { "Question".into() } else { line(tool) }
@@ -132,7 +172,14 @@ impl Session {
                     self.rows.clear();
                     self.writing.clear();
                 }
-                let past: Vec<Value> = event["rows"].as_array().into_iter().flatten().flat_map(|m| self.past(m)).collect();
+                let mut past: Vec<Value> = Vec::new();
+                for row in event["rows"].as_array().into_iter().flatten().flat_map(|m| self.past(m)) {
+                    if row["who"] != "shell" {
+                        past.push(row);
+                    } else if let Some(all) = past.last().and_then(|last| with_output(last, row["text"].as_str()?)) {
+                        *past.last_mut().expect("it was there") = all;
+                    }
+                }
                 // What has come since stays after it.
                 let since = std::mem::take(&mut self.rows);
                 self.keep(past);
@@ -140,12 +187,14 @@ impl Session {
                 Some(self.whole())
             }
             "prompt" => {
-                let said = clean(text(), MOST_TEXT);
                 let who = match event["from"].as_str() {
                     Some("composer" | "bridge" | "sdk") => "you",
                     _ => "note",
                 };
-                let said = if who == "you" { said } else { line(&said) };
+                let said = match who {
+                    "you" => typed(text()),
+                    _ => unwrapped(text()).map_or_else(|| line(text().lines().find(|l| !l.trim().is_empty() && !l.starts_with('<')).unwrap_or("")), |(_, s)| line(&s)),
+                };
                 if said.trim().is_empty() {
                     return None;
                 }
@@ -160,7 +209,18 @@ impl Session {
                         self.wants = Value::Null;
                         (self.results(&event["content"]), false)
                     }
+                    // It says so in several rows.
+                    "compaction" if self.rows.back().is_some_and(|r| r["text"] == SHORTER) => return None,
                     "compaction" => (vec![json!({"key": uuid, "who": "note", "text": SHORTER, "ts": now})], false),
+                    door @ ("note" | "command") => {
+                        let row = match unwrapped(&words(&event["content"]))? {
+                            ("shell", out) => with_output(self.rows.back()?, &out)?,
+                            (who, text) if who == "note" || door == "command" => json!({"key": uuid, "who": who, "text": text, "ts": now}),
+                            // We have heard of it as it was typed.
+                            _ => return None,
+                        };
+                        (vec![row], false)
+                    }
                     _ => return None,
                 };
                 self.rows(rows, written)
@@ -189,16 +249,13 @@ impl Session {
                         new["ask"] = json!({"text": event["waitingFor"].as_str().map_or("something".into(), line)});
                     }
                 }
-                self.about.insert("state".into(), new["state"].clone());
-                self.about.insert("ask".into(), new["ask"].clone());
-                if state == "idle" && !self.writing.is_empty() {
-                    // It was stopped while it wrote.
-                    let (key, text) = (self.key(), std::mem::take(&mut self.writing));
-                    let stopped = json!({"key": self.key(), "who": "note", "text": "stopped", "ts": now});
-                    let rows = self.rows(vec![json!({"key": key, "who": "claude", "text": text, "ts": now}), stopped], true)?;
-                    new["rows"] = rows["rows"].clone();
+                if state == "working" && self.about.get("state").is_none_or(|s| s == "idle") && !self.writing.is_empty() {
+                    // Nothing came of what was written before.
+                    self.writing.clear();
                     new["written"] = json!(true);
                 }
+                self.about.insert("state".into(), new["state"].clone());
+                self.about.insert("ask".into(), new["ask"].clone());
                 Some(new)
             }
             "ask" => {
@@ -281,18 +338,11 @@ impl Session {
     /// Rows of a message from before we listened (`$.session.messages`).
     fn past(&mut self, m: &Value) -> Vec<Value> {
         let uuid = m["uuid"].as_str().map_or_else(|| self.key(), str::to_string);
-        let text = clean(m["text"].as_str().unwrap_or(""), MOST_TEXT);
-        let mut rows = Vec::new();
+        let text = m["text"].as_str().unwrap_or("");
         if m["role"] == "user" {
-            // The rest is between the program and the model.
-            let (who, text) = match text.trim_end() {
-                t if t.starts_with("[Request interrupted by user") => ("note", "stopped"),
-                t if t.starts_with("This session is being continued from a previous") => ("note", SHORTER),
-                t if t.is_empty() || from_the_program(t) => return rows,
-                t => ("you", t),
-            };
-            return vec![json!({"key": uuid, "who": who, "text": text, "ts": 0.0})];
+            return unwrapped(text).map(|(who, text)| json!({"key": uuid, "who": who, "text": text, "ts": 0.0})).into_iter().collect();
         }
+        let (text, mut rows) = (clean(text, MOST_TEXT), Vec::new());
         // Which is what Claude Code has it say after it was closed in between.
         if !text.trim().is_empty() && text != "No response requested." {
             rows.push(json!({"key": uuid, "who": "claude", "text": text.trim_end(), "ts": 0.0}));
@@ -377,12 +427,37 @@ mod tests {
         assert_eq!(other["ask"], json!({"text": "dialog open"}));
     }
 
+    fn row(door: &str, uuid: &str, text: &str) -> Value {
+        json!({"is": "row", "uuid": uuid, "door": door, "content": [{"type": "text", "text": text}]})
+    }
+
+    /// Claude Code says that it is idle first, and then what there was.
     #[test]
-    fn a_reply_that_was_stopped_stays() {
-        let mut s = after(&[json!({"is": "text", "text": "one two"})]);
-        let end = s.take(&json!({"is": "state", "status": "idle"}), 2.0).unwrap();
-        assert_eq!((&end["rows"][0]["text"], &end["written"], &end["state"]), (&json!("one two"), &json!(true), &json!("idle")));
-        assert_eq!(read(&s), ["claude one two", "note stopped"]);
+    fn a_reply_that_was_stopped_is_there_once() {
+        let mut s = after(&[json!({"is": "text", "text": "one two"}), json!({"is": "state", "status": "idle"}),
+            row("response", "a", "one two"), row("note", "b", "[Request interrupted by user]"), row("note", "c", "<system-reminder>x</system-reminder>")]);
+        assert_eq!((read(&s), s.whole().get("write")), (vec!["claude one two".to_string(), "note stopped".into()], None));
+        // One that left no row is not the beginning of the next.
+        s.take(&json!({"is": "text", "text": "lost"}), 3.0);
+        s.take(&json!({"is": "state", "status": "idle"}), 3.0);
+        assert_eq!(s.take(&json!({"is": "state", "status": "busy"}), 4.0), Some(json!({"state": "working", "written": true})));
+        assert!(s.whole().get("write").is_none());
+    }
+
+    #[test]
+    fn what_claude_code_wraps_is_unwrapped() {
+        let task = "<task-notification>\n<task-id>b1</task-id>\n<summary>Background command \"Build it\" completed (exit code 0)</summary>\n</task-notification>";
+        let paste = "\n\n<pasted_content id=\"446a\">\nline 0\n  line 1\n</pasted_content id=\"446a\">\n What is this?";
+        let (ran, out) = ("<bash-input> ls</bash-input>", "<bash-stdout>a\nb</bash-stdout><bash-stderr>oh</bash-stderr>");
+        let told = ["note Background command \"Build it\" completed (exit code 0)", "you line 0\n  line 1\n What is this?", "you ! ls\na\nb\noh"];
+        let live = after(&[json!({"is": "prompt", "text": task, "from": "task-notification"}), json!({"is": "prompt", "text": paste, "from": "composer"}),
+            row("command", "a", ran), row("command", "b", out), row("command", "c", "<command-name>/clear</command-name>"),
+            row("compaction", "d", "Conversation compacted"), row("compaction", "e", "This session is being continued")]);
+        assert_eq!(read(&live)[..3], told);
+        assert_eq!(read(&live)[3..], ["note the conversation was made shorter"]);
+        let said = |uuid: &str, text: &str| json!({"role": "user", "uuid": uuid, "text": text, "toolUses": []});
+        let past = after(&[json!({"is": "past", "rows": [said("1", task), said("2", paste), said("3", ran), said("4", out)]})]);
+        assert_eq!(read(&past), told);
     }
 
     #[test]
