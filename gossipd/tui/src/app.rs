@@ -94,7 +94,7 @@ pub enum Tag {
     Ticket,
     Added,
     Removed(String),
-    Sent { to: String, text: String },
+    Sent { to: String, name: String, text: String },
     /// Say this if it worked, with `{field}` filled in from the answer.
     Say(&'static str),
     Done(String),
@@ -235,12 +235,20 @@ impl Talk {
             self.back.clear();
             return self.give_back(text);
         };
-        let rest = rest.trim_start_matches('\n').to_string();
+        // Whoever went on writing at the end of those has that line whole.
+        let line = if self.back.is_empty() { 0 } else { rest.find('\n').unwrap_or(rest.len()) };
+        let (more, rest) = rest.split_at(line);
+        let (more, rest) = (more.to_string(), rest.trim_start_matches('\n').to_string());
+        self.back += &more;
+        // And goes on where they were.
+        let (at, left) = (self.draft.at, self.draft.text.len() - self.draft.at);
+        let before = !self.back.is_empty() && at < self.back.len();
         if !self.back.is_empty() {
             self.back.push('\n');
         }
         self.back.push_str(text);
         self.draft = Edit::new(&if rest.is_empty() { self.back.clone() } else { format!("{}\n{rest}", self.back) });
+        self.draft.at = if before { at } else { self.draft.text.len() - left.min(rest.len()) };
     }
 }
 
@@ -402,6 +410,8 @@ pub struct App {
     /// What the person is called.
     pub name: String,
     pub linked: bool,
+    /// Since when, or the last time.
+    linked_at: f64,
     pub focused: bool,
     /// The colour behind pictures, if there can be any.
     pub paper: Option<[u8; 3]>,
@@ -471,6 +481,7 @@ impl App {
             me,
             name: "You".into(),
             linked: false,
+            linked_at: 0.0,
             focused: true,
             paper: None,
             copied: None,
@@ -535,6 +546,7 @@ impl App {
             }
             Event::Linked => {
                 self.linked = true;
+                self.linked_at = self.now;
                 (self.files_asked, self.older_asked) = (false, false);
                 // What changed meanwhile did not change now.
                 self.trust = None;
@@ -584,6 +596,7 @@ impl App {
             }
         }
         self.follow_sessions();
+        self.slash = self.slash.min(self.slashes().len().saturating_sub(1));
         if self.stale && !self.asked && self.linked {
             (self.stale, self.asked) = (false, true);
             self.ask(Tag::People, "contact/list", json!({}));
@@ -594,7 +607,7 @@ impl App {
     /// When to draw again by ourselves, in seconds; `None` if nothing changes.
     pub fn next_frame(&self) -> Option<f64> {
         let ends = self.toast.as_ref().map(|t| t.until - self.now).filter(|d| *d > 0.0);
-        self.time_runs().chain(ends).min_by(f64::total_cmp).map(|d| d + 0.01)
+        self.time_runs().chain(ends).chain(self.sessions_settle()).min_by(f64::total_cmp).map(|d| d + 0.01)
     }
 
     // ---- looking things up
@@ -874,7 +887,7 @@ impl App {
             KeyCode::Char('o') if ctrl => return self.act(Action::SendFile),
             KeyCode::Char('x') if ctrl && self.over.is_none() && self.reading().is_some() => {
                 let id = self.reading().map(|s| s.id.clone()).unwrap_or_default();
-                return self.stop_session(&id);
+                return self.stop_sessions(&[id]);
             }
             KeyCode::Char('y') if ctrl && self.over.is_none() && self.current.is_some() => return self.copy(),
             KeyCode::F(1) => return self.page(Page::Help),
@@ -964,13 +977,13 @@ impl App {
     }
 
     fn paste(&mut self, p: String) {
-        let p = text::clean(&p.replace("\r\n", "\n").replace('\r', "\n"));
+        let p = text::safe(&p.replace("\r\n", "\n").replace('\r', "\n"), "\t");
         // The frame of our own ticket page, if it was selected there.
         let p = if p.trim_start_matches(['│', ' ']).starts_with("gossip:") { p.replace('│', " ") } else { p };
         // One that was copied off a screen may have come apart into lines.
         let p = if is_ticket(&p) { p.split_whitespace().collect() } else { p };
         if let Some(Over::Find { edit, .. } | Over::Ask { edit, .. }) = &mut self.over {
-            return edit.insert(p.trim());
+            return edit.insert(text::clean(&p).trim());
         }
         if let Some(Over::Send(form)) = &mut self.over {
             if paths::dropped(&p).is_some() && form.packing.is_none() {
@@ -1122,7 +1135,8 @@ impl App {
         if done {
             // Where the command was typed; opening someone may have moved us.
             self.slash = 0;
-            for e in self.talks.values_mut().map(|t| &mut t.draft).chain([&mut self.loose]) {
+            let ours = self.talks.iter_mut().filter(|(id, _)| !id.starts_with(VIEW));
+            for e in ours.map(|(_, t)| &mut t.draft).chain([&mut self.loose]) {
                 if e.text == line || (e.text.starts_with('/') && line.starts_with(&e.text)) {
                     e.take();
                 }
@@ -1503,8 +1517,9 @@ impl App {
             Err(e) => {
                 match tag {
                     // Give the text back rather than losing it.
-                    Tag::Sent { to, text } => {
-                        self.talks.entry(to).or_default().give_back(&text);
+                    Tag::Sent { to, name, text } => {
+                        self.returned(to, &name, &text);
+                        return self.warn(format!("Not sent to {name}: {e}"));
                     }
                     _ if !self.linked && !matches!(tag, Tag::Say(_) | Tag::Done(_) | Tag::Added | Tag::Removed(_) | Tag::Ticket) => return,
                     // An older daemon doesn't keep read marks.

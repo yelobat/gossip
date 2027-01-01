@@ -103,12 +103,24 @@ impl TrustFile {
         let out = f(&mut all);
         let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?;
-        let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &self.path));
+        let written = std::fs::write(&tmp, bytes).and_then(|()| replace(&tmp, &self.path));
         if let Err(e) = written {
             std::fs::remove_file(&tmp).ok();
             return Err(err(e));
         }
         Ok(out)
+    }
+}
+
+/// Windows refuses to replace a file while somebody reads it, which is short.
+fn replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut left = if cfg!(windows) { 50 } else { 0 };
+    loop {
+        match std::fs::rename(from, to) {
+            Err(_) if left > 0 => left -= 1,
+            done => return done,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 

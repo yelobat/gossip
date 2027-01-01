@@ -1758,8 +1758,22 @@ fn what_is_written_to_a_session_reaches_the_plugin() {
         person.request("shutdown", json!({})).unwrap();
         drop(agent);
     }
+    // It says what it got: that doesn't go back to who wrote it when it ends.
+    let _agent = Agent::in_session("claude", &dir, port, "s-9", &run);
+    let (person, notes) = person(&dir);
+    seen(&person, &|all| all.is_object());
+    person.request("session/send", json!({"id": "s-1", "text": "Last"})).unwrap();
+    seen(&person, &|all| all["waiting"] == json!(["Last"]));
     drop(stdin);
     assert!(helper.wait().unwrap().success());
+    loop {
+        let note = notes.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(note.method, "session/lost");
+        if note.method == "session/gone" {
+            break;
+        }
+    }
+    person.request("shutdown", json!({})).unwrap();
 }
 
 /// What our plugin starts beside a session: it waits for a gossip to run, and

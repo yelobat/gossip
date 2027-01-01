@@ -686,7 +686,7 @@ fn talk_keys(app: &App) -> &'static [(&'static str, &'static str)] {
         &[("↑ ↓", "choose"), ("Tab, Enter", "fill in")]
     } else if !app.slashes().is_empty() {
         &[("↑ ↓", "choose"), ("Tab", "fill in"), ("Enter", "run")]
-    } else if app.reading().is_some_and(|s| s.here() && s.state != "idle") {
+    } else if app.reading().is_some_and(|s| s.here() && s.no().is_none() && s.state != "idle") {
         &[("Esc", "back"), ("Ctrl+X", "stop it"), ("Tab", "what it did"), ("↑ ↓", "scroll"), ("Ctrl+Y", "copy the code"), ("Ctrl+K", "find"), ("F1", "all keys")]
     } else if app.reading().is_some() {
         &[("Esc", "back"), ("Tab", "what it did"), ("↑ ↓", "scroll"), ("Ctrl+Y", "copy the code"), ("Ctrl+K", "find"), ("F1", "all keys")]
@@ -750,7 +750,8 @@ fn compose(app: &App, pen: &mut Pen, p: &Places) -> Option<(u16, u16)> {
     let from = (on + 1).saturating_sub(height);
     let x = pen.put(r.x, r.y + edge, "› ", t.dim(), 2);
     for (i, row) in rows.iter().skip(from).take(height).enumerate() {
-        pen.put(x, r.y + edge + i as u16, &draft.text[row.clone()], t.text(), width as u16);
+        // A tab is one column here, as it is one letter to the cursor.
+        pen.put(x, r.y + edge + i as u16, &draft.text[row.clone()].replace('\t', " "), t.text(), width as u16);
     }
     let column = text::width(&draft.text[rows[on].start..draft.at]).min(width) as u16;
     Some(((x + column).min(app.size.0 - 1), r.y + edge + (on - from) as u16))

@@ -438,12 +438,46 @@ TITLE is a string, or a function that returns it.  Each choice is
                 pos next)))
       same)))
 
+(defvar-local gossip-ui--owed 0 "How far what can be undone has moved without `gossip-ui--move-undo' doing so.")
+
+(defun gossip-ui--move-undo (by)
+  "What can be undone in the line being written is BY letters further down.
+While a letter waits for its accent, an input method has put the list of it
+aside; then this is done before the next command."
+  (setq by (+ by gossip-ui--owed))
+  (if (not (listp buffer-undo-list)) (setq gossip-ui--owed by)
+    (setq gossip-ui--owed 0)
+    (unless (zerop by)
+      (cl-loop for cell on buffer-undo-list for e = (car cell)
+               do (pcase e
+                    ((pred integerp) (setcar cell (+ e by)))
+                    (`(,(and beg (pred integerp)) . ,(and end (pred integerp))) (setcar e (+ beg by)) (setcdr e (+ end by)))
+                    (`(,(pred stringp) . ,at) (setcdr e (if (< at 0) (- at by) (+ at by))))
+                    (`(nil ,_ ,_ ,beg . ,end) (setcar (nthcdr 3 e) (+ beg by)) (setcdr (nthcdr 3 e) (+ end by)))
+                    (`(apply ,(pred integerp) ,beg ,end . ,_) (setcar (nthcdr 2 e) (+ beg by)) (setcar (nthcdr 3 e) (+ end by))))))))
+
+(defun gossip-ui--moved (by)
+  "The line being written is BY letters further down: tell who goes by numbers."
+  (gossip-ui--move-undo by)
+  (when isearch-mode (setq isearch-opoint (+ isearch-opoint by)))
+  (let ((here (current-buffer)) (list (get-buffer "*Completions*")))
+    (when list
+      (with-current-buffer list
+        (when (eq completion-reference-buffer here)
+          (setq completion-base-position (mapcar (lambda (p) (if (integerp p) (+ p by) p)) completion-base-position)))))))
+
 (defun gossip-ui--redraw (draw &optional part)
   "Call DRAW to replace what is drawn, keeping everyone's place.
 With PART, only what is after that position is drawn again.
 What is being written stays, and so does the way windows are scrolled:
 unless they show the end, which they then still do.  Nothing at all
 happens if DRAW fails, or draws what is there already."
+  (save-restriction
+    (widen)
+    (gossip-ui--redraw-1 draw part)))
+
+(defun gossip-ui--redraw-1 (draw part)
+  "Do what `gossip-ui--redraw' says with DRAW and PART."
   (let ((here (gossip-ui--place (point)))
         (mark (and (mark t) (gossip-ui--place (mark t))))
         (windows (mapcar (lambda (w)
@@ -453,7 +487,7 @@ happens if DRAW fails, or draws what is there already."
         (from (or part (point-min)))
         (old (copy-marker (or part (point-min)) t))
         (end (copy-marker (or gossip-ui--input (point-max)) t))
-        (undo buffer-undo-list)
+        (undo buffer-undo-list) (input (and gossip-ui--input (marker-position gossip-ui--input)))
         (inhibit-read-only t)
         (inhibit-modification-hooks t)
         deactivate-mark new)
@@ -472,9 +506,8 @@ happens if DRAW fails, or draws what is there already."
     (set-marker old nil)
     (set-marker end nil)
     (set-buffer-modified-p nil)
-    ;; ponytail: undo in the line being written ends at each new message;
-    ;; keeping it would mean moving every recorded position.
-    (setq buffer-undo-list (if (and new (not (eq undo t))) nil undo))
+    (setq buffer-undo-list undo)
+    (when input (gossip-ui--moved (- gossip-ui--input input)))
     (when new
       (setq gossip-ui--drawn (unless part new))
       (goto-char (gossip-ui--find here))
@@ -864,23 +897,33 @@ DAY is the last message before it that somebody wrote."
 
 (defun gossip-ui--draft ()
   "What is written but not sent."
-  (buffer-substring-no-properties gossip-ui--input (point-max)))
+  (save-restriction
+    (widen)
+    (buffer-substring-no-properties gossip-ui--input (point-max))))
 
 (defun gossip-ui--show-hint (&rest _)
   "Say whom one writes to, while nothing is written."
   (when gossip-ui--hint
     (move-overlay gossip-ui--hint (point-max) (point-max))
     (overlay-put gossip-ui--hint 'after-string
-                 (when (= gossip-ui--input (point-max))
-                   (let ((hint (gossip-ui--dim (format "Message %s" (gossip-ui--line (or (plist-get (gossip-talks--writes-to) :name)
-                                                                                               gossip--chat-peer-name))))))
+                 (when-let* (((= gossip-ui--input (point-max)))
+                             (name (or (plist-get (gossip-talks--writes-to) :name) gossip--chat-peer-name)))
+                   (let ((hint (gossip-ui--dim (format "Message %s" (gossip-ui--line name)))))
                      ;; Or the cursor would come after it.
                      (put-text-property 0 1 'cursor t hint)
                      hint)))))
 
+(defconst gossip-ui--writers
+  '(self-insert-command yank yank-pop clipboard-yank xterm-paste quoted-insert insert-char
+    newline newline-and-indent electric-newline-and-maybe-indent default-indent-new-line open-line)
+  "Commands that write where the cursor is.")
+
 (defun gossip-ui--write-at-the-end ()
   "Typing anywhere in a conversation writes on its last line."
-  (when (and (memq this-command '(self-insert-command yank)) (< (point) gossip-ui--input))
+  (gossip-ui--move-undo 0)
+  (when (and (memq this-command gossip-ui--writers) (< (point) gossip-ui--input))
+    ;; With `delete-selection-mode' it would replace what is between here and there.
+    (deactivate-mark)
     (goto-char (point-max))))
 
 (defun gossip-chat-send ()
@@ -904,19 +947,29 @@ DAY is the last message before it that somebody wrote."
       (gossip-ui--ask
        'msg/send (list :to gossip--chat-peer-id :kind "chat" :body body) #'ignore
        (lambda (err)
-         (when (buffer-live-p buffer)
-           (with-current-buffer buffer
-             (gossip-ui--give-back body)))
+         (if (buffer-live-p buffer) (with-current-buffer buffer (gossip-ui--give-back body))
+           (kill-new body))
          (message "gossip: not sent: %s" (plist-get err :message))))))))
 
 (defun gossip-ui--give-back (text)
   "Put TEXT, which was not sent, before what is being written.
 It goes after any that came back earlier."
+  (save-restriction
+    (widen)
+    (gossip-ui--give-back-1 text)))
+
+(defun gossip-ui--give-back-1 (text)
+  "Do what `gossip-ui--give-back' says with TEXT."
   (unless (string-prefix-p gossip-ui--back (gossip-ui--draft))
     (setq gossip-ui--back ""))
-  (let* ((at (+ gossip-ui--input (length gossip-ui--back)))
-         ;; Whoever is writing goes on where they were.
-         (after (and (>= (point) gossip-ui--input) (- (point-max) (max at (point))))))
+  (let* ((at (if (string-empty-p gossip-ui--back) (marker-position gossip-ui--input)
+               ;; Whoever went on writing at the end of those has that line whole.
+               (save-excursion
+                 (goto-char (+ gossip-ui--input (length gossip-ui--back)))
+                 (skip-chars-forward "^\n")
+                 (point))))
+         ;; And goes on where they were.
+         (after (and (>= (point) at) (- (point-max) (point)))))
     (save-excursion
       (goto-char at)
       (insert (if (string-empty-p gossip-ui--back) "" "\n") text)
@@ -1014,6 +1067,8 @@ See `gossip-ui--answer'."
 
 (defun gossip-ui--ask (method params then &optional else)
   "Ask the daemon METHOD with PARAMS without waiting; call THEN or ELSE."
+  ;; What is no letter, such as a byte out of a log, can't be sent.
+  (setq params (mapcar (lambda (v) (if (stringp v) (replace-regexp-in-string "[\x3fff80-\x3fffff\xd800-\xdfff]" "\ufffd" v) v)) params))
   (when (gossip--live-p)
     (jsonrpc-async-request
      gossip--connection method params

@@ -3011,7 +3011,7 @@ fn the_owner_writes_to_a_session() {
     assert_eq!((&list[0]["takes"], &list[1]["takes"]), (&json!(true), &Value::Null));
 
     app.request("session/send", json!({"id": "s-1", "text": "Now this\n  and that \n"}));
-    assert_eq!(one.wait_notification(Duration::from_secs(5), |m, _| m == "session/send"), json!({"text": "Now this\n  and that"}));
+    assert_eq!(one.wait_notification(Duration::from_secs(5), |m, _| m == "session/send"), json!({"n": 1, "text": "Now this\n  and that"}));
     app.request("session/stop", json!({"id": "s-1"}));
     assert_eq!(one.wait_notification(Duration::from_secs(5), |m, _| m == "session/stop"), json!({}));
 
@@ -3033,6 +3033,7 @@ fn the_owner_writes_to_a_session() {
     let mut no = |method: &str, params: Value| app.request_err(method, params)["message"].as_str().unwrap().to_string();
     assert!(no("session/stop", json!({"id": "s-1"})).contains("does nothing now"));
     assert!(no("session/send", json!({"id": "s-1", "text": " \n"})).contains("nothing in it"));
+    assert!(no("session/send", json!({"id": "s-1", "text": "\0 \u{1b}"})).contains("nothing in it"));
     assert!(no("session/send", json!({"id": "s-1"})).contains("nothing in it"));
     assert!(no("session/send", json!({"id": "s-1", "text": "x".repeat(200_001)})).contains("too long"));
     for method in ["session/send", "session/stop"] {
@@ -3048,6 +3049,33 @@ fn the_owner_writes_to_a_session() {
         c.request("identity/get", json!({}));
         assert!(!c.stash.iter().any(|n| n["method"].as_str().is_some_and(|m| m.starts_with("session/"))));
     }
+    app.shutdown();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The helper of a session may be gone before it has read what was passed on.
+/// Whoever wrote it, and nobody else, has it back then.
+#[test]
+fn what_a_session_never_got_goes_back_to_who_wrote_it() {
+    let dir = std::env::temp_dir().join(format!("gossipd-it-lost-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut app = Daemon::spawn(&dir, 0);
+    let mut other = Daemon::attach(&dir);
+    let mut one = Daemon::claude(&dir, "s-1");
+    one.request("session/update", json!({"fresh": true, "name": "engine", "state": "working", "takes": true}));
+    for text in ["one", "two", "three"] {
+        app.request("session/send", json!({"id": "s-1", "text": text}));
+    }
+    other.request("session/send", json!({"id": "s-1", "text": "mine"}));
+    one.request("session/update", json!({"got": 1, "waiting": ["one"]}));
+    drop(one);
+    let mut lost = |c: &mut Daemon| {
+        c.wait_notification(Duration::from_secs(5), |m, _| m == "session/gone");
+        c.request("session/list", json!({}));
+        c.stash.iter().filter(|n| n["method"] == "session/lost").map(|n| n["params"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(lost(&mut app), ["two", "three"].map(|text| json!({"id": "s-1", "name": "engine", "text": text})));
+    assert_eq!(lost(&mut other), [json!({"id": "s-1", "name": "engine", "text": "mine"})]);
     app.shutdown();
     std::fs::remove_dir_all(&dir).ok();
 }

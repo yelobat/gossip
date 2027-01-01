@@ -12,7 +12,8 @@ pub fn clean(s: &str) -> String {
     safe(s, "    ")
 }
 
-fn safe(s: &str, tab: &str) -> String {
+/// The same, with each tab as `tab`.
+pub fn safe(s: &str, tab: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

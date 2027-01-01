@@ -164,17 +164,39 @@ impl App {
             Some(id) => ("session/send", json!({"id": id, "text": text})),
             None => ("msg/send", json!({"to": to, "body": text})),
         };
-        self.ask(Tag::Sent { to, text }, method, params);
+        self.ask(Tag::Sent { name: self.names(std::slice::from_ref(&to), usize::MAX), to, text }, method, params);
     }
 
-    pub(super) fn stop_session(&mut self, id: &str) {
-        let Some(s) = self.session(id) else { return };
-        let (name, idle) = (s.name.clone(), s.state == "idle");
-        match s.no() {
-            Some(no) => self.warn(no),
-            None if idle => self.say(format!("{name} does nothing now")),
-            None if self.cut_off() => {}
-            None => self.ask(Tag::Done(format!("Told {name} to stop")), "session/stop", json!({"id": id})),
+    /// `text` was not sent: it is where one writes to them, also to a session
+    /// that is gone by now.
+    pub(super) fn returned(&mut self, to: String, name: &str, text: &str) {
+        if let Some(id) = to.strip_prefix(VIEW).filter(|id| self.session(id).is_none()) {
+            self.set_session(&json!({"id": id, "name": name, "state": ENDED}));
+        }
+        self.talks.entry(to).or_default().give_back(text);
+    }
+
+    pub(super) fn stop_sessions(&mut self, ids: &[String]) {
+        let (mut stop, mut names, mut said) = (Vec::new(), Vec::new(), Vec::new());
+        for s in ids.iter().filter_map(|id| self.session(id)) {
+            match s.no() {
+                Some(no) => said.push(no),
+                None if s.state == "idle" => said.push(format!("{} does nothing now", s.name)),
+                None => {
+                    stop.push(s.id.clone());
+                    names.push(s.name.clone());
+                }
+            }
+        }
+        if stop.is_empty() {
+            return self.warn(said.join(". "));
+        }
+        if self.cut_off() {
+            return;
+        }
+        said.insert(0, format!("Told {} to stop", join(&names, usize::MAX)));
+        for id in stop {
+            self.ask(Tag::Done(said.join(". ")), "session/stop", json!({"id": id}));
         }
     }
 
@@ -190,8 +212,17 @@ impl App {
     pub(super) fn set_sessions(&mut self, v: &Value) {
         self.sessions_known = true;
         let list = v.as_array().map_or(&[][..], |l| l);
-        self.sessions.iter_mut().filter(|o| !list.iter().any(|v| v["id"] == o.id)).for_each(Session::end);
+        // Its helper links again a moment after us: until then it isn't over.
+        let soon = self.sessions_settle().is_some();
+        let gone = self.sessions.iter_mut().filter(|o| !list.iter().any(|v| v["id"] == o.id));
+        gone.filter(|o| !(soon && o.state == AWAY)).for_each(Session::end);
         list.iter().for_each(|v| self.set_session(v));
+    }
+
+    /// In how many seconds those not heard of since we linked are over.
+    pub(super) fn sessions_settle(&self) -> Option<f64> {
+        let left = self.linked_at + SETTLE - self.now;
+        (self.linked && left > 0.0 && self.sessions.iter().any(|s| s.state == AWAY)).then_some(left)
     }
 
     /// Whoever reads further up in the session in view has the same on the first
@@ -258,7 +289,12 @@ impl App {
         match method {
             "session/changed" => self.set_session(p),
             "session/rows" => self.set_seen(&s(p, "id"), p, false),
-            "session/gone" => self.sessions.iter_mut().filter(|o| p["id"] == o.id).for_each(Session::end),
+            "session/gone" => self.keeping_place(|app, _| app.sessions.iter_mut().filter(|o| p["id"] == o.id).for_each(Session::end)),
+            "session/lost" => {
+                let name = text::line(&s(p, "name"));
+                self.returned(format!("{VIEW}{}", s(p, "id")), &name, &s(p, "text"));
+                self.warn(format!("{name} ended before it got what you wrote. It is kept there"));
+            }
             _ => {}
         }
     }
@@ -281,9 +317,17 @@ impl App {
     pub(super) fn follow_sessions(&mut self) {
         let view = self.current.clone();
         let read = |s: &Session| view.as_deref().and_then(|v| v.strip_prefix(VIEW)) == Some(&s.id);
-        self.sessions.retain(|s| s.here() || read(s));
+        // What one wrote to it, or writes just now, may be nowhere else.
+        let writes = |s: &Session| {
+            let to = format!("{VIEW}{}", s.id);
+            self.talks.get(&to).is_some_and(|t| !t.draft.text.is_empty()) || matches!(&self.over, Some(Over::Ask { what: What::Tell { to: all }, .. }) if all.contains(&to))
+        };
+        self.sessions.retain(|s| s.here() || read(s) || writes(s));
         if !self.linked || !self.sessions_known {
             return;
+        }
+        if self.sessions_settle().is_none() {
+            self.sessions.iter_mut().filter(|s| s.state == AWAY).for_each(Session::end);
         }
         let mut asks = Vec::new();
         for s in self.sessions.iter_mut().filter(|s| s.here()) {
@@ -309,6 +353,8 @@ impl App {
 
 const ENDED: &str = "ended";
 const AWAY: &str = "not connected";
+/// The helpers of the sessions link again within so many seconds.
+const SETTLE: f64 = 5.0;
 
 impl Session {
     pub fn ended(&self) -> bool {
@@ -321,9 +367,9 @@ impl Session {
     }
 
     /// Why nothing can be written to it, if so.
-    pub(super) fn no(&self) -> Option<String> {
+    pub fn no(&self) -> Option<String> {
         match self.takes {
-            _ if self.ended() => Some("It ended".into()),
+            _ if self.ended() => Some(format!("{} ended", self.name)),
             true => None,
             false => Some(format!("{} runs with an older version of gossip. Start it again to write to it here", self.name)),
         }

@@ -52,6 +52,9 @@ struct Session {
     /// It takes what the person writes here, and what of that has not gone in.
     takes: bool,
     waiting: Value,
+    /// What was passed on to its helper, which hasn't said that it got it: the
+    /// number, the app that it came from, and the text.
+    on_its_way: Vec<(u64, u64, String)>,
     /// Its commands, with what each does.
     commands: Value,
     /// What the person's apps were told last.
@@ -64,6 +67,7 @@ pub struct Sessions {
     all: Vec<(u64, Session)>,
     /// Who reads along, by client, and in which ones.
     watchers: HashSet<(u64, String)>,
+    sent: u64,
 }
 
 fn first_line(s: &str) -> String {
@@ -195,12 +199,17 @@ pub fn update(shared: &Shared, client: u64, id: &str, said: &Value) -> Result<Va
             Some(at) => at,
             None if said["fresh"] != true => return Err("tell everything first, with fresh".into()),
             None => {
-                sessions.all.retain(|(_, s)| s.id != id);
+                while let Some(old) = sessions.all.iter().position(|(_, s)| s.id == id) {
+                    lost(shared, sessions.all.remove(old).1);
+                }
                 sessions.all.push((client, Session { id: id.into(), state: "idle".into(), ..Default::default() }));
                 sessions.all.len() - 1
             }
         };
         sessions.all[at].1.take(said);
+        if let Some(got) = said["got"].as_u64() {
+            sessions.all[at].1.on_its_way.retain(|(n, ..)| *n > got);
+        }
         let mut note = json!({"id": id});
         for key in ["rows", "write", "written", "waiting", "commands", "fresh"] {
             if !said[key].is_null() {
@@ -238,9 +247,10 @@ pub fn watch(shared: &Shared, client: u64, params: &Value) -> Result<Value, Stri
 
 /// The person writes to a session, or stops what it does: its helper passes
 /// that on. What came of it is in what the helper tells then.
-pub fn order(shared: &Shared, method: &str, params: &Value) -> Result<Value, String> {
-    let sessions = shared.sessions.lock().unwrap();
-    let (helper, s) = sessions.all.iter().find(|(_, s)| params["id"] == s.id).ok_or("that session is gone")?;
+pub fn order(shared: &Shared, client: u64, method: &str, params: &Value) -> Result<Value, String> {
+    let mut sessions = shared.sessions.lock().unwrap();
+    let n = sessions.sent + 1;
+    let (helper, s) = sessions.all.iter_mut().find(|(_, s)| params["id"] == s.id).ok_or("that session is gone")?;
     if !s.takes {
         return Err(format!("{} runs with an older version of gossip. Start it again to write to it here", s.name));
     }
@@ -248,12 +258,23 @@ pub fn order(shared: &Shared, method: &str, params: &Value) -> Result<Value, Str
     let order = match method {
         "session/stop" if s.state == "idle" => return Err(format!("{} does nothing now", s.name)),
         "session/stop" => json!({}),
-        _ if text.is_empty() => return Err("there is nothing in it".into()),
+        _ if text.chars().all(|c| c.is_whitespace() || c.is_control()) => return Err("there is nothing in it".into()),
         _ if text.chars().count() > MOST_SENT => return Err(format!("that is too long: {MOST_SENT} letters at most")),
-        _ => json!({"text": text}),
+        _ => {
+            s.on_its_way.push((n, client, text.to_string()));
+            json!({"n": n, "text": text})
+        }
     };
     shared.notifier.notify_client(*helper, method, order);
+    sessions.sent = n;
     Ok(json!({"ok": true}))
+}
+
+/// `s` is gone: what its helper never got goes back to those who wrote it.
+fn lost(shared: &Shared, s: Session) {
+    for (_, app, text) in s.on_its_way {
+        shared.notifier.notify_client(app, "session/lost", json!({"id": s.id, "name": s.name, "text": text}));
+    }
 }
 
 /// `client` has disconnected.
@@ -262,7 +283,12 @@ pub fn left(shared: &Shared, client: u64) {
         let mut sessions = shared.sessions.lock().unwrap();
         sessions.watchers.retain(|(c, _)| *c != client);
         let at = sessions.all.iter().position(|(c, _)| *c == client);
-        let gone = at.map(|at| sessions.all.remove(at).1.id);
+        let gone = at.map(|at| {
+            let s = sessions.all.remove(at).1;
+            let id = s.id.clone();
+            lost(shared, s);
+            id
+        });
         sessions.watchers.retain(|(_, id)| Some(id) != gone.as_ref());
         gone
     };

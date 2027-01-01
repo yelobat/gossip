@@ -150,6 +150,8 @@ fn a_session_that_ended_can_still_be_read() {
     let (tag, _) = d.take("session/list").unwrap();
     d.go(Event::Reply(tag, Err("unknown method: session/list".into())));
     d.misses("unknown");
+    d.app.now += 6.0;
+    d.go(Event::Tick);
     d.sees("physics  ended");
 }
 
@@ -275,6 +277,20 @@ fn commands_of_a_session() {
         assert_eq!(d.take("session/send").unwrap().1["text"], line);
     }
     assert!(d.app.over.is_none() && d.other.is_empty());
+    // There are fewer now: one of them is still the one that is chosen.
+    d.typed("/re");
+    d.key(KeyCode::Down, NONE);
+    d.note("session/rows", json!({"id": "s-1", "commands": [["rename", "Another name"]]}));
+    d.key(KeyCode::Enter, NONE);
+    d.sees("› /rename");
+    // One of ours elsewhere has nothing to do with it.
+    d.app.talks.get_mut("session:s-1").unwrap().draft.take();
+    d.typed("/help");
+    d.key(KeyCode::Esc, NONE);
+    to(&mut d, "mira");
+    keys(&mut d, "\n");
+    d.enter("/help");
+    assert_eq!(d.app.talks["session:s-1"].draft.text, "/help");
 }
 
 #[test]
@@ -321,10 +337,49 @@ fn stopping_a_session() {
     assert!(d.take("session/stop").is_none());
     d.sees("physics does nothing now");
 
+    // One from before the update can't be.
+    d.note("session/changed", json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "working", "last": "", "ts": 5.0}));
+    d.app.toast = None;
+    d.misses("Ctrl+X");
+
     let mut d = desk(120);
     to(&mut d, "physics");
     keys(&mut d, "x");
     assert_eq!(d.take("session/stop").unwrap().1, json!({"id": "s-1"}));
+}
+
+#[test]
+fn stopping_several_sessions() {
+    let mut d = desk(120);
+    for (id, name, state) in [("s-3", "marsh", "idle"), ("s-4", "hill", "working")] {
+        d.note("session/changed", json!({"id": id, "name": name, "folder": "/x", "state": state, "last": "", "ts": 5.0, "takes": true}));
+    }
+    for name in ["hill", "marsh", "physics"] {
+        to(&mut d, name);
+        keys(&mut d, "m");
+    }
+    keys(&mut d, "x");
+    let (tag, one) = d.take("session/stop").unwrap();
+    assert_eq!((one, d.take("session/stop").unwrap().1), (json!({"id": "s-4"}), json!({"id": "s-1"})));
+    d.go(Event::Reply(tag, Ok(json!({"ok": true}))));
+    d.sees("Told hill and physics to stop. marsh does nothing now");
+    assert!(d.app.status.marked.is_empty());
+}
+
+/// The cursor goes to the next line then, and the key was meant for this one.
+#[test]
+fn a_session_that_ends_just_before_the_key() {
+    let mut d = desk(120);
+    d.note("session/changed", json!({"id": "s-3", "name": "quarry", "folder": "/x", "state": "working", "last": "", "ts": 5.0, "takes": true}));
+    to(&mut d, "physics");
+    d.note("session/gone", json!({"id": "s-1"}));
+    assert!(here(&mut d).contains("quarry"), "{}", here(&mut d));
+    keys(&mut d, "x");
+    assert!(d.take("session/stop").is_none());
+    d.sees("What you pointed at is gone");
+    d.app.now += 1.5;
+    keys(&mut d, "x");
+    assert_eq!(d.take("session/stop").unwrap().1, json!({"id": "s-3"}));
 }
 
 #[test]
@@ -373,6 +428,18 @@ fn while_the_daemon_is_away_nothing_is_said_to_be_over() {
     answer(&mut d);
     d.key(KeyCode::Enter, NONE);
     assert_eq!(d.take("session/send").unwrap().1["text"], "In the meantime");
+    // Its helper links again a moment after us: until then it isn't over.
+    d.go(Event::Lost);
+    d.go(Event::Linked);
+    let (tag, _) = d.take("session/list").unwrap();
+    d.go(Event::Reply(tag, Ok(json!([]))));
+    d.sees("physics  not connected");
+    d.sees("you  waiting");
+    assert!(d.app.next_frame().is_some());
+    d.app.now += 6.0;
+    d.go(Event::Tick);
+    d.sees("physics  ended");
+    d.sees("you  not sent");
 }
 
 #[test]
@@ -383,9 +450,89 @@ fn a_draft_outlives_its_session() {
     d.sees("› A long thought");
     d.sees("you  not sent");
     d.key(KeyCode::Enter, NONE);
-    d.sees("It ended");
+    d.sees("physics ended");
     d.sees("› A long thought");
     assert!(d.take("session/send").is_none());
+    // It stays on the page for as long as that is there.
+    d.key(KeyCode::Esc, NONE);
+    to(&mut d, "physics");
+    keys(&mut d, "\n");
+    d.sees("› A long thought");
+    d.key(KeyCode::Char('u'), CTRL);
+    d.key(KeyCode::Esc, NONE);
+    assert!(!text(&mut d).contains("physics"));
+}
+
+/// What it never got is where one writes to it, wherever one is by then.
+#[test]
+fn what_a_session_did_not_get_comes_back() {
+    let gone = |d: &mut Desk| d.note("session/gone", json!({"id": "s-1"}));
+    let back = |d: &mut Desk, what: &str| {
+        d.app.toast = None;
+        to(d, "physics ended");
+        keys(d, "\n");
+        d.sees(&format!("› {what}"));
+    };
+    // Refused after it ended, and one is on the page already.
+    let mut d = open(100);
+    d.enter("Sent from in there");
+    let (tag, _) = d.take("session/send").unwrap();
+    d.key(KeyCode::Esc, NONE);
+    gone(&mut d);
+    d.go(Event::Reply(tag, Err("that session is gone".into())));
+    d.sees("Not sent to physics: that session is gone");
+    back(&mut d, "Sent from in there");
+    // It ends while one writes to it from the page.
+    let mut d = desk(120);
+    to(&mut d, "physics");
+    keys(&mut d, "r");
+    d.typed("Sent from the page");
+    gone(&mut d);
+    d.sees("To physics");
+    d.key(KeyCode::Enter, NONE);
+    let (tag, _) = d.take("session/send").unwrap();
+    d.go(Event::Reply(tag, Err("that session is gone".into())));
+    back(&mut d, "Sent from the page");
+    // It was passed on, but the session ended before it got there.
+    let mut d = desk(120);
+    d.note("session/lost", json!({"id": "s-1", "name": "physics", "text": "Just before"}));
+    gone(&mut d);
+    d.sees("physics ended before it got what you wrote");
+    back(&mut d, "Just before");
+}
+
+#[test]
+fn what_comes_back_splits_nothing() {
+    let mut d = open(100);
+    let sent = |d: &mut Desk, what: &str| {
+        d.enter(what);
+        d.take("session/send").unwrap().0
+    };
+    let (one, two, three) = (sent(&mut d, "Run the tests"), sent(&mut d, "Then the docs"), sent(&mut d, "And rest"));
+    d.go(Event::Reply(one, Err("no".into())));
+    d.typed(" please");
+    d.go(Event::Reply(two, Err("no".into())));
+    assert_eq!(d.app.draft().text, "Run the tests please\nThen the docs");
+    d.key(KeyCode::Char('u'), CTRL);
+    d.app.talks.get_mut("session:s-1").unwrap().draft.take();
+    // Whoever writes goes on where they were.
+    d.typed("ac");
+    d.key(KeyCode::Left, NONE);
+    d.go(Event::Reply(three, Err("no".into())));
+    d.typed("b");
+    assert_eq!(d.app.draft().text, "And rest\nabc");
+}
+
+/// It may be a Makefile.
+#[test]
+fn tabs_stay_tabs() {
+    let mut d = open(80);
+    d.go(Event::Paste("all:\n\tcc -O2".into()));
+    d.sees("cc -O2");
+    d.typed("x");
+    d.sees(" cc -O2x");
+    d.key(KeyCode::Enter, NONE);
+    assert_eq!(d.take("session/send").unwrap().1["text"], "all:\n\tcc -O2x");
 }
 
 #[test]

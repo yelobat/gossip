@@ -262,6 +262,7 @@ KIND is `label', `group', `person' or `words'.")
 (defvar-local gossip-status--fold nil "Alist of what was opened or closed by hand to whether it is open.")
 (defvar-local gossip-status--shown nil "Alist of sections to how many of theirs are shown.")
 (defvar-local gossip-status--marked nil "What is marked.")
+(defvar-local gossip-status--fell 0 "When the cursor went to another line because its own was gone.")
 (defvar-local gossip-status--lost nil "Whether all that was marked is gone, and whoever marked it wasn't told.")
 (defvar-local gossip-status--whole nil "How the page was before only some of it was shown.")
 (defvar-local gossip-status--drawn nil "The lines that are there now.")
@@ -297,8 +298,9 @@ KIND is `label', `group', `person' or `words'.")
     (_ (or (gossip-status--keeps (gossip-ui--from f)) (gossip-status--keeps (gossip-ui--to f))))))
 
 (defun gossip-status--keeps-session (s)
-  "Whether the session S is shown.  One that is over is not."
-  (and (gossip-sessions--here-p s)
+  "Whether the session S is shown.
+One that is over is not, unless something for it was written and not sent."
+  (and (or (gossip-sessions--here-p s) (gossip-sessions--written-p s))
        (or (null gossip-status--only)
            (when-let* ((agent (plist-get s :agent))) (gossip-status--keeps agent))
            (and (eq (car gossip-status--only) 'words)
@@ -874,6 +876,8 @@ Return whether it is open."
     (let ((left (seq-filter (lambda (id) (gethash id gossip-status--starts)) gossip-status--marked)))
       (when (and gossip-status--marked (null left)) (setq gossip-status--lost t))
       (setq gossip-status--marked left))
+    (when-let* ((id (caar (car places))) ((not (gethash id gossip-status--starts))))
+      (setq gossip-status--fell (float-time)))
     (pcase-dolist (`(,place . ,move) places)
       (funcall move (gossip-status--find place old)))
     (when hl-line-mode (hl-line-highlight))))
@@ -1258,8 +1262,7 @@ To a session it goes as if you had typed it there."
       (gossip-status--draw)
       (gossip-ensure)
       (dolist (s sessions)
-        (gossip-sessions--tell (plist-get s :id) body
-                               (lambda (err) (message "gossip: not sent to %s: %s" (gossip-ui--line (plist-get s :name)) (plist-get err :message)))))
+        (gossip-sessions--tell s body))
       (dolist (id to)
         (gossip-status--do 'msg/send (list :to id :kind "chat" :body body))))))
 
@@ -1398,10 +1401,13 @@ Anywhere else, ask about the oldest one."
 (defun gossip-status-stop ()
   "Stop sending something, for good; or what a session does."
   (interactive nil gossip-status-mode)
+  ;; It can't be taken back, and wasn't meant for the next one.
+  (when (and (null gossip-status--marked) (< (- (float-time) gossip-status--fell) 1))
+    (user-error "What you pointed at is gone"))
   (let* ((on (gossip-status--chosen)) (sessions (gossip-status--sessions-in on)))
     (when (or (null sessions) (gossip-status--files-in on))
       (gossip-status--hold (lambda (_) 'transfer/stop)))
-    (dolist (s sessions) (gossip-sessions--stop (plist-get s :id))))
+    (when sessions (gossip-sessions--stop sessions)))
   (setq gossip-status--marked nil)
   (gossip-status--draw))
 

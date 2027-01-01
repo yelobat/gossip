@@ -193,6 +193,34 @@ test('what was written in gossip goes in as if it was typed', async ($, on) => {
   expect(of(5)).toEqual([{ is: 'in', n: 5 }])
 })
 
+test('what is written after a command goes in after it', async ($, on) => {
+  const clock = mock.clock(on)
+  const { told, say } = helper(on)
+  const went: string[] = []
+  const done: (() => void)[] = []
+  on('prompt.submit', (_, e) => {
+    went.push(e.text)
+    return { text: e.text }
+  })
+  on('command.run', async (_, e) => {
+    went.push(`/${e.command}`)
+    await new Promise<void>(go => done.push(go))
+    return { text: 'ok' }
+  })
+  await $.session.start(START)
+  await clock.advance(10)
+  say('{"do":"say","n":1,"text":"One"}\n{"do":"run","n":2,"command":"clear","args":""}\n{"do":"say","n":3,"text":"Two"}\n{"do":"say","n":4,"text":"Three"}\n{"do":"run","n":5,"command":"b","args":""}\n{"do":"say","n":6,"text":"Four"}\n')
+  await clock.advance(50)
+  expect(went).toEqual(['One', '/clear'])
+  done.shift()!()
+  await clock.advance(50)
+  expect(went).toEqual(['One', '/clear', 'Two', 'Three', '/b'])
+  done.shift()!()
+  await clock.advance(50)
+  expect(went.at(-1)).toBe('Four')
+  expect(told.filter(e => e.is === 'in').map(e => e.n)).toEqual([1, 2, 3, 4, 5, 6])
+})
+
 test('a turn that is stopped takes its commands with it, and Claude is told', async ($, on) => {
   const clock = mock.clock(on)
   const { told, say } = helper(on)
@@ -235,10 +263,28 @@ test('a turn that is stopped takes its commands with it, and Claude is told', as
   })
   await $.session.append(row('b1') as never)
   await $.session.append(row('b2') as never)
+  // An agent in the background goes on, and so does what it runs.
+  await $.session.append({ ...row('b9'), agentId: 'a' } as never)
   await $.turn.complete({ turnId: 't1', answer: '', isAborted: true, reason: 'aborted', durationMs: 1 } as never)
   await clock.advance(10)
   expect(done.slice(2)).toMatchObject([{ tool: 'TaskStop', task_id: 'b1' }, { tool: 'TaskStop', task_id: 'b2' }])
   expect(told.filter(e => e.is === 'stopped' && !e.why)).toHaveLength(1)
+
+  // The next prompt goes in at once: pressing it again was not about that.
+  await $.turn.start({ text: 'next', turnId: 't3' })
+  await clock.advance(400)
+  say('{"do":"stop"}\n')
+  await clock.advance(900)
+  say('{"do":"stop"}\n')
+  await clock.advance(10)
+  expect(done).toHaveLength(4)
+  await clock.advance(1000)
+  say('{"do":"stop"}\n')
+  await clock.advance(10)
+  expect(done.at(-1)).toBe('t3')
+  await $.turn.complete({ turnId: 't3', answer: '', isAborted: true, reason: 'aborted', durationMs: 1 } as never)
+  await clock.advance(1500)
+  done.splice(4)
 
   // What goes to the background by itself later stays there.
   await $.session.append(row('b3') as never)

@@ -141,7 +141,10 @@
     (should (string-search "idle" (gossip-sessions--header)))
     ;; An older one doesn't know of any.
     (gossip-status--started)
+    (gossip-ui--stopped)
+    (gossip-status--started)
     (funcall (nth 3 (ut-take 'session/list)) '(:code -32601 :message "unknown method: session/list"))
+    (gossip-sessions--settle)
     (should (string-search "ended" (gossip-sessions--header)))
     (st-back)
     (ss-misses "physics")
@@ -273,13 +276,38 @@
   (st-with 120
     (ss-live
      (st-to "physics") (ut-type "x")
-     (should (equal (nth 1 (ut-take 'session/stop)) '(:id "s-1"))))))
+     (should (equal (nth 1 (ut-take 'session/stop)) '(:id "s-1")))))
+  ;; Several.
+  (st-with 120
+    (ss-live
+     (pcase-dolist (`(,id ,name ,state) '(("s-3" "marsh" "idle") ("s-4" "hill" "working")))
+       (ss-hear 'session/changed :id id :name name :folder "/x" :state state :last "" :ts 5.0 :takes t))
+     (dolist (name '("hill" "marsh" "physics")) (st-to name) (ut-type "m"))
+     (ut-type "x")
+     (let ((one (ut-take 'session/stop)) (two (ut-take 'session/stop)) said)
+       (should (equal (list (nth 1 one) (nth 1 two)) '((:id "s-4") (:id "s-1"))))
+       (cl-letf (((symbol-function 'message) (lambda (&rest all) (setq said (apply #'format all)))))
+         (funcall (nth 2 one) '(:ok t)))
+       (should (equal said "Told hill and physics to stop.  marsh does nothing now")))))
+  ;; It ends just before the key, which wasn't meant for the next one.
+  (st-with 120
+    (ss-live
+     (ss-hear 'session/changed :id "s-3" :name "quarry" :folder "/x" :state "working" :last "" :ts 5.0 :takes t)
+     (st-to "physics")
+     (ss-hear 'session/gone :id "s-1")
+     (should (string-search "quarry" (st-line)))
+     (should (string-search "is gone" (cadr (should-error (ut-type "x") :type 'user-error))))
+     (should-not (ut-take 'session/stop))
+     (setq gossip-status--fell (- (float-time) 2))
+     (ut-type "x")
+     (should (equal (nth 1 (ut-take 'session/stop)) '(:id "s-3"))))))
 
 (ert-deftest ss-nothing-is-written-where-nobody-reads-it ()
   (ss-with 80
     (ss-live
      (ss-old "working")
      (ss-misses "›")
+     (should-not (overlay-get gossip-ui--hint 'after-string))
      (let ((before (ut-text)))
        (dolist (keys '("a" "RET" "C-y" "C-c C-k"))
          (should (string-search "Start it again" (cadr (should-error (ut-type keys) :type 'user-error)))))
@@ -296,9 +324,124 @@
      (ss-hear 'session/gone :id "s-1")
      (should (equal (gossip-ui--draft) "abc"))
      (ss-sees "you  not sent")
-     (should (string-search "It ended" (cadr (should-error (ut-type "RET") :type 'user-error))))
+     (should (string-search "physics ended" (cadr (should-error (ut-type "RET") :type 'user-error))))
      (should (equal (gossip-ui--draft) "abc"))
      (should-not (ut-take 'session/send)))))
+
+(ert-deftest ss-what-it-did-not-get-comes-back ()
+  (let ((back (lambda (what)
+                (st-back) (st-to "physics ended") (ut-type "RET")
+                (should (equal (gossip-ui--draft) what))
+                (kill-buffer))))
+    ;; Refused after it ended, and after this buffer was closed.
+    (ss-with 80
+      (ss-live
+       (insert "Sent from in there") (ut-type "RET")
+       (let ((asked (ut-take 'session/send)))
+         (kill-buffer)
+         (ss-hear 'session/gone :id "s-1")
+         (funcall (nth 3 asked) '(:code -1 :message "that session is gone"))
+         (funcall back "Sent from in there"))))
+    (st-with 120
+      (ss-live
+       ;; The same, from the page.
+       (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "Sent from the page")))
+         (st-to "physics") (ut-type "r"))
+       (funcall (nth 3 (ut-take 'session/send)) '(:code -1 :message "that is too long"))
+       (ss-hear 'session/gone :id "s-1")
+       (funcall back "Sent from the page")
+       ;; It was passed on, but the session ended before it got there.
+       (ss-hear 'session/lost :id "s-9" :name "physics" :text "Just before")
+       (ss-hear 'session/gone :id "s-9")
+       (funcall back "Just before")))))
+
+(ert-deftest ss-what-comes-back-splits-nothing ()
+  (ss-with 80
+    (gossip-ui--give-back "Run the tests")
+    (goto-char (point-max)) (insert " please")
+    (gossip-ui--give-back "Then the docs")
+    (should (equal (gossip-ui--draft) "Run the tests please\nThen the docs"))))
+
+(ert-deftest ss-undo-while-it-goes-on ()
+  (ss-with 80
+    (ss-live
+     (buffer-enable-undo)
+     (dolist (silent '(nil t))
+       (dolist (w '("zero" " one" " two" " three")) (undo-boundary) (insert w))
+       (undo-boundary)
+       (delete-region (+ gossip-ui--input 5) (+ gossip-ui--input 9))
+       (let ((news (lambda () (ss-hear 'session/rows :id "s-1" :write "abcdef ghi\n"))))
+         ;; The letter before waits for its accent, as input methods do it.
+         (if silent (with-silent-modifications (funcall news) (funcall news)) (funcall news))
+         (should (equal (gossip-ui--draft) "zero two three"))
+         (let ((above (buffer-substring-no-properties (point-min) gossip-ui--input)))
+           (ut-type "C-_ C-_ C-_")
+           (should (equal (gossip-ui--draft) "zero one"))
+           (should (equal (buffer-substring-no-properties (point-min) gossip-ui--input) above))))
+       (funcall (lambda () (delete-region gossip-ui--input (point-max))))))))
+
+(ert-deftest ss-what-is-no-letter-does-not-stop-it ()
+  (ss-with 80
+    (ss-live
+     (insert "caf" (string (unibyte-char-to-multibyte #o351)) " " (string #xd83d) "é 😀")
+     (ut-type "RET")
+     (let ((text (plist-get (nth 1 (ut-take 'session/send)) :text)))
+       (should (equal text "caf\ufffd \ufffdé 😀"))
+       (should (json-serialize (list :text text)))))))
+
+(ert-deftest ss-a-command-is-chosen-while-it-goes-on ()
+  (ss-with 80
+    (ss-live
+     (ut-type "/ r e TAB")
+     (should (get-buffer "*Completions*"))
+     (ss-hear 'session/rows :id "s-1" :write "abcdef ghi\n")
+     (with-selected-window (get-buffer-window "*Completions*")
+       (goto-char (point-min)) (search-forward "/release") (backward-char 2)
+       (choose-completion))
+     (should (equal (gossip-ui--draft) "/release"))
+     (gossip-session-send)
+     ;; In the middle of one, all of it is completed.
+     (insert "/relase") (backward-char 3)
+     (ut-type "TAB")
+     (should (string-prefix-p "/rel" (gossip-ui--draft)))
+     (should-not (string-search "ase" (substring (gossip-ui--draft) 0 -3)))
+     (delete-region gossip-ui--input (point-max))
+     (insert "/release") (backward-char 4)
+     (ut-type "TAB")
+     (should (equal (gossip-ui--draft) "/release")))))
+
+(ert-deftest ss-whatever-writes-goes-to-the-last-line ()
+  (ss-with 80
+    (ss-live
+     (ut-type "a")
+     (dolist (keys '("M-RET" "C-o" "C-q x" "M-j"))
+       (goto-char (point-min))
+       (ut-type keys))
+     (should (string-prefix-p "a\n\n" (gossip-ui--draft)))
+     (should (string-search "x" (gossip-ui--draft)))
+     ;; What is selected there isn't replaced by what is typed from above.
+     (delete-region gossip-ui--input (point-max))
+     (insert "one two")
+     (let ((was delete-selection-mode))
+       (unwind-protect
+           (progn
+             (delete-selection-mode 1)
+             (push-mark (+ gossip-ui--input 3) t t)
+             (goto-char (point-min))
+             (ut-type "x")
+             (should (equal (gossip-ui--draft) "one twox")))
+         (delete-selection-mode (if was 1 -1)))))))
+
+(ert-deftest ss-narrowed-it-goes-on ()
+  (ss-with 80
+    (insert "abc")
+    (goto-char (point-min))
+    (narrow-to-region (point-min) (line-end-position 3))
+    (ss-hear 'session/rows :id "s-1" :write "more of it\n")
+    (should (equal (gossip-ui--draft) "abc"))
+    (should (buffer-narrowed-p))
+    (widen)
+    (ss-sees "more of it")))
 
 (ert-deftest ss-writing-to-it-from-the-page ()
   (st-with 120
@@ -326,6 +469,11 @@
      (gossip-status--started)
      (should (string-search "not connected" (gossip-sessions--header)))
      (funcall (nth 2 (ut-take 'session/list)) [])
+     (ss-draw)
+     ;; Its helper links again a moment after us: until then it isn't over.
+     (should (string-search "not connected" (gossip-sessions--header)))
+     (ss-sees "you  waiting")
+     (gossip-sessions--settle)
      (ss-draw)
      (should (string-search "ended" (gossip-sessions--header)))
      (ss-sees "you  not sent")

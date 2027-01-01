@@ -217,6 +217,8 @@ shown as *waiting*. On the page, `r` writes to the session on that line.
   commands it waits for. It can't stop `/compact` or agents in the background.
 - **After Esc in the terminal**, Claude Code takes nothing from gossip until
   something is typed in that terminal. gossip then shows what was *not sent*.
+- **If a session ends** before it gets what you wrote, the text is back on its
+  last line. The session stays on the page as *ended* until you delete the text.
 
 Questions, such as whether a command may run, are still answered in the terminal
 the session runs in. Sessions that were open before you installed or updated the

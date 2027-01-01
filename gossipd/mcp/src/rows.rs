@@ -151,8 +151,9 @@ fn reason(why: &str) -> String {
     let said = why.split_once("$.").and_then(|(_, r)| r.split_once(": ")).map_or(why, |(_, r)| r);
     match () {
         _ if said.contains("stopped and nobody has sent input") => "it was stopped with Esc in its terminal. Write something there first".into(),
-        _ if said.starts_with("no turn is running") => "Claude itself does nothing now. What else runs is stopped in its terminal".into(),
-        _ => line(said),
+        _ if said.starts_with("no turn is running") => "Claude has not begun yet, or does what only its terminal can stop".into(),
+        _ if said.ends_with("is already ending") => "it was just ending".into(),
+        _ => line(&clean(said, usize::MAX).split_whitespace().collect::<Vec<_>>().join(" ")),
     }
 }
 
@@ -207,8 +208,11 @@ impl Session {
 
     /// The person wrote `text` in gossip: what the plugin has to do, and what
     /// is new by it. It tells what came of it by the number.
-    pub fn order(&mut self, text: &str) -> (Value, Value) {
+    pub fn order(&mut self, text: &str) -> (Option<Value>, Value) {
         let text = clean(text, usize::MAX).trim_start_matches('\n').trim_end().to_string();
+        if text.is_empty() {
+            return (None, Value::Null);
+        }
         self.sent += 1;
         let command = text.strip_prefix('/').map(|t| t.split_once(char::is_whitespace).unwrap_or((t, "")));
         let order = match command.filter(|(name, _)| !name.is_empty() && !name.contains('/')) {
@@ -217,7 +221,7 @@ impl Session {
             _ => json!({"do": "say", "n": self.sent, "text": text}),
         };
         self.waiting.push((self.sent, text));
-        (order, json!({"waiting": self.waits()}))
+        (Some(order), json!({"waiting": self.waits()}))
     }
 
     /// Take in an event of the plugin. What is new by it, if anything, for
@@ -344,7 +348,9 @@ impl Session {
             }
             went @ ("in" | "out") => {
                 let at = self.waiting.iter().position(|(n, _)| event["n"] == *n)?;
-                let text = clean(&self.waiting.remove(at).1, MOST_TEXT);
+                let text = self.waiting.remove(at).1;
+                // What didn't go in may be nowhere else.
+                let text = if went == "in" { clean(&text, MOST_TEXT) } else { text };
                 let mut rows = vec![json!({"key": self.key(), "who": "you", "text": text, "ts": now})];
                 if went == "out" {
                     let why = event["why"].as_str().map_or(String::new(), |why| format!(": {}", reason(why)));
@@ -606,10 +612,11 @@ mod tests {
         let mut s = after(&[json!({"is": "prompt", "text": "Run it", "from": "composer"})]);
         assert_eq!(s.take(&json!({"is": "takes"}), 1.0), Some(json!({"takes": true})));
         let (order, news) = s.order("Also\u{1b} the docs\n");
+        let order = order.unwrap();
         assert_eq!(order, json!({"do": "say", "n": 1, "text": "Also the docs"}));
         assert_eq!(news, json!({"waiting": ["Also the docs"]}));
         let (order, news) = s.order("/rename  the engine ");
-        assert_eq!(order, json!({"do": "run", "n": 2, "command": "rename", "args": "the engine"}));
+        assert_eq!(order.unwrap(), json!({"do": "run", "n": 2, "command": "rename", "args": "the engine"}));
         assert_eq!(news["waiting"], json!(["Also the docs", "/rename  the engine"]));
         assert_eq!((&s.whole()["waiting"], &s.whole()["takes"]), (&news["waiting"], &json!(true)));
 
@@ -647,11 +654,27 @@ mod tests {
         assert_eq!(read(&s), ["you /nosuch", "note not sent: no command named /nosuch in this session",
             "you One", "note not sent: it was stopped with Esc in its terminal. Write something there first",
             "you Two\nlines", "note not sent"]);
+        // All of it, however long: there may be no other copy. And why, in full.
+        let long = "字".repeat(200_000);
+        s.order(&long);
+        let why = "gossip: $.prompt.submit: UserPromptSubmit operation blocked by hook:\n\u{1b}[31mNo  secrets\u{1b}[0m\n in here";
+        let news = s.take(&json!({"is": "out", "n": 4, "why": why}), 1.0).unwrap();
+        assert!(news["rows"][0]["text"] == long);
+        assert_eq!(news["rows"][1]["text"], "not sent: UserPromptSubmit operation blocked by hook: No secrets in here");
+    }
+
+    #[test]
+    fn nothing_but_colours_is_nothing() {
+        let mut s = Session::default();
+        for text in ["\u{1b}[31m", "\0\0", " \n"] {
+            assert_eq!(s.order(text), (None, Value::Null), "{text:?}");
+        }
+        assert!(s.whole().get("waiting").is_none());
     }
 
     #[test]
     fn what_is_a_command_and_what_only_begins_like_one() {
-        let order = |text: &str| Session::default().order(text).0;
+        let order = |text: &str| Session::default().order(text).0.unwrap();
         for (text, command, args) in [("/compact", "compact", ""), ("/superpowers:writing-plans a\nb", "superpowers:writing-plans", "a\nb"), ("/clear ", "clear", "")] {
             assert_eq!(order(text), json!({"do": "run", "n": 1, "command": command, "args": args}), "{text}");
         }
@@ -671,7 +694,7 @@ mod tests {
         assert_eq!(s.take(&json!({"is": "stopped"}), 1.0).unwrap()["rows"][0], json!({"key": "g1", "who": "note", "text": "stopped", "ts": 1.0}));
         s.take(&json!({"is": "stopped", "why": "gossip: $.turn.abort: no turn is running (asked for x)"}), 1.0);
         s.take(&json!({"is": "stopped", "why": "made up"}), 1.0);
-        assert_eq!(read(&s)[1..], ["note not stopped: Claude itself does nothing now. What else runs is stopped in its terminal", "note not stopped: made up"]);
+        assert_eq!(read(&s)[1..], ["note not stopped: Claude has not begun yet, or does what only its terminal can stop", "note not stopped: made up"]);
     }
 
     #[test]

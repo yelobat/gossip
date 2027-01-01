@@ -125,10 +125,15 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
                 }
                 Ok(Heard::Order(n)) => {
                     let (order, new) = match &n.method[..] {
-                        "session/stop" => (json!({"do": "stop"}), Value::Null),
+                        "session/stop" => (Some(json!({"do": "stop"})), Value::Null),
                         _ => session.order(n.params["text"].as_str().unwrap_or("")),
                     };
-                    writeln!(std::io::stdout(), "{order}").ok();
+                    if let Some(order) = order {
+                        writeln!(std::io::stdout(), "{order}").ok();
+                    }
+                    if !n.params["n"].is_null() {
+                        join(&mut news, json!({"got": n.params["n"]}));
+                    }
                     join(&mut news, new);
                 }
                 Ok(Heard::Lost(n)) => drop(link.take_if(|_| n == links)),

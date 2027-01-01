@@ -438,7 +438,7 @@ that uses gossip; one that runs has to be started again."
      (gossip-ui--refresh))
     ;; For the page with everything, which has heard of these already.
     ((or 'group/changed 'label/changed 'file/packing 'transfer/arriving
-         'session/changed 'session/rows 'session/gone))
+         'session/changed 'session/rows 'session/gone 'session/lost))
     ;; transfer/update says the same, and more.
     ((or 'transfer/progress 'transfer/waiting))
     ('transfer/update

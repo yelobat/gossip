@@ -25,6 +25,8 @@ pub struct Status {
     pub marked: BTreeSet<String>,
     /// All that was marked is gone, and whoever marked it doesn't know yet.
     lost: bool,
+    /// When the cursor went to another line because its own was gone.
+    fell: Option<f64>,
     /// Where to go as soon as it is there.
     pub(super) next: Option<String>,
     /// What was opened or closed by hand.
@@ -127,6 +129,9 @@ impl App {
         if moved {
             s.sub = 0;
             let old = s.seen.iter().position(|(id, _)| *id == s.at);
+            if old.is_some() {
+                s.fell = Some(self.now);
+            }
             let near = old.and_then(|i| {
                 let section = &s.seen[i].1;
                 let with = |o: &&(String, String)| o.1 == *section && o.0 != *section;
@@ -416,10 +421,12 @@ impl App {
                 }
                 None => self.say("No file is waiting for an answer"),
             },
+            // It can't be taken back, and wasn't meant for the next one.
+            KeyCode::Char('x') if self.status.marked.is_empty() && self.status.fell.is_some_and(|t| self.now - t < 1.0) => self.say("What you pointed at is gone"),
             KeyCode::Char('x') if on.iter().any(|on| matches!(on, On::Session(_))) => {
-                for on in &on {
-                    if let On::Session(id) = on { self.stop_session(id) }
-                }
+                let ids: Vec<String> = on.iter().filter_map(|on| if let On::Session(id) = on { Some(id.clone()) } else { None }).collect();
+                self.status.marked.clear();
+                self.stop_sessions(&ids);
                 if !files.is_empty() {
                     self.hold('x', &files);
                 }

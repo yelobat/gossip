@@ -16,6 +16,7 @@
 
 (declare-function gossip-status--open-p "gossip-status")
 (declare-function gossip-status--draw "gossip-status")
+(declare-function gossip-status--join "gossip-status")
 (defvar gossip-status--name)
 
 (defconst gossip-sessions--most 400 "So many rows of a session are kept, as the daemon does.")
@@ -60,22 +61,43 @@ are here, and `:asked', whether we are told what is new.")
 
 (defun gossip-sessions--no (s)
   "Why nothing can be written to S, if so."
-  (cond ((gossip-sessions--ended-p s) "It ended")
+  (cond ((gossip-sessions--ended-p s) (format "%s ended" (gossip-ui--line (plist-get s :name))))
         ((not (gossip-ui--true (plist-get s :takes)))
          (format "%s runs with an older version of gossip.  Start it again to write to it here" (gossip-ui--line (plist-get s :name))))))
 
-(defun gossip-sessions--tell (id text &optional else)
-  "Write TEXT to the session with ID, as if it were typed there.
-ELSE is called with the error if it isn't taken."
-  (gossip-ui--ask 'session/send (list :id id :text text) #'ignore else))
+(defun gossip-sessions--tell (s text)
+  "Write TEXT to S, as if it were typed there."
+  (let ((id (plist-get s :id)) (name (gossip-ui--line (plist-get s :name))))
+    (gossip-ui--ask 'session/send (list :id id :text text) #'ignore
+                    (lambda (err)
+                      (gossip-sessions--give-back id name text)
+                      (message "gossip: not sent to %s: %s" name (plist-get err :message))))))
 
-(defun gossip-sessions--stop (id)
-  "Stop what the session with ID does."
-  (let* ((s (or (gossip-sessions--with id) (user-error "That session is over"))) (name (gossip-ui--line (plist-get s :name))))
-    (when-let* ((no (gossip-sessions--no s))) (user-error "%s" no))
-    (when (equal (plist-get s :state) "idle") (user-error "%s does nothing now" name))
+(defun gossip-sessions--give-back (id name text)
+  "TEXT didn't get to the session with ID, called NAME, which may be gone by now.
+It is where one writes to it."
+  (unless (gossip-sessions--with id)
+    (push (list :id id :name name :folder "" :state "ended" :last "") gossip-sessions--all)
+    (gossip-sessions--sort))
+  (with-current-buffer (gossip-sessions--buffer-of (gossip-sessions--with id))
+    (gossip-ui--give-back text))
+  (gossip-status--draw))
+
+(defun gossip-sessions--stop (sessions)
+  "Stop what SESSIONS do."
+  (let (stop not)
+    (dolist (s sessions)
+      (let* ((name (gossip-ui--line (plist-get s :name)))
+             (no (or (gossip-sessions--no s) (when (equal (plist-get s :state) "idle") (format "%s does nothing now" name)))))
+        (if no (push no not) (push s stop))))
+    (unless stop (user-error "%s" (string-join (nreverse not) ".  ")))
     (gossip-ensure)
-    (gossip-ui--ask 'session/stop (list :id id) (lambda (_) (message "Told %s to stop" name)))))
+    (setq stop (nreverse stop))
+    (let ((said (string-join (cons (format "Told %s to stop" (gossip-status--join (mapcar (lambda (s) (gossip-ui--line (plist-get s :name))) stop) t))
+                                   (nreverse not))
+                             ".  ")))
+      (dolist (s stop)
+        (gossip-ui--ask 'session/stop (list :id (plist-get s :id)) (lambda (_) (message "%s" said)))))))
 
 (defun gossip-sessions--asks (s)
   "What S wants to do and waits with, in a line; or nil."
@@ -86,6 +108,11 @@ ELSE is called with the error if it isn't taken."
   "The buffer that shows the session with ID, if there is one."
   (let ((buffer (gethash id gossip-sessions--buffers)))
     (and (buffer-live-p buffer) buffer)))
+
+(defun gossip-sessions--written-p (s)
+  "Whether something for S is written and not sent."
+  (when-let* ((buffer (gossip-sessions--buffer (plist-get s :id))))
+    (with-current-buffer buffer (not (string-empty-p (gossip-ui--draft))))))
 
 (defun gossip-sessions--forget ()
   "The daemon has to be asked again for all it knows."
@@ -106,10 +133,23 @@ ELSE is called with the error if it isn't taken."
                     (let ((id (plist-get new :id)))
                       (prog1 (gossip-sessions--with-rows new (gethash id before)) (remhash id before))))
                   sessions))
-    (maphash (lambda (_ s) (gossip-sessions--end s) (push s gossip-sessions--all)) before))
+    (maphash (lambda (_ s)
+               ;; Its helper links again a moment after us: until then it isn't over.
+               (if (equal (plist-get s :state) "not connected") (run-with-timer 5 nil #'gossip-sessions--settle)
+                 (gossip-sessions--end s))
+               (push s gossip-sessions--all))
+             before))
   (gossip-sessions--sort)
   (gossip-sessions--draw-soon)
   (gossip-status--draw))
+
+(defun gossip-sessions--settle ()
+  "Those not heard of by now are over."
+  (when (and gossip-sessions--listed (gossip--live-p))
+    (dolist (s gossip-sessions--all)
+      (when (equal (plist-get s :state) "not connected") (gossip-sessions--end s)))
+    (gossip-sessions--draw-soon)
+    (gossip-status--draw)))
 
 (defun gossip-sessions--with-rows (new old)
   "NEW, what is known of a session now, with what is in it from OLD."
@@ -204,6 +244,11 @@ ELSE is called with the error if it isn't taken."
     (when (pcase method
             ('session/changed (gossip-sessions--take params) t)
             ('session/gone (when s (gossip-sessions--end s)) t)
+            ('session/lost
+             (let ((name (gossip-ui--line (plist-get params :name))))
+               (gossip-sessions--give-back (plist-get params :id) name (plist-get params :text))
+               (message "gossip: %s ended before it got what you wrote.  It is kept there" name))
+             t)
             ;; Without the rest, what is new says little: that is on its way.
             ('session/rows (when (plist-get s :seen) (gossip-sessions--add s params)) t))
       (gossip-sessions--draw-soon)))
@@ -250,7 +295,13 @@ What begins with a slash is a command of Claude Code.  \\[gossip-session-stop] s
 
 (defun gossip-sessions--open-it (id)
   "Show the session with ID."
-  (let* ((s (or (gossip-sessions--with id) (user-error "That session is over")))
+  (let ((buffer (gossip-sessions--buffer-of (or (gossip-sessions--with id) (user-error "That session is over")))))
+    (pop-to-buffer-same-window buffer)
+    (gossip-sessions--follow)))
+
+(defun gossip-sessions--buffer-of (s)
+  "The buffer that shows S, made if there is none."
+  (let* ((id (plist-get s :id))
          (buffer (or (gossip-sessions--buffer id)
                      (generate-new-buffer (gossip-sessions--buffer-name s)))))
     (puthash id buffer gossip-sessions--buffers)
@@ -262,8 +313,7 @@ What begins with a slash is a command of Claude Code.  \\[gossip-session-stop] s
               gossip-ui--hint (make-overlay (point-max) (point-max) nil t t))
         (gossip-sessions--draw)
         (goto-char (point-max))))
-    (pop-to-buffer-same-window buffer)
-    (gossip-sessions--follow)))
+    buffer))
 
 (defun gossip-sessions--closed ()
   "This buffer goes: nobody has to tell us any more what goes on in there."
@@ -310,7 +360,7 @@ What begins with a slash is a command of Claude Code.  \\[gossip-session-stop] s
   (setq gossip-sessions--stale nil)
   (when-let* ((s (gossip-sessions--with gossip-sessions--id)))
     ;; For the hint.
-    (setq gossip--chat-peer-name (plist-get s :name))
+    (setq gossip--chat-peer-name (unless (gossip-sessions--no s) (plist-get s :name)))
     (let ((new (gossip-sessions--blocks s)) (old gossip-sessions--drawn) kept)
       (while (and old new (equal (cdar old) (car new)))
         (push (pop old) kept)
@@ -483,7 +533,8 @@ What is written already stays there, whatever becomes of the session."
 
 (defun gossip-sessions--before-command ()
   "Typing anywhere in a session writes on its last line, if it has one."
-  (when (memq this-command '(self-insert-command yank newline))
+  (gossip-ui--move-undo 0)
+  (when (memq this-command gossip-ui--writers)
     (if (gossip-sessions--writes-p (gossip-sessions--with gossip-sessions--id)) (gossip-ui--write-at-the-end)
       (setq this-command #'gossip-sessions--say-no))))
 
@@ -495,8 +546,7 @@ What is written already stays there, whatever becomes of the session."
 (defun gossip-session-send ()
   "Send what is written, or show what went into the tools at point."
   (interactive nil gossip-session-mode)
-  (let ((text (string-trim-right (gossip-ui--draft))) (buffer (current-buffer))
-        (no (gossip-sessions--no (gossip-sessions--with gossip-sessions--id))))
+  (let* ((text (string-trim-right (gossip-ui--draft))) (s (gossip-sessions--with gossip-sessions--id)) (no (gossip-sessions--no s)))
     (cond
      ((get-text-property (point) 'gossip-tools) (gossip-session-toggle))
      ((button-at (point)) (push-button))
@@ -507,16 +557,12 @@ What is written already stays there, whatever becomes of the session."
       (gossip-ensure)
       (delete-region gossip-ui--input (point-max))
       (setq gossip-ui--back "")
-      (gossip-sessions--tell gossip-sessions--id text
-                             (lambda (err)
-                               (when (buffer-live-p buffer)
-                                 (with-current-buffer buffer (gossip-ui--give-back text)))
-                               (message "gossip: not sent: %s" (plist-get err :message))))))))
+      (gossip-sessions--tell s text)))))
 
 (defun gossip-session-stop ()
   "Stop what this session does."
   (interactive nil gossip-session-mode)
-  (gossip-sessions--stop gossip-sessions--id))
+  (gossip-sessions--stop (list (gossip-sessions--with gossip-sessions--id))))
 
 (defun gossip-sessions--commands ()
   "Complete a command of Claude Code, where one is being written."
@@ -524,7 +570,7 @@ What is written already stays there, whatever becomes of the session."
              (string-match-p "\\`/[^ \t\n]*\\'" (buffer-substring-no-properties gossip-ui--input (point))))
     (let ((all (mapcar (lambda (c) (cons (concat "/" (gossip-ui--line (elt c 0))) (gossip-ui--line (elt c 1))))
                        (plist-get (gossip-sessions--with gossip-sessions--id) :commands))))
-      (list (marker-position gossip-ui--input) (point) all
+      (list (marker-position gossip-ui--input) (save-excursion (skip-chars-forward "^ \t\n") (point)) all
             :exclusive 'no
             :annotation-function (lambda (name) (concat "  " (cdr (assoc name all))))))))
 

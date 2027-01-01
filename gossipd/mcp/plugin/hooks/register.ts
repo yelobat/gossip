@@ -21,7 +21,14 @@ let text = ''
 // The turn of the conversation itself that runs, and the one that we stop.
 let turn: string | undefined
 let stopped: string | undefined
-const STOPPED = '[The user interrupted you here. What was running was ended. Do not go on with it unless they ask.]'
+let pressed = -Infinity
+const STOPPED = '[The user interrupted you here. The command you were waiting for, if any, was ended too. Do not go on unless they ask.]'
+
+// What came from gossip goes in as it was written. A command runs only once Claude
+// does nothing, while a prompt goes in at once and would overtake it: each is done
+// when all of its kind so far are.
+let commanded: Promise<unknown> = Promise.resolve()
+let prompted: Promise<unknown> = Promise.resolve()
 
 // Nobody waits for this: a session goes on whatever becomes of its helper.
 function tell($: EngineInterface, event: object) {
@@ -70,8 +77,13 @@ function named($: EngineInterface, command: string, args = '') {
 }
 
 async function stop($: EngineInterface) {
+  // Pressed twice, it was meant once: not for the prompt that goes in next.
+  const now = await $.clock.now()
+  const again = now - pressed < 1000
+  if (again) pressed = now
+  if (again || (turn !== undefined && stopped === turn)) return
   if (turn === undefined) throw new Error('no turn is running')
-  if (stopped === turn) return
+  pressed = now
   stopped = turn
   // First, so that Claude reads it before a prompt that waits.
   $.session.append({ message: { type: 'user', content: [{ type: 'text', text: STOPPED }] } }).catch(() => {})
@@ -90,11 +102,15 @@ async function obey($: EngineInterface, line: string) {
   try {
     if (what === 'stop') return await stop($)
     if (what === 'run') {
-      await $.command.run({ command, args })
+      const run = Promise.all([commanded, prompted]).then(() => $.command.run({ command, args }))
+      commanded = run.catch(() => {})
+      await run
       named($, command, args)
     } else {
       // While it works, this goes in at its next step.
-      const { drop } = await $.prompt.submit({ text, asUser: true, wait: false })
+      const goes = commanded.then(() => $.prompt.submit({ text, asUser: true, wait: false }))
+      prompted = Promise.all([prompted, goes.catch(() => {})])
+      const { drop } = await goes
       if (drop !== undefined) throw new Error(drop)
     }
     tell($, { is: 'in', n })
@@ -192,7 +208,7 @@ export const register: Register = (on, options) => {
   on('session.append', ($, e, next) => {
     // Claude Code lets a command go on in the background when a plugin ends the
     // turn, and only says so to Claude: whoever stops it means the command too.
-    if (stopped !== undefined && e.door === 'tool-result') {
+    if (stopped !== undefined && e.agentId === undefined && e.door === 'tool-result') {
       for (const [, task_id] of JSON.stringify(e.message.content).matchAll(/Command running in background with ID: ([\w-]+)/g)) {
         if (task_id) $.tool.call({ tool: 'TaskStop', task_id }).catch(() => {})
       }
