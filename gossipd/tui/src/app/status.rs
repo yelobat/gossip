@@ -390,6 +390,9 @@ impl App {
                 self.status.marked.clear();
                 ids.into_iter().for_each(|id| self.answer(id, false, ""));
             }
+            KeyCode::Char('a' | 'd') if on.iter().any(|on| matches!(on, On::Session(id) if self.session(id).is_some_and(|s| s.ask.is_some()))) => {
+                self.say("Answer it in the terminal it runs in");
+            }
             // The menu says which file it is: they may not have pointed at one.
             KeyCode::Char('a' | 'd') => match self.first_offer(&files) {
                 Some(f) => {

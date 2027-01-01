@@ -516,7 +516,7 @@ impl App {
                     self.note_fresh(&id);
                 }
             }
-            Event::Resize(w, h) => self.size = (w, h),
+            Event::Resize(w, h) => self.keeping_place(|app, _| app.size = (w, h)),
             Event::Note(method, params) => self.note(&method, &params),
             Event::Reply(tag, result) => self.reply(tag, result),
             Event::Lost => {
@@ -524,6 +524,7 @@ impl App {
                 self.asked = false;
                 // Without the daemon there is no telling.
                 self.people.iter_mut().flatten().for_each(|p| p.online = false);
+                self.end_sessions();
                 if let Some(Over::Send(form)) = &mut self.over {
                     form.packing = None;
                 }
@@ -541,7 +542,6 @@ impl App {
                 if matches!(self.over, Some(Over::Page { page: Page::Ticket, .. })) {
                     self.ask(Tag::Ticket, "contact/makeTicket", json!({}));
                 }
-                self.forget_sessions();
                 if let Some(id) = self.current.clone().filter(|id| !id.starts_with(VIEW)) {
                     self.load(&id);
                 }
@@ -561,6 +561,7 @@ impl App {
         self.ask(Tag::Labels, "label/list", json!({}));
         self.ask(Tag::Trust, "trust/list", json!({}));
         self.ask(Tag::Recent, "msg/recent", json!({"limit": RECENT}));
+        self.forget_sessions();
         self.ask(Tag::Sessions, "session/list", json!({}));
         self.ask_files();
     }
@@ -800,7 +801,7 @@ impl App {
         let most = rows.saturating_sub(height);
         let linked = self.linked;
         let Some(t) = self.talks.get_mut(&id) else { return };
-        t.up = (t.up as isize).saturating_add(by).clamp(0, most as isize) as usize;
+        t.up = (t.up.min(most) as isize).saturating_add(by).clamp(0, most as isize) as usize;
         if by > 0 && t.up == most && !t.all && t.loaded && linked {
             t.limit = t.limit.saturating_mul(2);
             t.loaded = false;
@@ -882,14 +883,17 @@ impl App {
         let reading = self.reading().is_some();
         match k.code {
             KeyCode::Tab | KeyCode::BackTab if reading => {
-                let t = self.current.as_ref().and_then(|id| self.talks.get_mut(id));
-                t.into_iter().for_each(|t| t.whole = !t.whole);
+                self.keeping_place(|app, _| {
+                    let t = app.current.as_ref().and_then(|id| app.talks.get_mut(id));
+                    t.into_iter().for_each(|t| t.whole = !t.whole);
+                });
             }
             KeyCode::Home if reading => self.scroll(isize::MAX),
             KeyCode::End if reading => self.scroll(isize::MIN + 1),
             // ponytail: writing to a session is the next step.
             KeyCode::Char(_) | KeyCode::Enter if reading => self.say("Write to it in the terminal it runs in"),
             KeyCode::F(n @ 2..=4) => self.answer_key(n),
+            KeyCode::F(5) if reading => self.refresh(),
             KeyCode::F(5) => self.ask_trust(),
             KeyCode::F(8) if self.deaf() => self.page(Page::Listen),
             KeyCode::PageUp => self.scroll(page),

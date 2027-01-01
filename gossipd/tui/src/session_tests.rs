@@ -210,3 +210,119 @@ fn what_was_cut_has_no_count() {
     d.sees("and more");
     d.misses("more lines");
 }
+
+/// Many tools and replies, in a small window.
+fn long(rows: Vec<Value>) -> Desk {
+    let mut d = open(80);
+    d.note("session/rows", json!({"id": "s-1", "fresh": true, "rows": rows}));
+    d.go(Event::Resize(80, 16));
+    d
+}
+
+fn tool(key: &str, result: &str) -> Value {
+    json!({"key": key, "who": "tool", "tool": "Bash", "text": format!("do {key}"), "input": "a\nb", "result": result, "ts": 1.0})
+}
+
+fn says(key: &str, who: &str, text: &str) -> Value {
+    json!({"key": key, "who": who, "text": text, "ts": 1.0})
+}
+
+/// What is on the first line of the conversation.
+fn top(d: &mut Desk) -> String {
+    d.screen().lines().nth(3).unwrap().trim().to_string()
+}
+
+#[test]
+fn opening_and_closing_tools_keeps_the_place() {
+    let mut d = long((0..40).flat_map(|i| [tool(&format!("t{i}"), "x\ny"), says(&format!("c{i}"), "claude", &format!("done {i}"))]).collect());
+    d.key(KeyCode::Tab, NONE);
+    d.key(KeyCode::Home, NONE);
+    d.key(KeyCode::Tab, NONE);
+    assert!(d.screen().contains("done 0"), "{}", d.screen());
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Down, NONE);
+    while !top(&mut d).contains("done 20") {
+        d.key(KeyCode::Down, NONE);
+    }
+    d.key(KeyCode::Tab, NONE);
+    assert!(top(&mut d).contains("done 20"), "{}", d.screen());
+    // A larger window has no holes in it, and the next key moves at once.
+    d.key(KeyCode::Tab, NONE);
+    d.key(KeyCode::Home, NONE);
+    d.go(Event::Resize(80, 40));
+    assert!(d.screen().contains("done 0") && d.screen().contains("done 15"), "{}", d.screen());
+    let before = d.screen();
+    d.key(KeyCode::Down, NONE);
+    assert_ne!(d.screen(), before);
+}
+
+#[test]
+fn what_one_reads_stays_whatever_comes_above_it() {
+    // A reply that is being written, and somebody's next prompt.
+    let text: String = (1..=40).map(|i| format!("\nline {i}")).collect();
+    let mut d = long(vec![says("1", "you", "Go on")]);
+    d.note("session/rows", json!({"id": "s-1", "write": text}));
+    (0..15).for_each(|_| d.key(KeyCode::Up, NONE));
+    let before = d.screen();
+    d.note("session/rows", json!({"id": "s-1", "rows": [says("2", "you", "And the docs")]}));
+    assert_eq!(d.screen(), before);
+    // It is all there now, and is a row.
+    d.note("session/rows", json!({"id": "s-1", "rows": [says("3", "claude", &(text + "\nend"))], "written": true}));
+    assert_eq!(d.screen(), before);
+    // A late result of a tool further up.
+    let many = (0..30).map(|i| says(&format!("n{i}"), "claude", &format!("line {i}")));
+    let mut d = long([tool("t", "")].into_iter().chain(many).collect());
+    d.key(KeyCode::Tab, NONE);
+    (0..5).for_each(|_| d.key(KeyCode::Up, NONE));
+    let before = d.screen();
+    d.note("session/rows", json!({"id": "s-1", "rows": [tool("t", "a\nb\nc\nd\ne\nf")]}));
+    assert_eq!(d.screen(), before);
+    // In a question, which is always at the end.
+    let asks = |input: &str| json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "asks", "last": "", "ts": 5.0, "ask": {"tool": "Bash", "text": "Remove it", "input": input}});
+    d.note("session/changed", asks(&(0..30).map(|i| format!("rm {i}\n")).collect::<String>()));
+    d.go(Event::Resize(80, 10));
+    d.key(KeyCode::End, NONE);
+    (0..4).for_each(|_| d.key(KeyCode::Up, NONE));
+    let before = d.screen();
+    assert!(top(&mut d).contains("rm "), "{before}");
+    d.note("session/rows", json!({"id": "s-1", "rows": [says("x", "note", "one more")]}));
+    assert_eq!(d.screen(), before);
+    // Answered: what there is now is there.
+    d.note("session/changed", json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "working", "last": "", "ts": 5.0}));
+    assert!(d.screen().contains("one more"), "{}", d.screen());
+}
+
+#[test]
+fn without_the_daemon_nobody_asks() {
+    let mut d = desk(120);
+    assert!(text(&mut d).contains("Needs you (4)"));
+    d.go(Event::Lost);
+    let page = text(&mut d);
+    assert!(page.contains("Needs you (3)") && !page.contains("/srv/physics"), "{page}");
+}
+
+#[test]
+fn f5_asks_for_everything_again() {
+    let mut d = desk(100);
+    to(&mut d, "physics");
+    keys(&mut d, "\n");
+    let (tag, _) = d.take("session/watch").unwrap();
+    d.go(Event::Reply(tag, Err("that session is gone".into())));
+    d.sees("Loading");
+    d.key(KeyCode::F(5), NONE);
+    let (tag, _) = d.take("session/list").expect("F5 asks nothing");
+    d.go(Event::Reply(tag, Ok(fixture("state")["session/list"].clone())));
+    answer(&mut d);
+    d.sees("Two of them");
+}
+
+/// It is about a command, not about somebody's file.
+#[test]
+fn a_question_is_answered_where_it_is_asked() {
+    for key in ["a", "d"] {
+        let mut d = desk(120);
+        to(&mut d, "site asks");
+        keys(&mut d, key);
+        assert!(d.app.over.is_none() && d.app.toast.as_ref().is_some_and(|t| t.text.contains("terminal it runs in")), "{key}");
+    }
+}

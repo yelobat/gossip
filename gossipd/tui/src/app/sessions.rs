@@ -1,5 +1,7 @@
 //! The sessions of Claude Code on this computer, as they go on.
 
+use std::cell::RefCell;
+
 use super::*;
 
 /// So many rows of each are kept, as gossipd does.
@@ -41,7 +43,7 @@ pub struct Seen {
 
 /// Something somebody said or did.
 pub struct Did {
-    key: String,
+    pub key: String,
     /// `you`, `claude`, `tool` or `note`.
     pub who: String,
     pub tool: String,
@@ -51,6 +53,8 @@ pub struct Did {
     pub result: String,
     pub failed: bool,
     pub ts: f64,
+    /// As it was drawn last.
+    pub laid: RefCell<Option<ui::Laid>>,
 }
 
 impl Did {
@@ -87,6 +91,7 @@ impl Seen {
                 result: s(r, "result"),
                 failed: r["failed"] == true,
                 ts: r["ts"].as_f64().unwrap_or(0.0),
+                laid: RefCell::default(),
             };
             match self.rows.iter_mut().rev().find(|o| o.key == did.key) {
                 Some(old) => *old = did,
@@ -121,19 +126,20 @@ impl App {
         list.iter().for_each(|v| self.set_session(v));
     }
 
-    /// Whoever reads further up in the session `id` sees the same after `change`,
-    /// which is told whether somebody does.
-    fn keeping_place(&mut self, id: &str, change: impl FnOnce(&mut Self, bool)) {
-        let view = format!("{VIEW}{id}");
-        let up = self.talks.get(&view).map_or(0, |t| t.up);
-        if up == 0 || self.current.as_ref() != Some(&view) {
-            return change(self, false);
+    /// Whoever reads further up in the session in view has the same on the first
+    /// line after `change`, which is told whether somebody does.
+    pub(super) fn keeping_place(&mut self, change: impl FnOnce(&mut Self, bool)) {
+        let reads = self.reading().is_some() && self.talk().is_some_and(|t| t.up > 0);
+        let place = reads.then(|| ui::place(self)).flatten();
+        change(self, place.is_some());
+        let up = place.map(|place| ui::up_to(self, &place));
+        if let (Some(up), Some(t)) = (up, self.current.as_ref().and_then(|id| self.talks.get_mut(id))) {
+            t.up = up;
         }
-        let before = ui::extent(self).0;
-        change(self, true);
-        let now = ui::extent(self);
-        let most = now.0.saturating_sub(now.1);
-        self.talks.get_mut(&view).expect("it is scrolled").up = (up + now.0).saturating_sub(before).min(most);
+    }
+
+    fn in_view(&self, id: &str) -> bool {
+        self.current.as_deref().and_then(|v| v.strip_prefix(VIEW)) == Some(id)
     }
 
     fn set_session(&mut self, v: &Value) {
@@ -150,19 +156,20 @@ impl App {
             seen: None,
             asked: false,
         };
-        self.keeping_place(&s(v, "id"), |app, _| match app.sessions.iter_mut().find(|o| o.id == new.id) {
+        let set = |app: &mut Self, _| match app.sessions.iter_mut().find(|o| o.id == new.id) {
             Some(old) => {
                 (new.seen, new.asked) = (old.seen.take(), old.asked);
                 *old = new;
             }
             None => app.sessions.push(new),
-        });
+        };
+        if self.in_view(v["id"].as_str().unwrap_or("")) { self.keeping_place(set) } else { set(self, false) }
         self.sessions.sort_by_cached_key(|s| (s.name.to_lowercase(), s.id.clone()));
     }
 
     /// What is in the session `id`, all of it or what is new.
     pub(super) fn set_seen(&mut self, id: &str, v: &Value, all: bool) {
-        self.keeping_place(id, |app, further_up| {
+        let set = |app: &mut Self, further_up: bool| {
             let Some(s) = app.sessions.iter_mut().find(|s| s.id == id) else { return };
             if all {
                 s.seen = Some(Seen::default());
@@ -174,7 +181,8 @@ impl App {
                 let over = seen.rows.len().saturating_sub(MOST_ROWS);
                 seen.rows.drain(..over);
             }
-        });
+        };
+        if self.in_view(id) { self.keeping_place(set) } else { set(self, false) }
     }
 
     pub(super) fn hear_of_sessions(&mut self, method: &str, p: &Value) {
@@ -184,6 +192,11 @@ impl App {
             "session/gone" => self.sessions.iter_mut().filter(|o| p["id"] == o.id).for_each(Session::end),
             _ => {}
         }
+    }
+
+    /// Without the daemon there is no telling what they do.
+    pub(super) fn end_sessions(&mut self) {
+        self.sessions.iter_mut().for_each(Session::end);
     }
 
     /// The daemon has to be asked again for all it knows of them.
@@ -225,6 +238,10 @@ impl App {
 const ENDED: &str = "ended";
 
 impl Session {
+    pub fn ended(&self) -> bool {
+        self.state == ENDED
+    }
+
     fn end(&mut self) {
         (self.state, self.ask, self.agent, self.asked) = (ENDED.into(), None, None, false);
     }
