@@ -209,7 +209,8 @@
 (defun ss-letters (text)
   "How each letter of TEXT looks, in whatever order that is kept."
   (cl-loop for i below (length text)
-           collect (sort (cl-loop for (k v) on (text-properties-at i text) by #'cddr collect (cons k v)) (lambda (a b) (string< (car a) (car b))))))
+           ;; In Emacs 28 what a click does remembers where it was made.
+           collect (sort (cl-loop for (k v) on (text-properties-at i text) by #'cddr unless (eq k 'action) collect (cons k v)) (lambda (a b) (string< (car a) (car b))))))
 
 (defun ss-line () (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
 
