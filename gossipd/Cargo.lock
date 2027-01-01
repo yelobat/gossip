@@ -2738,6 +2738,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gossip-client",
  "gossipd-core",
+ "libc",
  "serde",
  "serde_json",
 ]

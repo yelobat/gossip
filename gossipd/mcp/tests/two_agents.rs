@@ -413,6 +413,28 @@ fn an_agent_from_an_older_version_goes_on_where_it_was() {
     }
 }
 
+/// Claude Code runs the monitor through a shell. When it is killed the shell is
+/// not, so the monitor still has the parent it had.
+#[cfg(unix)]
+#[test]
+fn a_monitor_ends_once_nobody_reads_it() {
+    let run = base_dir("unread");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"));
+    command.arg("listen").env("CLAUDE_CODE_SESSION_ID", "s-1").env("XDG_RUNTIME_DIR", &run).env_remove("CLAUDE_PID");
+    let mut monitor = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(monitor.try_wait().unwrap().is_none(), "it waits for its server");
+    drop(monitor.stdout.take());
+    let end = Instant::now() + Duration::from_secs(10);
+    while monitor.try_wait().unwrap().is_none() {
+        if Instant::now() > end {
+            monitor.kill().unwrap();
+            panic!("it goes on though nobody reads it");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// `gossip-mcp listen`, as our plugin has Claude Code run it.
 struct Monitor(Child, Receiver<String>);
 

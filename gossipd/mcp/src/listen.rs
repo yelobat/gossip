@@ -181,13 +181,27 @@ fn listeners(ctx: &Ctx, change: impl Fn(usize) -> usize) {
     }
 }
 
+/// Whether somebody reads what we print. Claude Code runs us through a shell,
+/// so if it is killed, this is how we know.
+fn heard() -> bool {
+    #[cfg(unix)]
+    {
+        let mut out = libc::pollfd { fd: 1, events: libc::POLLOUT, revents: 0 };
+        // SAFETY: it is one `pollfd`, as we say, and it lives until this returns.
+        unsafe { libc::poll(&mut out, 1, 0) };
+        out.revents & (libc::POLLERR | libc::POLLHUP) == 0
+    }
+    #[cfg(not(unix))]
+    true
+}
+
 /// `gossip-mcp listen`: print a line whenever the session has something to
 /// read. Runs until Claude Code ends it.
 pub fn follow() {
     let (files, started_by) = (files(std::env::var("CLAUDE_PID").ok()), parent());
     // ponytail: Windows doesn't tell us that Claude Code crashed; then this
     // sleeps on until the computer restarts.
-    while parent() == started_by {
+    while parent() == started_by && heard() {
         if files.iter().find_map(|f| hear(f)) == Some(false) {
             return;
         }
