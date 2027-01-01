@@ -17,11 +17,12 @@ mod sync;
 mod tor;
 mod trust;
 
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use gossipd_core::frame::encode_frame;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 #[derive(Clone)]
 pub struct ClientHandle {
@@ -29,7 +30,13 @@ pub struct ClientHandle {
     /// The agent this client works for; empty for the person's own apps.
     agent: Arc<str>,
     tx: mpsc::UnboundedSender<Arc<Vec<u8>>>,
+    /// The bytes it has yet to read. Once there are too many, `cut` ends its
+    /// connection: an app that was stopped would have us keep them for days.
+    waiting: Arc<AtomicUsize>,
+    cut: Arc<Notify>,
 }
+
+const MOST_WAITING: usize = 64 * 1024 * 1024;
 
 impl ClientHandle {
     pub fn id(&self) -> u64 {
@@ -41,8 +48,15 @@ impl ClientHandle {
     }
 
     fn send(&self, payload: &Value) {
-        let bytes = Arc::new(encode_frame(payload.to_string().as_bytes()));
-        self.tx.send(bytes).ok();
+        self.pass(Arc::new(encode_frame(payload.to_string().as_bytes())));
+    }
+
+    fn pass(&self, bytes: Arc<Vec<u8>>) -> bool {
+        if self.waiting.fetch_add(bytes.len(), Relaxed) > MOST_WAITING {
+            self.cut.notify_one();
+            return false;
+        }
+        self.tx.send(bytes).is_ok()
     }
 
     pub fn respond(&self, id: &Value, result: Value) {
@@ -91,7 +105,7 @@ impl Notifier {
         self.clients
             .lock()
             .unwrap()
-            .retain(|c| !(c.agent.is_empty() || concerns(&c.agent)) || c.tx.send(bytes.clone()).is_ok());
+            .retain(|c| !(c.agent.is_empty() || concerns(&c.agent)) || c.pass(bytes.clone()));
     }
 
     pub fn notify_client(&self, id: u64, method: &str, params: Value) {
@@ -99,7 +113,7 @@ impl Notifier {
         let bytes = Arc::new(encode_frame(payload.to_string().as_bytes()));
         for c in self.clients.lock().unwrap().iter() {
             if c.id == id {
-                c.tx.send(bytes.clone()).ok();
+                c.pass(bytes.clone());
             }
         }
     }

@@ -2917,7 +2917,7 @@ fn sessions_are_seen_by_the_owner() {
 
     let mut one = Daemon::claude(&dir, "s-1");
     assert_eq!(one.request("identity/get", json!({}))["agent"], "session:s-1");
-    one.request("session/update", json!({"name": "engine", "folder": "/x/Bridge", "claude": 4711, "state": "working",
+    one.request("session/update", json!({"fresh": true, "name": "engine", "folder": "/x/Bridge", "claude": 4711, "state": "working",
         "rows": [{"key": "1", "who": "you", "text": "Run the\ntests", "ts": 5.0}]}));
     let seen = app.wait_notification(Duration::from_secs(5), |m, p| m == "session/changed" && p["id"] == "s-1");
     assert_eq!(seen, json!({"id": "s-1", "name": "engine", "folder": "/x/Bridge", "state": "working", "last": "you: Run the", "ts": 5.0}));
@@ -2959,7 +2959,7 @@ fn sessions_are_seen_by_the_owner() {
 
     // Two that are called the same can be told apart.
     let mut two = Daemon::claude(&dir, "s-2");
-    two.request("session/update", json!({"name": "engine", "folder": "/x/Bridge", "state": "idle"}));
+    two.request("session/update", json!({"fresh": true, "name": "engine", "folder": "/x/Bridge", "state": "idle"}));
     let names = |app: &mut Daemon| app.request("session/list", json!({})).as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(names(&mut app), ["engine", "engine 2"]);
     two.request("session/update", json!({"name": "game"}));
@@ -3010,7 +3010,7 @@ fn sessions_that_end_leave_nothing_open() {
     let before = open();
     for i in 0..20 {
         let mut one = Daemon::claude(&dir, &format!("s-{i}"));
-        one.request("session/update", json!({"name": "engine", "state": "idle"}));
+        one.request("session/update", json!({"fresh": true, "name": "engine", "state": "idle"}));
         drop(one);
         app.wait_notification(Duration::from_secs(5), |m, _| m == "session/gone");
     }
@@ -3023,6 +3023,34 @@ fn sessions_that_end_leave_nothing_open() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// An app that was stopped, with Ctrl+Z say, reads nothing for days.
+#[test]
+fn who_never_reads_is_cut_off() {
+    let dir = std::env::temp_dir().join(format!("gossipd-it-deaf-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut app = Daemon::spawn(&dir, 0);
+    let mut one = Daemon::claude(&dir, "s-1");
+    one.request("session/update", json!({"fresh": true, "name": "engine", "state": "working"}));
+    let control = std::fs::read_to_string(dir.join("gossip.port")).unwrap();
+    let (port, token) = control.trim().split_once('\n').unwrap();
+    let mut deaf = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    for frame in [json!({"auth": token}), json!({"jsonrpc": "2.0", "id": 1, "method": "session/watch", "params": {"id": "s-1"}})] {
+        deaf.write_all(&encode_frame(frame.to_string().as_bytes())).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let much = "x".repeat(4_000_000);
+    for _ in 0..20 {
+        one.request("session/update", json!({"write": much}));
+    }
+    deaf.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let all = std::io::copy(&mut deaf, &mut std::io::sink()).expect("it ends");
+    assert!(all < 76_000_000, "{all}");
+    // The others go on.
+    assert_eq!(app.request("session/list", json!({}))[0]["name"], "engine");
+    app.shutdown();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Two links of one session, as when its helper is started again: the old one
 /// that goes doesn't take it away.
 #[test]
@@ -3031,9 +3059,11 @@ fn a_session_that_links_again_stays() {
     std::fs::remove_dir_all(&dir).ok();
     let mut app = Daemon::spawn(&dir, 0);
     let mut old = Daemon::claude(&dir, "s-1");
-    old.request("session/update", json!({"name": "engine", "state": "idle"}));
+    old.request("session/update", json!({"fresh": true, "name": "engine", "state": "idle"}));
     let mut new = Daemon::claude(&dir, "s-1");
     new.request("session/update", json!({"fresh": true, "name": "engine", "state": "working"}));
+    // Nor does a word of the old one: it has to tell everything again first.
+    old.request_err("session/update", json!({"state": "idle"}));
     drop(old);
     std::thread::sleep(Duration::from_millis(300));
     let list = app.request("session/list", json!({}));

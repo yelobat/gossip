@@ -38,12 +38,13 @@ test('what happens goes to the helper as it happened', ACCOUNT, async ($, on) =>
   expect(told()[0]).toMatchObject({ is: 'past', rows: [{ text: 'Hi' }] })
 
   sent = ''
-  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'x'.repeat(30_000) } })
+  // The emoji is two letters, and the cut is between them.
+  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'x'.repeat(19_999) + '😀'.repeat(9) } })
   await $.command.run({ command: 'rename', args: 'engine', origin: { kind: 'plugin', name: 'x' }, presentation: { isFullscreen: false, columns: 80 } })
   await clock.advance(10)
   const [ask, prompt, name] = told()
   expect(ask).toMatchObject({ is: 'ask', tool: 'Bash' })
-  expect(ask.input.command.length).toBe(20_000)
+  expect(ask.input.command).toBe('x'.repeat(19_999) + '…')
   expect(prompt).toMatchObject({ is: 'prompt', text: '/rename engine', from: 'plugin' })
   expect(name).toEqual({ is: 'session', name: 'engine' })
 
@@ -95,7 +96,7 @@ test('a long history is made to fit', async ($, on) => {
   const { rows } = JSON.parse(sent.join(''))
   expect(rows.at(-1).uuid).toBe('299')
   expect(rows.length).toBeGreaterThan(50)
-  expect(rows.at(-1).toolUses).toEqual([{ tool_use_id: 't299', tool: 'Read', input: {}, text: 'y'.repeat(4001) }])
+  expect(rows.at(-1).toolUses).toEqual([{ tool_use_id: 't299', tool: 'Read', input: {}, text: 'y'.repeat(4000) + '…' }])
 })
 
 test('what is written is passed on a little later, all at once', async ($, on) => {

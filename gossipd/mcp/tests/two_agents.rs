@@ -1657,6 +1657,30 @@ fn an_older_gossip_is_refused() {
     }
 }
 
+/// Claude Code waits for nobody's helper.
+#[test]
+fn a_helper_ends_with_its_session_though_gossip_hangs() {
+    let dir = base_dir("hangs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(dir.join("gossip.port"), format!("{}\nabc\n", silent.local_addr().unwrap().port())).unwrap();
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+        .args(["session", "--data-dir"])
+        .arg(&dir)
+        .env("CLAUDE_CODE_SESSION_ID", "s-1")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _link = silent.accept().unwrap();
+    let mut stdin = helper.stdin.take().unwrap();
+    writeln!(stdin, "{}", json!({"is": "state", "status": "busy"})).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    drop(stdin);
+    let begin = Instant::now();
+    assert!(helper.wait().unwrap().success());
+    assert!(begin.elapsed() < Duration::from_secs(1), "{:?}", begin.elapsed());
+}
+
 /// What our plugin starts beside a session: it waits for a gossip to run, and
 /// tells a new one everything again.
 #[test]
@@ -1710,6 +1734,17 @@ fn a_session_is_seen_whenever_gossip_runs() {
         }
         say(json!({"is": "row", "uuid": "u", "door": "response", "content": [{"type": "text", "text": "All pass."}]}));
         if rows == 2 {
+            // A great many at once keep nobody waiting.
+            for i in 0..12_000 {
+                say(json!({"is": "row", "uuid": i.to_string(), "door": "response", "content": [{"type": "text", "text": i.to_string()}]}));
+            }
+            say(json!({"is": "state", "status": "idle"}));
+            let begin = Instant::now();
+            list(&person, &|l| l[0]["last"] == "11999" && l[0]["state"] == "idle");
+            assert!(begin.elapsed() < Duration::from_secs(4), "{:?}", begin.elapsed());
+            let all = person.request("session/watch", json!({"id": seen["id"]})).unwrap();
+            let keys: Vec<&Value> = all["rows"].as_array().unwrap().iter().map(|r| &r["text"]).collect();
+            assert_eq!((keys.len(), keys[0], keys[399]), (400, &json!("11600"), &json!("11999")));
             drop(stdin);
             list(&person, &|l| l == &json!([]));
             assert!(helper.wait().unwrap().success());

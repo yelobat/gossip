@@ -10,7 +10,7 @@ use gossip_client::Client;
 use serde_json::{json, Value};
 
 use crate::config::Config;
-use crate::rows::Session;
+use crate::rows::{Session, MOST_ROWS};
 
 /// How often to look whether gossip runs now.
 const RETRY: Duration = Duration::from_secs(2);
@@ -21,8 +21,6 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 enum Heard {
     Event(Value),
-    /// The session is over.
-    End,
     /// This link to gossip is, by its number.
     Lost(u64),
 }
@@ -40,7 +38,8 @@ fn listen(to: Sender<Heard>) {
             }
         }
     }
-    to.send(Heard::End).ok();
+    // The session is over, and nobody waits for a gossip that hangs.
+    std::process::exit(0);
 }
 
 /// Put `news` after what is in `all` already, to go out together.
@@ -114,6 +113,7 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
             None => from.recv_timeout(RETRY),
         };
         let until = Instant::now() + TOGETHER;
+        // No longer than that, however much more there is.
         loop {
             match next {
                 Ok(Heard::Event(event)) => {
@@ -122,10 +122,17 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
                     }
                 }
                 Ok(Heard::Lost(n)) => drop(link.take_if(|_| n == links)),
-                Ok(Heard::End) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => break,
             }
-            next = from.recv_timeout(until.saturating_duration_since(Instant::now()));
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            next = from.recv_timeout(left);
+        }
+        if news["rows"].as_array().is_some_and(|rows| rows.len() > MOST_ROWS) {
+            news = session.whole();
         }
         if !news.is_null() {
             link.take_if(|l| l.request_timeout("session/update", news, PATIENCE).is_err());

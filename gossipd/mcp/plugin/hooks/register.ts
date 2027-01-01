@@ -6,11 +6,12 @@ import type { EngineInterface, Register } from 'claude-code'
 
 // Longer texts are cut: nobody reads them on a page, and pictures are texts here.
 const MOST = 20_000
-// One more than the helper keeps, for it to see that there is more.
-const MOST_TOOL = 4_001
+const MOST_TOOL = 4_000
 // In letters; no more than 4 MiB can be sent at once.
 const MOST_PAST = 1_000_000
-const cut = (_: string, v: unknown) => (typeof v === 'string' && v.length > MOST ? v.slice(0, MOST) : v)
+// Half an emoji, which a cut can leave, is nothing that the helper can read.
+const cut = (s: string, most: number) => (s.length > most ? s.slice(0, most) + '…' : s).replace(/\p{Surrogate}/gu, '')
+const short = (_: string, v: unknown) => (typeof v === 'string' ? cut(v, MOST) : v)
 
 // Not there yet, or not any more.
 let helper: Parameters<EngineInterface['process']['send']>[0]['token'] | undefined | null
@@ -20,7 +21,7 @@ let text = ''
 // Nobody waits for this: a session goes on whatever becomes of its helper.
 function tell($: EngineInterface, event: object) {
   if (helper === null) return
-  const line = JSON.stringify(event, cut) + '\n'
+  const line = JSON.stringify(event, short) + '\n'
   if (helper === undefined) {
     if (before.length < 1000) before.push(line)
     return
@@ -39,10 +40,10 @@ async function past($: EngineInterface, fresh: boolean) {
       role,
       uuid,
       text,
-      toolUses: toolUses.map(t => ({ tool_use_id: t.tool_use_id, tool: t.tool, input: t.input, text: t.text?.slice(0, MOST_TOOL), isError: t.isError })),
+      toolUses: toolUses.map(t => ({ tool_use_id: t.tool_use_id, tool: t.tool, input: t.input, text: t.text === undefined ? undefined : cut(t.text, MOST_TOOL), isError: t.isError })),
     }))
     .reverse()
-    .filter(row => (size += JSON.stringify(row, cut).length) < MOST_PAST)
+    .filter(row => (size += JSON.stringify(row, short).length) < MOST_PAST)
     .reverse()
   if (fresh || rows.length) tell($, { is: 'past', fresh, rows })
 }

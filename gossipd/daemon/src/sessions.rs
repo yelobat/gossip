@@ -2,7 +2,7 @@
 //! go on. A helper beside each tells us (`gossip-mcp session`). What is in
 //! them stays in memory: never on disk, never for contacts or agents.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{json, Value};
 
@@ -44,7 +44,7 @@ struct Session {
     /// When it was begun or resumed, and when something was said last.
     since: f64,
     ts: f64,
-    rows: Vec<Value>,
+    rows: VecDeque<Value>,
     /// The reply as far as it is written.
     writing: String,
     /// What the person's apps were told last.
@@ -75,10 +75,13 @@ fn in_short(row: &Value) -> String {
 
 impl Session {
     fn take(&mut self, said: &Value) {
-        for (key, field) in [("name", &mut self.title), ("folder", &mut self.folder), ("state", &mut self.state)] {
+        for (key, field) in [("name", &mut self.title), ("state", &mut self.state)] {
             if let Some(s) = said[key].as_str() {
                 *field = first_line(s);
             }
+        }
+        if let Some(folder) = said["folder"].as_str() {
+            self.folder = folder.replace(char::is_control, " ");
         }
         if let Some(pid) = said["claude"].as_u64() {
             self.claude = Some(pid);
@@ -99,11 +102,12 @@ impl Session {
             self.ts = self.ts.max(row["ts"].as_f64().unwrap_or(0.0));
             match self.rows.iter_mut().rev().find(|r| r["key"] == row["key"]) {
                 Some(old) => *old = row.clone(),
-                None => self.rows.push(row.clone()),
+                None => self.rows.push_back(row.clone()),
+            }
+            if self.rows.len() > MOST_ROWS {
+                self.rows.pop_front();
             }
         }
-        let over = self.rows.len().saturating_sub(MOST_ROWS);
-        self.rows.drain(..over);
         if let Some(more) = said["write"].as_str().filter(|_| self.writing.len() < MOST_WRITING) {
             self.writing += more;
         }
@@ -162,16 +166,20 @@ pub fn changed(shared: &Shared) {
     }
 }
 
-/// The helper `client` of session `id` says what is new.
-pub fn update(shared: &Shared, client: u64, id: &str, said: &Value) {
+/// The helper `client` of session `id` says what is new. The last one that
+/// told everything stands for the session: another has to do so first.
+pub fn update(shared: &Shared, client: u64, id: &str, said: &Value) -> Result<Value, String> {
     {
         let mut sessions = shared.sessions.lock().unwrap();
-        // A newer helper of a session stands for it.
-        sessions.all.retain(|(c, s)| *c == client || s.id != id);
-        let at = sessions.all.iter().position(|(c, _)| *c == client).unwrap_or_else(|| {
-            sessions.all.push((client, Session { id: id.into(), state: "idle".into(), ..Default::default() }));
-            sessions.all.len() - 1
-        });
+        let at = match sessions.all.iter().position(|(c, _)| *c == client) {
+            Some(at) => at,
+            None if said["fresh"] != true => return Err("tell everything first, with fresh".into()),
+            None => {
+                sessions.all.retain(|(_, s)| s.id != id);
+                sessions.all.push((client, Session { id: id.into(), state: "idle".into(), ..Default::default() }));
+                sessions.all.len() - 1
+            }
+        };
         sessions.all[at].1.take(said);
         let mut note = json!({"id": id});
         for key in ["rows", "write", "written", "fresh"] {
@@ -186,6 +194,7 @@ pub fn update(shared: &Shared, client: u64, id: &str, said: &Value) {
         }
     }
     changed(shared);
+    Ok(json!({"ok": true}))
 }
 
 pub fn list(shared: &Shared) -> Value {
@@ -265,6 +274,16 @@ mod tests {
         all.name();
         let name = |id: &str| all.all.iter().find(|(_, s)| s.id == id).unwrap().1.name.clone();
         assert_eq!((name("0"), name("1")), ("engine 2".into(), "engine".into()));
+    }
+
+    /// The name of it is at the end.
+    #[test]
+    fn a_folder_far_down_has_its_name() {
+        let mut s = Session::default();
+        s.take(&json!({"folder": format!("/home/me/{}project", "deep/".repeat(100))}));
+        let mut all = Sessions { all: vec![(1, s)], ..Default::default() };
+        all.name();
+        assert_eq!(all.all[0].1.name, "project");
     }
 
     #[test]

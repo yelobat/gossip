@@ -208,8 +208,7 @@ impl Daemon {
             }
             "session/update" => {
                 let id = sessions::id_of(origin.agent()).ok_or((-32602, "only a session has this to say".to_string()))?;
-                sessions::update(&self.session()?.shared, origin.id(), id, &params);
-                Ok(json!({"ok": true}))
+                sessions::update(&self.session()?.shared, origin.id(), id, &params).map_err(|e| (-32602, e))
             }
             "session/list" => Ok(sessions::list(&self.session()?.shared)),
             "session/watch" => sessions::watch(&self.session()?.shared, origin.id(), &params).map_err(|e| (-32602, e)),

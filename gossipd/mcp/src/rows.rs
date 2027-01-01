@@ -2,12 +2,12 @@
 //! hooks module of our plugin passes on what Claude Code tells it, unchanged:
 //! whatever may have to change with Claude Code is here.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use serde_json::{json, Value};
 
 /// The last rows that are kept for a gossipd that starts later.
-const MOST_ROWS: usize = 400;
+pub const MOST_ROWS: usize = 400;
 /// The longest text of a row, and of what went into a tool or came out of it.
 const MOST_TEXT: usize = 50_000;
 const MOST_TOOL: usize = 4_000;
@@ -76,10 +76,11 @@ fn questions(all: &[Value]) -> String {
 }
 
 /// Whether Claude Code wrote this in the person's name, for the model only.
-/// Its tags have a hyphen, those of a web page that somebody pasted don't.
+/// It is a tag with a hyphen and ends with one, unlike most that somebody
+/// asks about a web page.
 fn from_the_program(text: &str) -> bool {
     let tag = text.trim_start().strip_prefix('<').and_then(|t| t.split(['>', ' ', '\n']).next());
-    tag.is_some_and(|t| t.contains('-') && !t.starts_with('!'))
+    tag.is_some_and(|t| t.contains('-') && !t.starts_with('!') && text.trim_end().ends_with('>'))
         || ["[Image: original ", "Base directory for this skill:", "Another Claude session sent a message:"].iter().any(|s| text.starts_with(s))
 }
 
@@ -290,21 +291,17 @@ impl Session {
         format!("g{}", self.made)
     }
 
+    /// The same as gossipd does it.
     fn keep(&mut self, rows: Vec<Value>) {
-        // By key: a tool's row comes again with what came out of it.
-        let mut at: HashMap<String, usize> = self.rows.iter().enumerate().filter_map(|(i, r)| Some((r["key"].as_str()?.to_string(), i))).collect();
         for row in rows {
-            let key = row["key"].as_str().unwrap_or("").to_string();
-            match at.get(&key) {
-                Some(i) => self.rows[*i] = row,
-                None => {
-                    at.insert(key, self.rows.len());
-                    self.rows.push_back(row);
-                }
+            // A tool's row comes again with what came out of it.
+            match self.rows.iter_mut().rev().find(|r| r["key"] == row["key"]) {
+                Some(old) => *old = row,
+                None => self.rows.push_back(row),
             }
-        }
-        while self.rows.len() > MOST_ROWS {
-            self.rows.pop_front();
+            if self.rows.len() > MOST_ROWS {
+                self.rows.pop_front();
+            }
         }
     }
 
@@ -480,6 +477,9 @@ mod tests {
         let said = |uuid: &str, text: &str| json!({"role": "user", "uuid": uuid, "text": text, "toolUses": []});
         let past = after(&[json!({"is": "past", "rows": [said("1", task), said("2", paste), said("3", ran), said("4", out)]})]);
         assert_eq!(read(&past), told);
+        // A page's own tags are not the program's.
+        let web = "<my-button> is not centred, why?";
+        assert_eq!(read(&after(&[json!({"is": "past", "rows": [said("1", web), said("2", "<system-reminder>\nx\n</system-reminder>\n")]})])), [format!("you {web}")]);
         let (own, local) = ("<command-message>parrot</command-message>\n<command-name>/parrot</command-name>\n<command-args>hello you</command-args>",
             "<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>");
         assert_eq!(read(&after(&[json!({"is": "past", "rows": [said("1", own), said("2", local)]})])), ["you /parrot hello you", "you /compact"]);

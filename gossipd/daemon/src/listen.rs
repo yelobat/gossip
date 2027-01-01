@@ -64,6 +64,8 @@ fn make_handle(notifier: &Notifier, agent: &str) -> (ClientHandle, mpsc::Unbound
         agent: agent.into(),
         id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         tx,
+        waiting: Default::default(),
+        cut: Default::default(),
     };
     notifier.register(handle.clone());
     (handle, rx)
@@ -72,12 +74,14 @@ fn make_handle(notifier: &Notifier, agent: &str) -> (ClientHandle, mpsc::Unbound
 pub fn serve_stdio(requests: Requests, notifier: &Notifier) {
     let (handle, mut rx) = make_handle(notifier, "");
 
+    let waiting = handle.waiting.clone();
     tokio::task::spawn_blocking(move || {
         let mut out = std::io::stdout();
         while let Some(bytes) = rx.blocking_recv() {
             if out.write_all(&bytes).and_then(|_| out.flush()).is_err() {
                 break;
             }
+            waiting.fetch_sub(bytes.len(), SeqCst);
         }
     });
 
@@ -234,11 +238,19 @@ async fn serve_conn(
     }
 
     let (handle, mut rx) = make_handle(&notifier, &agent);
+    let (waiting, cut) = (handle.waiting.clone(), handle.cut.clone());
     tokio::spawn(async move {
-        while let Some(bytes) = rx.recv().await {
-            if write.write_all(&bytes).await.is_err() {
-                break;
+        let pass = async {
+            while let Some(bytes) = rx.recv().await {
+                if write.write_all(&bytes).await.is_err() {
+                    break;
+                }
+                waiting.fetch_sub(bytes.len(), SeqCst);
             }
+        };
+        tokio::select! {
+            _ = pass => {}
+            _ = cut.notified() => tracing::warn!("a client reads nothing any more, closing its connection"),
         }
     });
 
