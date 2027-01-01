@@ -421,8 +421,9 @@ TITLE is a string, or a function that returns it.  Each choice is
                  (min (1- (cdr region)) (+ (car region) offset))
                (min (point-max) before))))))
 
-(defun gossip-ui--redraw (draw)
+(defun gossip-ui--redraw (draw &optional part)
   "Call DRAW to replace what is drawn, keeping everyone's place.
+With PART, only what is after that position is drawn again.
 What is being written stays, and so does the way windows are scrolled:
 unless they show the end, which they then still do.  Nothing at all
 happens if DRAW fails, or draws what is there already."
@@ -432,7 +433,8 @@ happens if DRAW fails, or draws what is there already."
                            (list w (gossip-ui--place (window-point w)) (gossip-ui--place (window-start w))))
                          (get-buffer-window-list nil nil t)))
         ;; The new goes before the old, and then one of them goes.
-        (old (copy-marker (point-min) t))
+        (from (or part (point-min)))
+        (old (copy-marker (or part (point-min)) t))
         (end (copy-marker (or gossip-ui--input (point-max)) t))
         (undo buffer-undo-list)
         (inhibit-read-only t)
@@ -440,17 +442,17 @@ happens if DRAW fails, or draws what is there already."
         deactivate-mark new)
     (setq buffer-undo-list t)
     (save-excursion
-      (goto-char (point-min))
+      (goto-char from)
       (condition-case err
           (progn (funcall draw)
-                 (setq new (buffer-substring (point-min) old)))
+                 (setq new (buffer-substring from old)))
         (error (message "gossip: cannot draw this: %s" (error-message-string err)))))
     ;; Not `equal-including-properties': before Emacs 29 that finds the same
     ;; face, made twice, to be different.
     (when (and new (equal new gossip-ui--drawn)
                (equal (object-intervals new) (object-intervals gossip-ui--drawn)))
       (setq new nil))
-    (if new (delete-region old end) (delete-region (point-min) old))
+    (if new (delete-region old end) (delete-region from old))
     (when gossip-ui--input
       (set-marker gossip-ui--input end))
     (set-marker old nil)
@@ -460,7 +462,7 @@ happens if DRAW fails, or draws what is there already."
     ;; keeping it would mean moving every recorded position.
     (setq buffer-undo-list (if (and new (not (eq undo t))) nil undo))
     (when new
-      (setq gossip-ui--drawn new)
+      (setq gossip-ui--drawn (unless part new))
       (goto-char (gossip-ui--find here))
       (when mark
         (set-marker (mark-marker) (gossip-ui--find mark)))

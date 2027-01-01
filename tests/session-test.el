@@ -159,6 +159,16 @@
       (dotimes (_ 10) (ss-hear 'session/rows :id "s-1" :write "word "))
       (setq ms (/ (car (time-convert (time-subtract nil start) 1000)) 10))
       (message "a piece of a reply at the end of a long session: %d ms" ms)
-      (should (< ms 150)))))
+      (should (< ms 30)))
+    ;; It is the same as if all had been drawn again.
+    (let ((drawn (buffer-string)))
+      (should (string-search (mapconcat #'identity (make-list 10 "word") " ") drawn))
+      (setq gossip-sessions--above nil)
+      (gossip-sessions--draw)
+      (should (equal (buffer-string) drawn)))
+    ;; What is above it can still change.
+    (ss-hear 'session/rows :id "s-1" :rows [(:key "k498" :who "claude" :ts 1.0 :text "Another end")])
+    (should (string-search "Another end" (buffer-string)))
+    (should (string-search "word word" (buffer-string)))))
 
 (provide 'session-test)
