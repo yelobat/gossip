@@ -99,6 +99,8 @@ impl Daemon {
             .env("GOSSIPD_GC_SECS", "1")
             .env("GOSSIPD_PUSH_GRACE_SECS", "2")
             .env("GOSSIPD_CONTROL", data_dir.join("gossip.port"))
+            // These tests play the person, also where Claude runs them.
+            .env("GOSSIPD_TEST_CLAUDE", std::env::var("CLAUDE_PID").unwrap_or_default())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // GOSSIPD_TEST_STDERR=1 (with RUST_LOG) shows daemon logs when debugging a test.
@@ -1121,6 +1123,7 @@ fn messages_sent_after_restoring_an_old_backup_arrive() {
         b.wait_notification(Duration::from_secs(30), |m, p| m == "msg/received" && p["body"] == body);
     };
     arrives(&mut a, &mut b, "before the backup");
+    a.request("session/approving", json!({"on": true}));
     a.request("profile/export", json!({"path": backup}));
     arrives(&mut a, &mut b, "lost 1");
     arrives(&mut a, &mut b, "lost 2");
@@ -1128,6 +1131,8 @@ fn messages_sent_after_restoring_an_old_backup_arrive() {
     a.shutdown();
 
     let mut a = Daemon::spawn(&restored, pa);
+    // That was switched on for the computer it came from.
+    assert_eq!(a.request("session/approving", json!({})), json!({"on": false}));
     for body in ["after 1", "after 2", "after 3"] {
         arrives(&mut a, &mut b, body);
     }
@@ -3173,8 +3178,30 @@ fn what_a_session_starts_does_not_speak_for_the_owner() {
     for c in [&mut app, &mut attached] {
         c.request("session/send", json!({"id": "s-1", "text": "x"}));
     }
+    // Nor does a Claude that we haven't heard of, such as one whose helper links
+    // again in a moment: also if no session is here at all.
+    drop(one);
+    attached.wait_notification(Duration::from_secs(5), |m, _| m == "session/gone");
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_program_that_claude_started", "--ignored", "--nocapture"])
+        .env("CLAUDE_PID", std::process::id().to_string())
+        .env("GOSSIPD_TEST_DIR", &dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(app.request("session/approving", json!({})), json!({"on": false}));
+    assert_eq!(app.request("session/approving", json!({"on": true})), json!({"on": true}));
     app.shutdown();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Not a test by itself: the one above runs it.
+#[test]
+#[ignore]
+fn a_program_that_claude_started() {
+    let dir = std::env::var("GOSSIPD_TEST_DIR").unwrap();
+    let e = Daemon::attach(dir.as_ref()).request_err("session/approving", json!({"on": true}));
+    assert!(e["message"].as_str().unwrap().contains("started by a Claude session"), "{e}");
 }
 
 /// Whoever wrote it, and nobody else, has it back then.

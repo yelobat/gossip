@@ -31,7 +31,7 @@ pub struct ClientHandle {
     /// The agent this client works for; empty for the person's own apps.
     agent: Arc<str>,
     /// How it is connected, unless it started us and talks to us directly.
-    conn: Option<inside::Ports>,
+    conn: Option<inside::Ends>,
     tx: mpsc::UnboundedSender<Arc<Vec<u8>>>,
     /// The bytes it has yet to read. Once there are too many, `cut` ends its
     /// connection: an app that was stopped would have us keep them for days.
@@ -50,7 +50,7 @@ impl ClientHandle {
         &self.agent
     }
 
-    pub fn conn(&self) -> Option<inside::Ports> {
+    pub fn conn(&self) -> Option<inside::Ends> {
         self.conn
     }
 

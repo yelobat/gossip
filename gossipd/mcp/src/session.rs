@@ -131,7 +131,7 @@ fn follow(from: &Receiver<Heard>, ends: &Sender<Heard>, session: &mut Session, c
                 Ok(Heard::Order(n)) => {
                     let (order, new) = match &n.method[..] {
                         "session/stop" => (Some(json!({"do": "stop"})), Value::Null),
-                        "session/answer" => (session.answer(&n.params), Value::Null),
+                        "session/answer" => (session.answer(&n.params), session.now_asks().unwrap_or_default()),
                         _ => session.order(n.params["text"].as_str().unwrap_or("")),
                     };
                     if let Some(order) = order {

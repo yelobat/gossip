@@ -334,7 +334,7 @@ impl Session {
                 Some(new)
             }
             "ask" => {
-                let n = event["n"].as_u64().map(|n| n + self.first);
+                let n = event["n"].as_u64().and_then(|n| n.checked_add(self.first));
                 // Of one without a number nobody says when it is over.
                 self.wants.retain(|(old, _)| old.is_some());
                 self.wants.push((n, request(event, n)));
@@ -383,8 +383,12 @@ impl Session {
     }
 
     /// The person allowed something, or not, or answered a question.
-    pub fn answer(&self, said: &Value) -> Option<Value> {
-        let n = said["ask"].as_u64()?.checked_sub(self.first)?;
+    pub fn answer(&mut self, said: &Value) -> Option<Value> {
+        let id = said["ask"].as_u64()?;
+        // Once: nobody is shown that it can be answered from now on.
+        let (_, ask) = self.wants.iter_mut().find(|(n, ask)| *n == Some(id) && !ask["id"].is_null())?;
+        ask.as_object_mut()?.remove("id");
+        let n = id.checked_sub(self.first)?;
         let mut order = json!({"do": "answer", "n": n, "allow": said["allow"] == true});
         for key in ["always", "answers"] {
             if !said[key].is_null() {
@@ -406,7 +410,7 @@ impl Session {
     }
 
     /// That, if Claude Code has said that it waits.
-    fn now_asks(&mut self) -> Option<Value> {
+    pub fn now_asks(&mut self) -> Option<Value> {
         let ask = self.about.get("state").filter(|s| *s == "asks").map(|_| self.asks())?;
         self.about.insert("ask".into(), ask.clone());
         Some(json!({"state": "asks", "ask": ask}))
@@ -592,7 +596,12 @@ mod tests {
         s.first = 100;
         assert_eq!(now(s.take(&ask(1, "one"), 1.0)), is(Some(101), "one", None));
         assert_eq!(s.answer(&json!({"ask": 101, "allow": true, "always": "session"})), Some(json!({"do": "answer", "n": 1, "allow": true, "always": "session"})));
-        assert_eq!(s.answer(&json!({"ask": 1, "allow": true})), None);
+        // Once, and a gossipd that is started again doesn't offer it either.
+        for id in [1, 101] {
+            assert_eq!(s.answer(&json!({"ask": id, "allow": true})), None);
+        }
+        assert_eq!(now(s.now_asks()), is(None, "one", None));
+        assert!(s.whole()["ask"]["id"].is_null());
         // The last one is over, but Claude Code hasn't said so yet: nothing else
         // is taken for it.
         assert_eq!(now(s.take(&over(1), 1.0)), is(None, "permission prompt", None));

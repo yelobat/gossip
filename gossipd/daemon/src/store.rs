@@ -275,13 +275,13 @@ impl Store {
     }
 
     pub fn meta_set(&self, key: &str, value: &str) {
-        self.conn
-            .execute(
-                "INSERT INTO meta(key,value) VALUES(?1,?2)
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![key, value],
-            )
-            .expect("meta write");
+        self.try_meta_set(key, value).expect("meta write");
+    }
+
+    pub fn try_meta_set(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        let sql = "INSERT INTO meta(key,value) VALUES(?1,?2)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+        self.conn.execute(sql, params![key, value]).map(drop)
     }
 
     pub fn upsert_contact(&self, c: &Contact) {

@@ -11,8 +11,8 @@ const MOMENT = 1000
 const MOST_TOOL = 4_000
 // In letters; no more than 4 MiB can be sent at once.
 const MOST_PAST = 1_000_000
-// Half an emoji, which a cut can leave, is nothing that the helper can read.
-const cut = (s: string, most: number) => (s.length > most ? s.slice(0, most) + '…' : s).replace(/\p{Surrogate}/gu, '')
+// Half an emoji is nothing that the helper can read, and what runs has this sign there.
+const cut = (s: string, most: number) => (s.length > most ? s.slice(0, most).replace(/\p{Surrogate}$/u, '') + '…' : s).replace(/\p{Surrogate}/gu, '\ufffd')
 const short = (_: string, v: unknown) => (typeof v === 'string' ? cut(v, MOST) : v)
 
 // Not there yet, or not any more.
@@ -47,6 +47,9 @@ interface Request {
   done: (answer?: Answer) => void
   /** Its hook has returned. It may still be open in the terminal. */
   free: boolean
+  /** By now Claude Code would have said that it waits; and how often that began anew. */
+  ripe: boolean
+  again: number
 }
 const requests = new Map<number, Request>()
 let asked = 0
@@ -61,21 +64,54 @@ function over($: EngineInterface, n: number) {
   requests.delete(n)
   request.done()
   tell($, { is: 'asked', n })
+  for (const next of [...requests.values()].slice(0, 1)) soon($, next)
 }
 
-// It is for the terminal now, if it is there at all: where nothing waits a
-// moment later, nothing is.
+// It is for the terminal now.
 function leave($: EngineInterface, n: number, request: Request) {
   if (!requests.has(n)) return
   request.free = true
   tell($, { is: 'asked', n, here: true })
-  settle($)
+  soon($, request)
 }
 
-function settle($: EngineInterface) {
+// In a moment Claude Code will have said that it waits, if this is open there.
+function soon($: EngineInterface, request: Request) {
+  request.ripe = false
+  const again = ++request.again
   $.clock.after(MOMENT, () => {
-    if (!waits) for (const [n, request] of [...requests]) if (request.free) over($, n)
+    if (again !== request.again) return
+    request.ripe = true
+    look($)
   })
+}
+
+// Where nothing waits, what went to the terminal is over. And of what agents in
+// the background ask, Claude Code shows nothing there until the hooks are done:
+// so the oldest goes on, and the others stay with us meanwhile.
+function look($: EngineInterface) {
+  if (waits) return
+  for (const [n, request] of [...requests]) if (request.free && request.ripe) over($, n)
+  const [first] = requests.values()
+  if (first?.ripe && !first.free) first.done()
+}
+
+// Which of them this call is.
+function which(e: object): number | undefined {
+  const call = e as Record<string, unknown>
+  const same = (r: Request) => r.agent === call.agentId && r.tool === call.tool && Object.entries(r.input).every(([k, v]) => JSON.stringify(call[k]) === JSON.stringify(v))
+  return [...requests].find(([, r]) => same(r))?.[0]
+}
+
+// As long as this runs, a hook may take its time. Without gossip-mcp it doesn't.
+async function hold($: EngineInterface, until: Promise<unknown>) {
+  try {
+    const { token } = await $.process.open({ argv: ['gossip-mcp', 'hold'] })
+    until.then(() => $.process.close({ token })).catch(() => {})
+    await $.process.read({ token })
+  } catch {
+    // Then there is only the terminal.
+  }
 }
 
 // Questions and plans are only answered if all that was asked is given back with it.
@@ -88,6 +124,9 @@ function decision(e: { tool_name: string; tool_input: unknown; permission_sugges
     behavior: 'allow',
     ...((said || e.tool_name === 'ExitPlanMode') && { updatedInput: { ...input, ...said } }),
     ...(rules && { updatedPermissions: rules as never }),
+    // Or else it would go on as it was before the plan, such as with all edits
+    // allowed, which nobody was told.
+    ...(e.tool_name === 'ExitPlanMode' && { updatedPermissions: [{ type: 'setMode', mode: 'default', destination: 'session' }] as never }),
   } as const
 }
 
@@ -251,10 +290,7 @@ export const register: Register = (on, options) => {
 
   on('session.state', ($, e, next) => {
     waits = e.status === 'waiting'
-    if (!waits && requests.size) {
-      for (const request of requests.values()) request.done()
-      settle($)
-    }
+    if (!waits) for (const request of requests.values()) soon($, request)
     write($)
     tell($, { is: 'state', ...e })
     return next(e)
@@ -301,12 +337,15 @@ export const register: Register = (on, options) => {
     return step.result
   })
 
-  // What runs isn't asked any more, while others may be.
+  // What runs isn't asked any more, nor what was refused, while others may be.
   on('tool.run', ($, e, next) => {
-    const same = (r: Request) => r.agent === e.agentId && r.tool === e.tool && Object.entries(r.input).every(([k, v]) => JSON.stringify((e as Record<string, unknown>)[k]) === JSON.stringify(v))
-    const ran = requests.size && [...requests].find(([, r]) => same(r))
-    if (ran) over($, ran[0])
+    if (requests.size) over($, which(e) ?? 0)
     return next(e)
+  })
+  on('tool.call', async ($, e, next) => {
+    const result = await next(e)
+    if (requests.size) over($, which(e) ?? 0)
+    return result
   })
 
   on('classic.PermissionRequest', async ($, e, next) => {
@@ -323,26 +362,15 @@ export const register: Register = (on, options) => {
     const n = ++asked
     let done!: Request['done']
     const answer = new Promise<Answer | undefined>(go => (done = go))
-    const request: Request = { agent: e.agent_id, tool: e.tool_name, input, done, free: false }
+    const request: Request = { agent: e.agent_id, tool: e.tool_name, input, done, free: false, ripe: false, again: 0 }
     requests.set(n, request)
     tell($, { ...ask, n })
     next.signal.addEventListener('abort', () => over($, n))
-    // For an agent in the background its box is there only once we are done:
-    // the terminal doesn't wait for gossip.
-    $.clock.after(MOMENT, () => {
-      if (!waits) done()
-    })
-    let said: Answer | undefined
-    try {
-      // Claude Code lets a hook take its time only while something runs for it.
-      const { token } = await $.process.open({ argv: ['gossip-mcp', 'hold'] })
-      const ended = $.process.read({ token }).then(() => undefined, () => undefined)
-      const decided = below.then(r => (r.decision ? over($, n) : answer))
-      said = (await Promise.race([answer, ended, decided])) || undefined
-      $.process.close({ token }).catch(() => {})
-    } catch {
-      // Without gossip-mcp there is only the terminal.
-    }
+    soon($, request)
+    const decided = below.then(r => (r.decision ? over($, n) : answer))
+    const said = (await Promise.race([answer, decided, hold($, answer)])) || undefined
+    // Whatever it was, we are done with it.
+    done()
     if (said?.allow === false) over($, n)
     else leave($, n, request)
     return said ? { decision: decision(e, said) } : below

@@ -1356,9 +1356,10 @@ impl Daemon {
         // The backup doesn't know what was sent after it was taken, and
         // contacts drop a reused message number as a duplicate. Number on
         // from the time in ms: no count of sent messages has got that far.
-        Store::open(&dir)
-            .map_err(|e| (-32603, format!("cannot open the restored database: {e}")))?
-            .meta_set("seq_floor", &((now_ts() * 1000.0) as u64).to_string());
+        let store = Store::open(&dir).map_err(|e| (-32603, format!("cannot open the restored database: {e}")))?;
+        store.meta_set("seq_floor", &((now_ts() * 1000.0) as u64).to_string());
+        // That was said about another computer.
+        store.meta_set(sessions::APPROVING, "no");
         let node = node_id_of(&archive.identity)
             .ok_or((-32602, "archive has an invalid identity key".to_string()))?;
         Ok(json!({"data-dir": dir.to_string_lossy(), "node-id": node}))

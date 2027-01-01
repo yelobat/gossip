@@ -21,7 +21,7 @@ const MOST_CHARS: usize = 200;
 /// The longest text that somebody can write to one.
 const MOST_SENT: usize = 200_000;
 /// Whether the person may allow here what Claude asks to do.
-const APPROVING: &str = "approving";
+pub const APPROVING: &str = "approving";
 
 /// Which session logs in with this name, if one does.
 pub fn id_of(login: &str) -> Option<&str> {
@@ -71,6 +71,8 @@ struct Session {
 #[derive(Default)]
 pub struct Sessions {
     all: Vec<(u64, Session)>,
+    /// Whether the person may allow things here, once that was looked up.
+    approving: Option<bool>,
     /// Who reads along, by client, and in which ones.
     watchers: HashSet<(u64, String)>,
     sent: u64,
@@ -105,7 +107,7 @@ impl Session {
             self.folder = folder.replace(char::is_control, " ");
         }
         if let Some(pid) = said["claude"].as_u64() {
-            self.claude = Some(pid);
+            self.claude = Some(pid).filter(|pid| *pid > 0);
         }
         if let Some(since) = said["ts"].as_f64() {
             (self.since, self.ts) = (since, self.ts.max(since));
@@ -297,35 +299,43 @@ pub fn watch(shared: &Shared, client: u64, params: &Value) -> Result<Value, Stri
     Ok(seen)
 }
 
-/// Whoever `app` is: what a session started doesn't speak for the person.
-fn by_the_person(sessions: &Sessions, app: &ClientHandle) -> Result<(), String> {
-    if sessions.all.is_empty() {
-        return Ok(());
-    }
-    let known: Vec<_> = sessions.all.iter().map(|(_, s)| s.claude).collect();
-    match inside::started_by(app.conn(), &known)? {
-        Some(at) => Err(format!("this was started by {}, and only you can do that: use gossip in a terminal of your own, or Emacs", sessions.all[at].1.name)),
-        None => Ok(()),
-    }
+/// Whoever `app` is: what Claude started doesn't speak for the person.
+fn by_the_person(shared: &Shared, app: &ClientHandle) -> Result<(), String> {
+    let mut known: Vec<u64> = shared.sessions.lock().unwrap().all.iter().filter_map(|(_, s)| s.claude).collect();
+    known.extend(shared.agents.lock().unwrap().values().filter_map(|l| l.claude));
+    let Some(claude) = inside::started_by(app.conn(), &known)? else { return Ok(()) };
+    let sessions = shared.sessions.lock().unwrap();
+    let name = sessions.all.iter().find(|(_, s)| s.claude == Some(claude)).map_or("a Claude session", |(_, s)| &s.name);
+    Err(format!("this was started by {name}, and only you can do that: use gossip in a terminal of your own, or Emacs. If this is one, {name} started the Emacs or tmux it is in"))
 }
 
 /// Whether the person may allow things here, after they said so if they did.
 pub fn approving(shared: &Shared, app: &ClientHandle, params: &Value) -> Result<Value, String> {
-    let Some(on) = params["on"].as_bool() else {
-        return Ok(json!({"on": shared.store.lock().unwrap().meta_get(APPROVING).is_some_and(|v| v == "yes")}));
+    let before = {
+        let mut sessions = shared.sessions.lock().unwrap();
+        *sessions.approving.get_or_insert_with(|| shared.store.lock().unwrap().meta_get(APPROVING).is_some_and(|v| v == "yes"))
     };
-    by_the_person(&shared.sessions.lock().unwrap(), app)?;
-    shared.store.lock().unwrap().meta_set(APPROVING, if on { "yes" } else { "no" });
-    shared.notifier.notify("session/approving", json!({"on": on}));
-    Ok(json!({"on": on}))
+    let Some(on) = params["on"].as_bool() else { return Ok(json!({"on": before})) };
+    by_the_person(shared, app)?;
+    let saved = shared.store.lock().unwrap().try_meta_set(APPROVING, if on { "yes" } else { "no" });
+    // Off is off, also if that can't be saved.
+    if !on || saved.is_ok() {
+        shared.sessions.lock().unwrap().approving = Some(on);
+        shared.notifier.notify("session/approving", json!({"on": on}));
+    }
+    match saved {
+        Ok(()) => Ok(json!({"on": on})),
+        Err(e) if on => Err(format!("that can't be saved, so it stays off: {e}")),
+        Err(e) => Err(format!("it is off now, but that can't be saved: the next time gossip starts it is on again: {e}")),
+    }
 }
 
 /// The person writes to a session, stops what it does or answers what it asks:
 /// its helper passes that on. What came of it is in what the helper tells then.
 pub fn order(shared: &Shared, app: &ClientHandle, method: &str, params: &Value) -> Result<Value, String> {
     let may_allow = method == "session/answer" && approving(shared, app, &json!({}))?["on"] == true;
+    by_the_person(shared, app)?;
     let mut sessions = shared.sessions.lock().unwrap();
-    by_the_person(&sessions, app)?;
     let n = sessions.sent + 1;
     let (helper, s) = sessions.all.iter_mut().find(|(_, s)| params["id"] == s.id).ok_or("that session is gone")?;
     if !s.takes {

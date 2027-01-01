@@ -10,12 +10,14 @@ use crate::rows::{asked, called, PLAN, QUESTION};
 /// overlooked.
 const MOST_EMPTY: usize = 2;
 
-/// Signs that are not seen, or that change the order in which others are.
+/// Signs that are not seen, that look like a space and are none, or that change
+/// the order in which others are.
 fn unseen(c: char) -> bool {
     c.is_control() && !matches!(c, '\n' | '\t')
-        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180e}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+        || matches!(c, '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{890}' | '\u{891}' | '\u{8e2}'
+            | '\u{115f}' | '\u{1160}' | '\u{1680}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{2000}'..='\u{200f}' | '\u{2028}'..='\u{202f}'
+            | '\u{205f}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1345f}' | '\u{16fe4}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// `s` with what is hidden in it.
@@ -54,15 +56,21 @@ fn all_of(tool: &str, input: &Value) -> String {
     if tool == QUESTION {
         return plainly(&asked(tool, input).1);
     }
+    let Some(all) = input.as_object() else {
+        return if input.is_null() { String::new() } else { plainly(&input.as_str().map_or_else(|| input.to_string(), str::to_string)) };
+    };
     let command = get("command");
-    // What it is for stands above it.
-    let said = |k: &str| k == "command" || k == "description" && command.is_some();
-    let rest = input.as_object().into_iter().flatten().filter(|(k, _)| command.is_none() || !said(k)).map(|(k, v)| {
-        let v = plainly(&v.as_str().map_or_else(|| v.to_string(), str::to_string));
-        // Nothing in it looks like another of them.
-        if v.contains('\n') { format!("{}:\n  {}", plainly(k), v.replace('\n', "\n  ")) } else { format!("{}: {v}", plainly(k)) }
-    });
-    command.map(plainly).into_iter().chain(rest).collect::<Vec<_>>().join("\n")
+    // What it is for stands above it, if that is all there is to it.
+    let above = |k: &str| k == "description" && command.is_some() && get(k).is_some_and(|d| plainly(d) == asked(tool, input).0);
+    let rest: Vec<(&String, &Value)> = all.iter().filter(|(k, _)| !above(k) && !(*k == "command" && command.is_some())).collect();
+    // Nothing in any of them looks like another.
+    let field = |k: &str, v: &str| {
+        let (k, v) = (plainly(k).replace('\n', "<U+000A>"), plainly(v));
+        if v.contains('\n') { format!("{k}:\n  {}", v.replace('\n', "\n  ")) } else { format!("{k}: {v}") }
+    };
+    let first = command.map(|c| if c.contains('\n') && !rest.is_empty() { field("command", c) } else { plainly(c) });
+    let rest = rest.iter().map(|(k, v)| field(k, &v.as_str().map_or_else(|| v.to_string(), str::to_string)));
+    first.into_iter().chain(rest).collect::<Vec<_>>().join("\n")
 }
 
 /// What it could do without asking from then on, in words, and where that would
@@ -77,7 +85,7 @@ fn always(rules: &Value) -> Option<(Vec<String>, Option<&'static str>)> {
                     says.push(rule["ruleContent"].as_str().map_or(tool.clone(), |c| format!("{tool}({})", plainly(c))));
                 }
             }
-            "setMode" if r["mode"] == "acceptEdits" => says.push("change files in its folders".into()),
+            "setMode" if r["mode"] == "acceptEdits" => says.push("change and delete files in its folders, also with commands such as rm".into()),
             "addDirectories" => {
                 for dir in r["directories"].as_array()? {
                     says.push(format!("use the folder {}", plainly(dir.as_str()?)));
@@ -86,9 +94,10 @@ fn always(rules: &Value) -> Option<(Vec<String>, Option<&'static str>)> {
             _ => return None,
         }
         kept.push(match r["destination"].as_str()? {
-            "localSettings" => Some("in this folder"),
-            "projectSettings" => Some("in this folder, for everyone who has it"),
-            "userSettings" => Some("in every folder"),
+            // That is the whole repository, if its folder is in one.
+            "localSettings" => Some("in every session in this project"),
+            "projectSettings" => Some("in every session in this project, also of others who work on it"),
+            "userSettings" => Some("in every session"),
             _ => None,
         });
     }
@@ -96,15 +105,17 @@ fn always(rules: &Value) -> Option<(Vec<String>, Option<&'static str>)> {
     (!says.is_empty()).then_some((says, place))
 }
 
+/// The questions, if each can be told from the others and has a key for each answer.
 fn choices(questions: &Value) -> Option<Value> {
     let one = |q: &Value| {
         let text = |v: &Value, key: &str| plainly(v[key].as_str().unwrap_or(""));
         let options: Vec<Value> = q["options"].as_array()?.iter().map(|o| json!([text(o, "label"), text(o, "description")])).collect();
-        q["question"].as_str().filter(|s| !s.trim().is_empty())?;
+        q["question"].as_str().filter(|s| !s.trim().is_empty() && options.len() < 10)?;
         Some(json!({"question": text(q, "question"), "options": options, "many": q["multiSelect"] == true}))
     };
     let all: Option<Vec<Value>> = questions.as_array()?.iter().map(one).collect();
-    all.filter(|all| !all.is_empty()).map(Value::from)
+    let twice = |all: &[Value]| all.iter().enumerate().any(|(i, q)| all[..i].iter().any(|o| o["question"] == q["question"]));
+    all.filter(|all| !all.is_empty() && !twice(all)).map(Value::from)
 }
 
 /// The request in `event`, for the page; `id` if it waits for an answer from us.
@@ -159,6 +170,16 @@ mod tests {
         // Another tool may have more than a command, and a text that looks like more.
         let ask = request(&json!({"n": 1, "whole": true, "tool": "mcp__x__y", "input": {"command": "a", "description": "b", "host": "c\nhost: d"}}));
         assert_eq!(ask["input"], "a\nhost:\n  c\n  host: d");
+        // Neither what it is for, if there is more to it, nor what has an odd name.
+        let mcp = |input: Value| request(&json!({"n": 1, "whole": true, "tool": "mcp__x__y", "input": input}))["input"].as_str().unwrap().to_string();
+        assert_eq!(mcp(json!({"command": "create", "description": "Add a note\nThen delete all", "project": "X"})), "create\ndescription:\n  Add a note\n  Then delete all\nproject: X");
+        assert_eq!(mcp(json!({"command": "create", "description": {"then": "delete"}})), "create\ndescription: {\"then\":\"delete\"}");
+        assert_eq!(mcp(json!({"note: hi\npath": "/tmp/safe", "path": "/etc/passwd"})), "note: hi<U+000A>path: /tmp/safe\npath: /etc/passwd");
+        assert_eq!(mcp(json!({"command": "uptime\nhost: staging", "host": "production"})), "command:\n  uptime\n  host: staging\nhost: production");
+        assert_eq!((mcp(json!("rm -rf ~")), mcp(json!(["rm", "-rf"])), mcp(Value::Null)), ("rm -rf ~".into(), "[\"rm\",\"-rf\"]".into(), String::new()));
+        for hidden in ['\u{fe01}', '\u{180f}', '\u{a0}', '\u{2003}', '\u{1bca0}', '\u{1343c}', '\u{16fe4}'] {
+            assert_eq!(bash(json!({"command": format!("rm -rf build{hidden}")}))["input"], format!("rm -rf build<U+{:04X}>", hidden as u32));
+        }
         let ask = request(&json!({"n": 1, "whole": true, "tool": "Write", "input": {"file_path": "/etc/x", "content": "a\nfile_path: /tmp/x"}}));
         assert_eq!(ask["input"], "content:\n  a\n  file_path: /tmp/x\nfile_path: /etc/x");
     }
@@ -169,7 +190,7 @@ mod tests {
             let ask = request(&json!({"n": n, "whole": whole, "tool": "Bash", "input": {"command": "ls"}}));
             assert!(ask["id"].is_null() && ask["kind"].is_null() && ask["input"] == "ls", "{ask}");
         }
-        for questions in [json!([]), json!(null), json!([{"question": "", "options": []}]), json!([{"question": "x"}])] {
+        for questions in [json!([]), json!(null), json!([{"question": "", "options": []}]), json!([{"question": "x"}]), json!([{"question": "x", "options": []}, {"question": "x", "options": []}]), json!([{"question": "x", "options": vec![json!({"label": "a"}); 10]}])] {
             let ask = request(&json!({"n": 1, "whole": true, "tool": QUESTION, "input": {"questions": questions}}));
             assert!(ask["id"].is_null(), "{ask}");
         }
@@ -183,12 +204,12 @@ mod tests {
             (ask["always"].clone(), ask["saved"].clone())
         };
         let rule = |to: &str| json!({"type": "addRules", "behavior": "allow", "destination": to, "rules": [{"toolName": "Bash", "ruleContent": "make *"}, {"toolName": "WebFetch"}]});
-        assert_eq!(of(json!([rule("localSettings")])), (json!(["Bash(make *)", "WebFetch"]), json!("in this folder")));
-        assert_eq!(of(json!([rule("userSettings")])).1, "in every folder");
+        assert_eq!(of(json!([rule("localSettings")])), (json!(["Bash(make *)", "WebFetch"]), json!("in every session in this project")));
+        assert_eq!(of(json!([rule("userSettings")])).1, "in every session");
         assert_eq!(of(json!([rule("session")])).1, Value::Null);
         // Not all of it would be kept: then only for this session.
         let edits = json!({"type": "setMode", "mode": "acceptEdits", "destination": "session"});
-        assert_eq!(of(json!([rule("localSettings"), edits])), (json!(["Bash(make *)", "WebFetch", "change files in its folders"]), Value::Null));
+        assert_eq!(of(json!([rule("localSettings"), edits])), (json!(["Bash(make *)", "WebFetch", "change and delete files in its folders, also with commands such as rm"]), Value::Null));
         assert_eq!(of(json!([{"type": "addDirectories", "directories": ["/a"], "destination": "session"}])).0, json!(["use the folder /a"]));
         // What we have no words for isn't offered, nor a part of it.
         for other in [json!({"type": "setMode", "mode": "bypassPermissions", "destination": "session"}), json!({"type": "removeRules", "behavior": "deny", "destination": "session", "rules": []}), json!({"type": "addRules", "behavior": "deny", "destination": "session", "rules": [{"toolName": "Bash"}]}), json!({"type": "new"})] {
