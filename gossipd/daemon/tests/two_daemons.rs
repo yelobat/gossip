@@ -3020,6 +3020,10 @@ fn the_owner_writes_to_a_session() {
     one.request("session/update", json!({"waiting": ["Then that", "Now this"]}));
     let note = app.wait_notification(Duration::from_secs(5), |m, _| m == "session/rows");
     assert_eq!(note, json!({"id": "s-1", "waiting": ["Then that", "Now this"]}));
+    one.request("session/update", json!({"commands": [["compact", "Shorter"]]}));
+    let note = app.wait_notification(Duration::from_secs(5), |m, p| m == "session/rows" && p["commands"].is_array());
+    assert_eq!(note, json!({"id": "s-1", "commands": [["compact", "Shorter"]]}));
+    assert_eq!(app.request("session/watch", json!({"id": "s-1"}))["commands"], json!([["compact", "Shorter"]]));
     one.request("session/update", json!({"waiting": [], "state": "idle"}));
     assert_eq!(app.request("session/watch", json!({"id": "s-1"}))["waiting"], json!([]));
     one.request("session/update", json!({"waiting": ["a"]}));

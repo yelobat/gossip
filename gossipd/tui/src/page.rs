@@ -280,14 +280,15 @@ impl<'a> Page<'a> {
         }
         self.asks(s);
         let Some(seen) = &s.seen else { return };
-        let writing = (!seen.writing.is_empty()).then(|| ("claude", "", text::line(&seen.writing), false, 0.0));
-        let said = |r: &'a Did| (&r.who[..], &r.tool[..], text::line(&r.text), r.failed, r.ts);
-        let last: Vec<_> = writing.into_iter().chain(seen.rows.iter().rev().map(said)).take(SAID).collect();
+        let writing = (!seen.writing.is_empty()).then(|| ("claude", "", text::line(&seen.writing), "", 0.0));
+        let waiting = seen.waiting.iter().rev().map(|w| ("you", "", text::line(w), "waiting", 0.0));
+        let said = |r: &'a Did| (&r.who[..], &r.tool[..], text::line(&r.text), if r.failed { "failed" } else { "" }, r.ts);
+        let last: Vec<_> = waiting.chain(writing).chain(seen.rows.iter().rev().map(said)).take(SAID).collect();
         if !last.is_empty() {
             let row = self.row(0);
             self.more(row);
         }
-        for (who, tool, say, failed, ts) in last.into_iter().rev() {
+        for (who, tool, say, how, ts) in last.into_iter().rev() {
             let who = match who {
                 "claude" => &s.name,
                 "tool" => tool,
@@ -295,7 +296,7 @@ impl<'a> Page<'a> {
                 who => who,
             };
             let time = if ts > 0.0 { day_or_time(ts, app.clock) } else { String::new() };
-            let row = self.row(4).last(if failed { "failed" } else { "" }, Ink::Warn).col(8, &time, Ink::Dim);
+            let row = self.row(4).last(how, if how == "failed" { Ink::Warn } else { Ink::Dim }).col(8, &time, Ink::Dim);
             let row = row.col(if self.width >= 100 { 18 } else { 14 }, who, if tool.is_empty() { Ink::Text } else { Ink::Dim });
             let row = row.run(&say, if tool.is_empty() { Ink::Text } else { Ink::Dim });
             self.more(row);

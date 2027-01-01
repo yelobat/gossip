@@ -59,6 +59,12 @@ function write($: EngineInterface) {
   text = ''
 }
 
+// To choose from in gossip.
+async function commands($: EngineInterface) {
+  const all = await $.command.list()
+  tell($, { is: 'commands', all: all.map(c => [c.name, c.description]) })
+}
+
 function named($: EngineInterface, command: string, args = '') {
   if (command === 'rename' && args.trim()) tell($, { is: 'session', name: args.trim() })
 }
@@ -121,6 +127,7 @@ export const register: Register = (on, options) => {
       })
     tell($, { is: 'takes' })
     void past($, false).catch(() => {})
+    void commands($).catch(() => {})
     return started
   })
 

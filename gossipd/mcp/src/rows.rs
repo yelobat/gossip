@@ -18,6 +18,8 @@ const PLAN: &str = "ExitPlanMode";
 /// Claude Code takes no prompt that begins with a slash, such as a path, from
 /// a plugin. This is nothing that anybody sees.
 const NO_COMMAND: char = '\u{200b}';
+/// Plugins bring as many as they like.
+const MOST_COMMANDS: usize = 1000;
 const SHORTER: &str = "the conversation was made shorter";
 
 /// A session as far as we have seen it.
@@ -334,6 +336,12 @@ impl Session {
                 self.about.insert("takes".into(), json!(true));
                 Some(json!({"takes": true}))
             }
+            "commands" => {
+                let all = event["all"].as_array()?.iter().map(|c| (line(c[0].as_str().unwrap_or("")), line(c[1].as_str().unwrap_or(""))));
+                let all: Vec<_> = all.filter(|(name, _)| !name.is_empty() && !name.contains([' ', '/'])).take(MOST_COMMANDS).collect();
+                self.about.insert("commands".into(), json!(all));
+                Some(json!({"commands": all}))
+            }
             went @ ("in" | "out") => {
                 let at = self.waiting.iter().position(|(n, _)| event["n"] == *n)?;
                 let text = clean(&self.waiting.remove(at).1, MOST_TEXT);
@@ -615,6 +623,15 @@ mod tests {
         assert_eq!(read(&s), ["you Run it", "claude Running.", "you Also the docs", "you /rename  the engine\nNamed: the engine"]);
         assert_eq!(s.take(&json!({"is": "in", "n": 2}), 5.0), None);
         assert!(s.whole().get("waiting").is_none());
+    }
+
+    #[test]
+    fn its_commands() {
+        let mut s = Session::default();
+        let all = json!([["compact", "Make it\nshorter\u{1b}[1m"], ["re\u{7}view", 3], [], "x", ["", "y"], ["/two words", "z"]]);
+        let news = s.take(&json!({"is": "commands", "all": all}), 1.0).unwrap();
+        assert_eq!(news, json!({"commands": [["compact", "Make it"], ["review", ""]]}));
+        assert_eq!(s.whole()["commands"], news["commands"]);
     }
 
     #[test]

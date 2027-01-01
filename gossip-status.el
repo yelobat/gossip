@@ -547,12 +547,14 @@ Return whether it is open."
   (gossip-status--asks s)
   (when (plist-get s :seen)
     (let* ((writing (or (plist-get s :writing) ""))
-           (rows (seq-take (append (unless (string-empty-p writing) (list (list :who "claude" :text writing :ts 0))) (plist-get s :rows)) 5)))
+           (waiting (mapcar (lambda (w) (list :who "you" :text w :ts 0 :waits t)) (reverse (plist-get s :waiting))))
+           (rows (seq-take (append waiting (unless (string-empty-p writing) (list (list :who "claude" :text writing :ts 0))) (plist-get s :rows)) 5)))
       (when rows (gossip-status--more 0))
       (dolist (r (nreverse rows))
         (let* ((tool (and (equal (plist-get r :who) "tool") (gossip-ui--line (plist-get r :tool)))) (face (and tool 'gossip-dim-face))
                (ts (gossip-ui--ts r)))
-          (gossip-status--more 4 `(last ,(if (gossip-ui--true (plist-get r :failed)) "failed" "") gossip-warn-face)
+          (gossip-status--more 4 (cond ((plist-get r :waits) '(last "waiting" gossip-dim-face))
+                                     ((gossip-ui--true (plist-get r :failed)) '(last "failed" gossip-warn-face)))
                                `(col 8 ,(if (> ts 0) (gossip-status--day-or-time ts) "") gossip-dim-face)
                                `(col ,(if (>= gossip-status--width 100) 18 14)
                                      ,(or tool (pcase (plist-get r :who) ("claude" (gossip-ui--line (plist-get s :name))) ("note" "") (who who))) ,face)
@@ -1156,6 +1158,10 @@ the section itself."
                            (`(section . ,id) (copy-sequence (plist-get (gossip-status--group-with id) :members)))))
                        on))))
 
+(defun gossip-status--sessions-in (on)
+  "The sessions in ON."
+  (delq nil (mapcar (lambda (on) (and (eq (car on) 'session) (gossip-sessions--with (cdr on)))) on)))
+
 (defun gossip-status--group-with (section)
   "The group whose lines are in SECTION."
   (seq-find (lambda (g) (equal section (concat "g:" (plist-get g :name)))) gossip-status--groups))
@@ -1234,13 +1240,26 @@ ALL of them are named where something goes to them: that can't be taken back."
 
 (defun gossip-status-write ()
   "Write to whoever the line is about, or to each that is marked.
-Each gets an ordinary message, and isn't told about the others."
+Each gets an ordinary message, and isn't told about the others.
+To a session it goes as if you had typed it there."
   (interactive nil gossip-status-mode)
-  (let* ((to (gossip-status--somebody (gossip-status--chosen)))
-         (body (string-trim (read-string (format "To %s: " (gossip-status--names to t))))))
+  (let* ((on (gossip-status--chosen)) (all (gossip-status--sessions-in on))
+         (sessions (seq-remove #'gossip-sessions--no all))
+         (rest (seq-remove (lambda (on) (and (eq (car on) 'session) (memq (gossip-sessions--with (cdr on)) sessions))) on))
+         (to (cond ((and sessions (null (gossip-status--who rest))) nil)
+                   ((and all (null (cdr on)) (null (gossip-status--who on))) (user-error "%s" (gossip-sessions--no (car all))))
+                   (t (gossip-status--somebody rest))))
+         (names (append (mapcar (lambda (s) (gossip-ui--line (plist-get s :name))) sessions)
+                        (when to (list (gossip-status--names to t)))))
+         (body (string-trim (read-string (format "To %s%s: " (gossip-status--join names t)
+                                                 (cond ((null sessions) "") (to ", a session as if you had typed it there") (t ", as if you had typed it there")))))))
     (unless (string-empty-p body)
       (setq gossip-status--marked nil)
       (gossip-status--draw)
+      (gossip-ensure)
+      (dolist (s sessions)
+        (gossip-sessions--tell (plist-get s :id) body
+                               (lambda (err) (message "gossip: not sent to %s: %s" (gossip-ui--line (plist-get s :name)) (plist-get err :message)))))
       (dolist (id to)
         (gossip-status--do 'msg/send (list :to id :kind "chat" :body body))))))
 
@@ -1377,9 +1396,12 @@ Anywhere else, ask about the oldest one."
   (gossip-status--hold (lambda (f) (if (gossip-status--state-p f "paused") 'transfer/resume 'transfer/pause))))
 
 (defun gossip-status-stop ()
-  "Stop sending something, for good."
+  "Stop sending something, for good; or what a session does."
   (interactive nil gossip-status-mode)
-  (gossip-status--hold (lambda (_) 'transfer/stop))
+  (let* ((on (gossip-status--chosen)) (sessions (gossip-status--sessions-in on)))
+    (when (or (null sessions) (gossip-status--files-in on))
+      (gossip-status--hold (lambda (_) 'transfer/stop)))
+    (dolist (s sessions) (gossip-sessions--stop (plist-get s :id))))
   (setq gossip-status--marked nil)
   (gossip-status--draw))
 

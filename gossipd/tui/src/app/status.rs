@@ -201,10 +201,19 @@ impl App {
 
     /// The addresses of those it is about.
     fn who(&self, on: &[On]) -> Vec<String> {
+        self.reached(on, false)
+    }
+
+    /// With `sessions`, one that takes what is written here stands for itself.
+    fn reached(&self, on: &[On], sessions: bool) -> Vec<String> {
         let mut all: Vec<String> = Vec::new();
         for on in on {
             let ids = match on {
                 On::Person(id) => vec![id.clone()],
+                On::Session(id) if sessions && self.session(id).is_some_and(|s| s.no().is_none()) => {
+                    all.push(format!("{VIEW}{id}"));
+                    continue;
+                }
                 On::Session(id) => self.session(id).and_then(|s| s.agent.clone()).into_iter().collect(),
                 On::File(key) => self.file(key).map(|f| f.other().to_string()).into_iter().collect(),
                 On::Message(key) => self.message(key).map(|m| if m.mine { m.to.clone() } else { m.from.clone() }).into_iter().collect(),
@@ -224,8 +233,8 @@ impl App {
     }
 
     /// `who`, or a word about why there is nobody.
-    fn somebody(&mut self, on: &[On]) -> Option<Vec<String>> {
-        let who = self.who(on);
+    fn somebody(&mut self, on: &[On], sessions: bool) -> Option<Vec<String>> {
+        let who = self.reached(on, sessions);
         if who.is_empty() {
             self.say(match on {
                 [On::Session(_)] => "That session has to be used in its terminal: no agent of gossip runs in it",
@@ -379,11 +388,17 @@ impl App {
                 self.status.lost = false;
             }
             KeyCode::Char('s') => self.start_sending(&on, &files),
-            KeyCode::Char('r') => {
-                if let Some(to) = self.somebody(&on) {
-                    self.prompt(What::Tell { to });
+            KeyCode::Char('r') => match &on[..] {
+                [On::Session(id)] if self.session(id).is_some_and(|s| s.agent.is_none() && s.no().is_some()) => {
+                    let no = self.session(id).and_then(|s| s.no());
+                    self.say(no.unwrap_or_default());
                 }
-            }
+                _ => {
+                    if let Some(to) = self.somebody(&on, true) {
+                        self.prompt(What::Tell { to });
+                    }
+                }
+            },
             KeyCode::Char('d') if files.iter().any(|key| self.file(key).is_some_and(|f| f.state == "asked")) => {
                 let asked = files.iter().filter_map(|key| self.file(key)).filter(|f| f.state == "asked");
                 let ids: Vec<String> = asked.map(|f| f.offer.clone()).collect();
@@ -401,6 +416,14 @@ impl App {
                 }
                 None => self.say("No file is waiting for an answer"),
             },
+            KeyCode::Char('x') if on.iter().any(|on| matches!(on, On::Session(_))) => {
+                for on in &on {
+                    if let On::Session(id) = on { self.stop_session(id) }
+                }
+                if !files.is_empty() {
+                    self.hold('x', &files);
+                }
+            }
             KeyCode::Char(c @ ('z' | 'x')) => self.hold(c, &files),
             KeyCode::Char('l') => {
                 let mut ids = files;
@@ -420,13 +443,13 @@ impl App {
                         return self.show(menu);
                     }
                 }
-                if let Some(ids) = self.somebody(&on) {
+                if let Some(ids) = self.somebody(&on, false) {
                     let menu = self.grouping(ids);
                     self.show(menu);
                 }
             }
             KeyCode::Char('t') | KeyCode::F(5) => {
-                if let Some(who) = self.somebody(&on) {
+                if let Some(who) = self.somebody(&on, false) {
                     self.trust_with(&who[0]);
                 }
             }

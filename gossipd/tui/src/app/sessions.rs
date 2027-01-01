@@ -23,6 +23,8 @@ pub struct Session {
     pub agent: Option<String>,
     /// What it wants to do and may not without asking.
     pub ask: Option<Ask>,
+    /// What is written here goes into it.
+    takes: bool,
     /// What is in it, once it is here; and whether it was asked for.
     pub seen: Option<Seen>,
     asked: bool,
@@ -40,6 +42,10 @@ pub struct Seen {
     /// The reply as far as it is written, and as it was drawn last.
     pub writing: String,
     pub laid: RefCell<Option<ui::Laid>>,
+    /// What was written here and has not gone in yet.
+    pub waiting: Vec<String>,
+    /// Its commands, as they are typed, and what each does.
+    pub commands: Vec<(String, String)>,
 }
 
 /// Something somebody said or did.
@@ -78,9 +84,16 @@ impl Seen {
     fn take(&mut self, v: &Value) {
         if v["fresh"] == true {
             self.rows.clear();
+            self.waiting.clear();
         }
         if v["fresh"] == true || v["written"] == true {
             self.writing.clear();
+        }
+        if let Some(all) = v["waiting"].as_array() {
+            self.waiting = all.iter().filter_map(|w| w.as_str().map(str::to_string)).collect();
+        }
+        if let Some(all) = v["commands"].as_array() {
+            self.commands = all.iter().map(|c| (format!("/{}", text::line(c[0].as_str().unwrap_or(""))), text::line(c[1].as_str().unwrap_or("")))).collect();
         }
         for r in v["rows"].as_array().into_iter().flatten() {
             let did = Did {
@@ -110,6 +123,58 @@ impl App {
     /// The session in view.
     pub fn reading(&self) -> Option<&Session> {
         self.session(self.current.as_deref()?.strip_prefix(VIEW)?)
+    }
+
+    /// Whether one can write in the conversation in view. What is written
+    /// already stays there, whatever becomes of the session.
+    pub fn writes_here(&self) -> bool {
+        self.reading().is_none_or(|s| s.no().is_none() || !self.draft().text.is_empty())
+    }
+
+    /// What is typed in the session in view goes into it, also its commands.
+    pub(super) fn enter_session(&mut self) {
+        let Some(s) = self.reading() else { return };
+        let (id, no) = (s.id.clone(), s.no());
+        let typed = self.draft().text.trim_end().trim_start_matches('\n').to_string();
+        // Filled in first: what it does can't be taken back.
+        let fill = self.slashes().get(self.slash).map(|c| c.0.to_string()).filter(|c| *c != typed);
+        match (fill, no) {
+            _ if typed.trim().is_empty() => {}
+            (_, Some(no)) => self.warn(no),
+            (Some(command), _) => {
+                *self.draft_mut() = Edit::new(&format!("{command} "));
+                self.slash = 0;
+            }
+            _ if !self.linked => self.warn("Not connected right now. Your message is kept here."),
+            _ => {
+                self.draft_mut().take();
+                if let Some(t) = self.current.as_ref().and_then(|id| self.talks.get_mut(id)) {
+                    t.up = 0;
+                    t.back.clear();
+                }
+                self.tell(format!("{VIEW}{id}"), typed);
+            }
+        }
+    }
+
+    /// A message to somebody, or what one writes to a session.
+    pub(super) fn tell(&mut self, to: String, text: String) {
+        let (method, params) = match to.strip_prefix(VIEW) {
+            Some(id) => ("session/send", json!({"id": id, "text": text})),
+            None => ("msg/send", json!({"to": to, "body": text})),
+        };
+        self.ask(Tag::Sent { to, text }, method, params);
+    }
+
+    pub(super) fn stop_session(&mut self, id: &str) {
+        let Some(s) = self.session(id) else { return };
+        let (name, idle) = (s.name.clone(), s.state == "idle");
+        match s.no() {
+            Some(no) => self.warn(no),
+            None if idle => self.say(format!("{name} does nothing now")),
+            None if self.cut_off() => {}
+            None => self.ask(Tag::Done(format!("Told {name} to stop")), "session/stop", json!({"id": id})),
+        }
     }
 
     pub fn session(&self, id: &str) -> Option<&Session> {
@@ -155,6 +220,7 @@ impl App {
             ts: v["ts"].as_f64().unwrap_or(0.0),
             agent: v["agent"].as_str().map(str::to_string),
             ask: ask.is_object().then(|| Ask { line: named(&text::line(&s(ask, "tool")), &s(ask, "text")), input: s(ask, "input") }),
+            takes: v["takes"] == true,
             seen: None,
             asked: false,
         };
@@ -242,6 +308,15 @@ const ENDED: &str = "ended";
 impl Session {
     pub fn ended(&self) -> bool {
         self.state == ENDED
+    }
+
+    /// Why nothing can be written to it, if so.
+    pub(super) fn no(&self) -> Option<String> {
+        match self.takes {
+            _ if self.ended() => Some("It ended".into()),
+            true => None,
+            false => Some(format!("{} runs with an older version of gossip. Start it again to write to it here", self.name)),
+        }
     }
 
     fn end(&mut self) {

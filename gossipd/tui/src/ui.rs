@@ -10,7 +10,7 @@ use ratatui::style::Style;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{account, join, words, App, Choice, Did, Form, Over, Page, Person, Session, Talk, What, COMMANDS};
+use crate::app::{account, join, words, App, Choice, Did, Form, Over, Page, Person, Session, Talk, What, COMMANDS, VIEW};
 use crate::edit::Edit;
 use crate::page::{fate, state, Ink, Line, On, FEW};
 use crate::theme::Theme;
@@ -159,7 +159,7 @@ fn compose_width(width: u16) -> usize {
 }
 
 fn talk_area(app: &App) -> Rect {
-    places(app, app.size.1 - (app.size.1 >= 8) as u16, app.reading().is_none()).talk
+    places(app, app.size.1 - (app.size.1 >= 8) as u16, app.writes_here()).talk
 }
 
 /// Rows of the whole conversation in view, and rows there is room for.
@@ -245,6 +245,8 @@ pub enum Spot {
     Writing,
     /// What it asks.
     Ask,
+    /// What has not gone in yet.
+    Waiting,
 }
 
 /// Something in a session that is drawn as one, and found again by its spot
@@ -308,6 +310,13 @@ fn blocks(app: &App, s: &Session, theme: Theme, width: u16, need: usize) -> Vec<
     let whole = app.talk().is_some_and(|t| t.whole);
     let wide = width as usize;
     let mut blocks = Vec::new();
+    if !seen.waiting.is_empty() {
+        // Those behind it, if it ended first.
+        let how = if s.ended() { "not sent" } else { "waiting" };
+        let name = vec![blank(), row([("you", theme.strong()), ("  ", theme.text()), (how, theme.dim())])];
+        let lines = seen.waiting.iter().flat_map(|w| para(w, width, theme.dim())).collect();
+        blocks.push(Block { at: Spot::Waiting, name, lines, body: Rc::new([]) });
+    }
     if let Some(ask) = &s.ask {
         let mut all = vec![blank()];
         all.extend(para(&format!("{} asks: {}", s.name, ask.line), width, theme.accent()));
@@ -410,7 +419,7 @@ pub fn up_to(app: &App, (at, line): &Place) -> usize {
     });
     let Some(i) = found else {
         // A question that was answered was at the end.
-        return if *at == Spot::Ask { 0 } else { app.talk().map_or(0, |t| t.up).min(most) };
+        return if matches!(at, Spot::Ask | Spot::Waiting) { 0 } else { app.talk().map_or(0, |t| t.up).min(most) };
     };
     let b = &blocks[i];
     let below: usize = blocks[..=i].iter().map(Block::len).sum();
@@ -516,7 +525,7 @@ pub fn draw(app: &mut App, theme: Theme, buf: &mut Buffer) -> Option<(u16, u16)>
     let bottom = room - foot;
     let cursor = match app.current {
         None => status(app, &mut pen, bottom),
-        Some(_) => page(app, &mut pen, bottom, over.is_none() && app.reading().is_none()),
+        Some(_) => page(app, &mut pen, bottom, over.is_none() && app.writes_here()),
     };
     if words.is_empty() && foot > 0 {
         hints(app, &mut pen, bottom);
@@ -673,10 +682,12 @@ fn heading(app: &App, pen: &mut Pen, rows: u16) {
 }
 
 fn talk_keys(app: &App) -> &'static [(&'static str, &'static str)] {
-    if app.reading().is_some() {
-        &[("Esc", "back"), ("Tab", "what it did"), ("↑ ↓", "scroll"), ("Ctrl+Y", "copy the code"), ("Ctrl+K", "find"), ("F1", "all keys")]
-    } else if !app.slashes().is_empty() {
+    if !app.slashes().is_empty() {
         &[("↑ ↓", "choose"), ("Tab", "fill in"), ("Enter", "run")]
+    } else if app.reading().is_some_and(|s| !s.ended() && s.state != "idle") {
+        &[("Esc", "back"), ("Ctrl+X", "stop it"), ("Tab", "what it did"), ("↑ ↓", "scroll"), ("Ctrl+Y", "copy the code"), ("Ctrl+K", "find"), ("F1", "all keys")]
+    } else if app.reading().is_some() {
+        &[("Esc", "back"), ("Tab", "what it did"), ("↑ ↓", "scroll"), ("Ctrl+Y", "copy the code"), ("Ctrl+K", "find"), ("F1", "all keys")]
     } else if app.offer().is_some() {
         &[("F2", "save"), ("F3", "save elsewhere"), ("F4", "decline"), ("Esc", "back"), ("F1", "all keys")]
     } else if app.overheard().is_some_and(|c| account(&c.with) == app.me) {
@@ -720,7 +731,7 @@ fn compose(app: &App, pen: &mut Pen, p: &Places) -> Option<(u16, u16)> {
     let draft = app.draft();
     if p.ruled {
         pen.put(r.x, r.y, &"─".repeat(r.width as usize), t.line(), r.width);
-        let whom = app.writes_to().map_or(String::new(), |p| format!("To {} ", p.name));
+        let whom = app.reading().map(|s| &s.name).or(app.writes_to().map(|p| &p.name)).map_or(String::new(), |name| format!("To {name} "));
         let x = pen.put(r.x, r.y, &whom, t.dim(), r.width / 2);
         if let Some(what) = elsewhere(app) {
             let what = text::clip(&format!(" {what}"), r.right().saturating_sub(x + 2) as usize);
@@ -780,7 +791,7 @@ fn slash_menu(app: &App, pen: &mut Pen, p: &Places) {
         let y = r.y + i as u16;
         let x = pen.put(2, y, name, t.strong(), r.width);
         pen.put(x + 1, y, args, t.dim(), 28u16.saturating_sub(x));
-        pen.put(30, y, what, t.dim(), r.width);
+        pen.put(x.max(28) + 2, y, what, t.dim(), r.width);
         chosen(pen, y, at == app.slash);
     }
 }
@@ -1028,8 +1039,9 @@ fn asking(app: &App, what: &What) -> (String, String) {
         What::SendFile { to } if to.is_empty() => ("Send which file or folder?".into(), "Type where it is, or drop it on this window. Next you choose who gets it."),
         What::SendFile { to } => (format!("Send {} which file or folder?", app.names(to, 60)), "Type where it is, or drop it on this window."),
         // All of them, however many: it can't be taken back.
+        What::Tell { to } if to.len() > 1 && to.iter().any(|t| t.starts_with(VIEW)) => (format!("To {}", app.names(to, usize::MAX)), "Each gets it, a session as if you had typed it there. They aren't told about each other."),
         What::Tell { to } if to.len() > 1 => (format!("To {}", app.names(to, usize::MAX)), "Each gets it as an ordinary message. They aren't told about each other."),
-        What::Tell { to } => (format!("To {}", app.names(to, 80)), ""),
+        What::Tell { to } => (format!("To {}", app.names(to, 80)), if to.iter().any(|t| t.starts_with(VIEW)) { "It goes in as if you had typed it there." } else { "" }),
         What::Only => ("Show only".into(), "A label, a group or somebody by name, or messages and files with these words."),
         What::MyName => ("What are you called?".into(), "Your contacts see this name."),
         What::NewLabel { ids } if ids.len() == 1 => ("A label".into(), "One or a few words. Only you see it."),
@@ -1161,7 +1173,7 @@ const STATUS_HELP: &[(&str, &str)] = &[
     ("s", "send files: these, or to these"),
     ("r", "write to whoever the line is about, or to all marked"),
     ("a d", "accept an offered file; decline it, or those marked"),
-    ("z x", "pause a transfer, or go on; stop it"),
+    ("z x", "pause a transfer, or go on; stop it, or what a session does"),
     ("l", "labels"),
     ("M", "move to a group; on the name of a group: change it"),
     ("t", "let somebody give an agent work, for a while"),
@@ -1182,6 +1194,7 @@ const TALK_HELP: &[(&str, &str)] = &[
     ("Ctrl+O", "send a file, or drop one on the window"),
     ("F2 F3 F4", "a file for you: save, save elsewhere, decline"),
     ("Ctrl+Y", "copy the last code or link; again: the one before"),
+    ("Tab, Ctrl+X", "in a session: what its tools did; stop it"),
     ("F5", "let somebody give an agent work, for a while"),
     ("F8", "have messages wake an agent that doesn't listen"),
     ("Ctrl+N, Ctrl+T", "add someone; show and copy your ticket"),

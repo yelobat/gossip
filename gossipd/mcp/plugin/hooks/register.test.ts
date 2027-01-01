@@ -26,6 +26,7 @@ test('what happens goes to the helper as it happened', ACCOUNT, async ($, on) =>
     return { skip: 'a test' }
   })
   on('session.start', () => ({ cwd: '/x' }))
+  on('command.list', () => ({ value: [{ name: 'compact', description: 'Make it shorter', source: 'built-in' }] }) as never)
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('command.run', () => ({ text: 'ok' }))
   on('classic.PermissionRequest', () => ({}))
@@ -35,7 +36,7 @@ test('what happens goes to the helper as it happened', ACCOUNT, async ($, on) =>
   await $.session.start(START)
   await clock.advance(10)
   expect(started).toEqual(['gossip-mcp', 'session', '--data-dir', '/home/me/.emacs.d/gossip'])
-  expect(told()).toMatchObject([{ is: 'takes' }, { is: 'past', rows: [{ text: 'Hi' }] }])
+  expect(told()).toMatchObject([{ is: 'takes' }, { is: 'past', rows: [{ text: 'Hi' }] }, { is: 'commands', all: [['compact', 'Make it shorter']] }])
 
   sent = ''
   // The emoji is two letters, and the cut is between them.

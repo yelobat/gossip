@@ -64,7 +64,8 @@
                      "you  14:05" "Run the tests, then tidy up"
                      "physics  14:05" "I'll run **all** of them." "▸ 2 tool calls, 1 failed"
                      "── 14:06  the conversation was made shorter ──"
-                     "physics  14:07" "▸ Bash: Run the tests" "Two of them")))
+                     "physics  14:07" "▸ Bash: Run the tests" "Two of them"
+                     "you  waiting" "Then look at the docs" "› ")))
     ;; One of them, where the cursor is.
     (goto-char (point-min)) (search-forward "2 tool calls") (ut-type "TAB")
     (dolist (what '("▾ 2 tool calls, 1 failed" "  Bash: Build it" "    cargo build" "    error: no such file")) (ss-sees what))
@@ -76,7 +77,6 @@
     (goto-char (point-max)) (ut-type "TAB")
     (ss-sees "cargo build") (ss-sees "cargo test --all")
     (let ((buffer (current-buffer)))
-      (ut-type "q")
       (st-back)
       (kill-buffer buffer))
     (should (eq :json-false (plist-get (nth 1 (ut-take 'session/watch)) :on)))))
@@ -97,7 +97,7 @@
     ;; After /clear.
     (ss-hear 'session/rows :id "s-1" :fresh t :rows [])
     (ss-sees "Nothing was said here yet")
-    (ss-misses "tidy")))
+    (ss-misses "tidy") (ss-misses "waiting")))
 
 (ert-deftest ss-a-question-is-at-the-end ()
   (ss-with 80
@@ -154,7 +154,7 @@
     (funcall (nth 2 (ut-take 'group/list)) [])
     (ss-sees "Agents (1)")
     (st-to "physics")
-    (should-error (ut-type "r") :type 'user-error)
+    (should (string-search "no agent of gossip runs in it" (cadr (should-error (gossip-status--somebody (gossip-status--chosen)) :type 'user-error))))
     (st-to "books")
     (should (equal (gossip-status--somebody (gossip-status--chosen)) '("gsp1-me/claude")))
     (st-answers "physics" (ut-type "/"))
@@ -192,6 +192,127 @@
     (ss-hear 'session/rows :id "s-1" :rows [(:key "k498" :who "claude" :ts 1.0 :text "Another end")])
     (should (string-search "Another end" (buffer-string)))
     (should (string-search "word word" (buffer-string)))))
+
+;;; Writing in it
+
+(defmacro ss-live (&rest body)
+  "Run BODY as if the daemon were there to be asked."
+  `(cl-letf (((symbol-function 'gossip-ensure) #'ignore)) ,@body))
+
+(defun ss-old (state)
+  "The session as its plugin from before the update tells of it, in STATE."
+  (ss-hear 'session/changed :id "s-1" :name "physics" :folder "/srv/physics" :state state :last "" :ts 5.0))
+
+(ert-deftest ss-writing-in-a-session ()
+  (ss-with 80
+    (ss-live
+     ;; Anywhere in it, what is typed goes on the last line.
+     (goto-char (point-min))
+     (ut-type "A l s o SPC g q C-j i t RET")
+     (let ((asked (ut-take 'session/send)))
+       (should (equal (nth 1 asked) '(:id "s-1" :text "Also gq\nit")))
+       (should (equal (gossip-ui--draft) ""))
+       (ss-hear 'session/rows :id "s-1" :waiting ["Also" "/rename lake"])
+       (ss-sees "Two of them") (ss-sees "you  waiting\nAlso\n/rename lake\n")
+       (should (eobp))
+       (ss-hear 'session/rows :id "s-1" :rows (ss-rows '("9" "you" "Also")) :waiting [])
+       (ss-sees "Also\n") (ss-misses "waiting") (ss-misses "/rename lake")
+       ;; It wasn't taken: it can be sent again, before what is written since.
+       (ut-type "M o r e")
+       (funcall (nth 3 asked) '(:code -1 :message "that session is gone"))
+       (should (equal (gossip-ui--draft) "Also gq\nit\nMore")))
+     (gossip-session-send)
+     (should (equal (plist-get (nth 1 (ut-take 'session/send)) :text) "Also gq\nit\nMore"))
+     (ut-type "SPC RET")
+     (should-not (ut-take 'session/send)))))
+
+(ert-deftest ss-what-is-written-stays-while-it-goes-on ()
+  (ss-with 80
+    (ut-type "a SPC b C-b")
+    (dolist (params (list '(:write " more") (list :rows (ss-rows '("9" "claude" "Done")) :written t) '(:waiting []) '(:fresh t :rows [])))
+      (apply #'ss-hear 'session/rows :id "s-1" params)
+      (should (equal (gossip-ui--draft) "a b"))
+      (should (looking-at-p "b\\'")))
+    ;; Above it nothing can be changed.
+    (goto-char (1- gossip-ui--input))
+    (should-error (delete-char -1) :type 'text-read-only)
+    (should-error (delete-region (point-min) (point-max)) :type 'text-read-only)))
+
+(ert-deftest ss-its-commands ()
+  (ss-with 80
+    (ss-live
+     (ut-type "/ r e l TAB")
+     (should (equal (gossip-ui--draft) "/release"))
+     (ut-type "RET")
+     (should (equal (plist-get (nth 1 (ut-take 'session/send)) :text) "/release"))
+     (insert "/re")
+     (let ((all (gossip-sessions--commands)))
+       (should (equal (all-completions "/re" (nth 2 all)) '("/rename" "/release")))
+       (should (string-search "Get a release ready" (funcall (plist-get (nthcdr 3 all) :annotation-function) "/release"))))
+     ;; What a command gets is not one.
+     (insert "name /re")
+     (should-not (gossip-sessions--commands)))))
+
+(ert-deftest ss-enter-does-what-fits-where-one-is ()
+  (ss-with 80
+    (ss-live
+     (goto-char (point-min)) (search-forward "2 tool calls") (ut-type "RET")
+     (ss-sees "cargo build") (should (string-prefix-p "▾" (ss-line)))
+     (goto-char (point-min)) (ut-type "RET")
+     (should (eobp))
+     (should-not ut-asked))))
+
+(ert-deftest ss-stopping-it ()
+  (ss-with 80
+    (ss-live
+     (ut-type "C-c C-k")
+     (should (equal (nth 1 (ut-take 'session/stop)) '(:id "s-1")))
+     (ss-hear 'session/changed :id "s-1" :name "physics" :folder "/x" :state "idle" :last "" :ts 5.0 :takes t)
+     (should (string-search "does nothing now" (cadr (should-error (gossip-session-stop) :type 'user-error))))
+     (should-not (ut-take 'session/stop))))
+  (st-with 120
+    (ss-live
+     (st-to "physics") (ut-type "x")
+     (should (equal (nth 1 (ut-take 'session/stop)) '(:id "s-1"))))))
+
+(ert-deftest ss-nothing-is-written-where-nobody-reads-it ()
+  (ss-with 80
+    (ss-live
+     (ss-old "working")
+     (ss-misses "›")
+     (let ((before (ut-text)))
+       (dolist (keys '("a" "RET" "C-y" "C-c C-k"))
+         (should (string-search "Start it again" (cadr (should-error (ut-type keys) :type 'user-error)))))
+       (should (equal (ut-text) before)))
+     (should-not ut-asked)
+     (st-back) (st-to "physics")
+     (dolist (key '("r" "x"))
+       (should (string-search "Start it again" (cadr (should-error (ut-type key) :type 'user-error))))))))
+
+(ert-deftest ss-a-draft-outlives-its-session ()
+  (ss-with 80
+    (ss-live
+     (ut-type "a b c")
+     (ss-hear 'session/gone :id "s-1")
+     (should (equal (gossip-ui--draft) "abc"))
+     (ss-sees "you  not sent")
+     (should (string-search "It ended" (cadr (should-error (ut-type "RET") :type 'user-error))))
+     (should (equal (gossip-ui--draft) "abc"))
+     (should-not (ut-take 'session/send)))))
+
+(ert-deftest ss-writing-to-it-from-the-page ()
+  (st-with 120
+    (ss-live
+     (let (asked)
+       (cl-letf (((symbol-function 'read-string) (lambda (prompt &rest _) (setq asked prompt) "Also the docs")))
+         (st-to "physics") (ut-type "r")
+         (should (equal asked "To physics, as if you had typed it there: "))
+         (should (equal (nth 1 (ut-take 'session/send)) '(:id "s-1" :text "Also the docs")))
+         ;; Each gets it their way, one from before the update as a message.
+         (st-to "physics") (ut-type "m") (st-to "books") (ut-type "m r")
+         (should (string-search "physics and claude" asked))
+         (should (equal (plist-get (nth 1 (ut-take 'session/send)) :id) "s-1"))
+         (should (equal (plist-get (nth 1 (ut-take 'msg/send)) :to) "gsp1-me/claude")))))))
 
 ;;; What attacks on it found
 
@@ -280,7 +401,7 @@
 (ert-deftest ss-only-what-is-new-is-drawn ()
   (ss-with 80
     (let* ((drawn nil)
-           (watch (lambda (b) (push (car b) drawn)))
+           (watch (lambda (b) (when (car b) (push (car b) drawn)))) ; not where one writes
            (news (lambda (&rest params) (setq drawn nil) (apply #'ss-hear 'session/rows :id "s-1" params) (nreverse drawn))))
       (ss-hear 'session/rows :id "s-1" :fresh t :rows (ss-rows '("1" "you" "Go on") '("2" "claude" "I do") '("3" "tool" "x")))
       (advice-add 'gossip-sessions--insert-block :before watch)
@@ -323,10 +444,14 @@
           (6 (ut-type "<backtab>"))
           (7 (goto-char (random (point-max))) (ut-type "TAB"))
           (8 (when (= 0 (random 5)) (ss-hear 'session/rows :id "s-1" :fresh t :rows []))))
+        (pcase (random 4)
+          (0 (ss-hear 'session/rows :id "s-1" :waiting (aref [[] ["a"] ["/b" "c\nd"]] (random 3))))
+          (1 (goto-char (point-max)) (insert "x")))
         (let ((now (ss-looks)))
           (setq gossip-sessions--drawn nil)
           (gossip-sessions--draw)
           (should (equal (car now) (car (ss-looks))))
+          (should (equal (gossip-ui--draft) (make-string (length (gossip-ui--draft)) ?x)))
           (should (gossip-ui--same-p (car now) (buffer-string))))))))
 
 (ert-deftest ss-g-asks-for-everything-again ()
@@ -334,7 +459,7 @@
     (st-to "physics") (ut-type "RET")
     (funcall (nth 3 (ut-take 'session/watch)) '(:code -1 :message "that session is gone"))
     (setq ut-asked nil)
-    (cl-letf (((symbol-function 'gossip-ensure) #'ignore)) (ut-type "g"))
+    (cl-letf (((symbol-function 'gossip-ensure) #'ignore)) (ut-type "C-c C-r"))
     (funcall (nth 2 (ut-take 'session/list)) (plist-get (st-state) :session/list))
     (ss-answer)
     (ss-sees "Two of them")

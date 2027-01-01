@@ -66,7 +66,9 @@ fn a_session_in_view() {
     let rows: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
     assert_eq!(rows[0], "physics  working");
     assert_eq!(rows[1], "/srv/physics");
-    let talk: Vec<&str> = rows[2..rows.len() - 1].iter().map(|l| l.trim_matches([' ', '─'])).collect();
+    let (talk, foot) = rows[2..].split_at(rows.len() - 5);
+    assert!(foot[0].starts_with("To physics ─") && foot[1].trim() == "›" && foot[2].contains("Ctrl+X stop it"), "{foot:#?}");
+    let talk: Vec<&str> = talk.iter().map(|l| l.trim_matches([' ', '─'])).collect();
     assert_eq!(
         talk,
         [
@@ -75,6 +77,7 @@ fn a_session_in_view() {
             "physics  14:05", "I'll run all of them.", "▸ 2 tool calls, 1 failed",
             "14:06  the conversation was made shorter",
             "physics  14:07", "▸ Bash: Run the tests", "Two of them",
+            "you  waiting", "Then look at the docs",
         ]
     );
     d.key(KeyCode::Tab, NONE);
@@ -97,14 +100,14 @@ fn it_grows_as_it_is_written_and_stays_where_one_reads() {
     d.sees("The rest is fine.");
     d.app.size = (80, 14);
     d.key(KeyCode::PageUp, NONE);
-    let before = d.screen();
+    let before = reads(&mut d);
     let many: Vec<Value> = (0..40).map(|i| json!({"key": format!("n{i}"), "who": "claude", "text": format!("line {i}"), "ts": 1.0})).collect();
     d.note("session/rows", json!({"id": "s-1", "rows": many, "write": "and more"}));
-    assert_eq!(d.screen(), before);
+    assert_eq!(reads(&mut d), before);
     // It asks, which is at the end too. Only the line at the top says so here.
-    d.note("session/changed", json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "asks", "last": "", "ts": 5.0,
+    d.note("session/changed", json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "asks", "last": "", "ts": 5.0, "takes": true,
         "ask": {"tool": "Bash", "text": "Remove it", "input": "rm -r old"}}));
-    assert_eq!(d.screen(), before.replacen("working", "asks", 1));
+    assert_eq!(reads(&mut d), before.replacen("working", "asks", 1));
     d.key(KeyCode::End, NONE);
     d.sees("and more");
     // After /clear.
@@ -153,14 +156,22 @@ fn a_session_that_ended_can_still_be_read() {
 #[test]
 fn nothing_is_written_where_nobody_reads_it() {
     let mut d = open(80);
+    let old = || json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "working", "last": "", "ts": 5.0});
+    d.note("session/changed", old());
+    d.misses("To physics");
     let before = d.screen();
     d.typed("rx hello");
     d.key(KeyCode::Enter, NONE);
     d.go(Event::Paste("some text".into()));
-    d.sees("Write to it in the terminal");
+    d.sees("Start it again to write to it here");
+    assert!(d.take("session/send").is_none());
     d.key(KeyCode::Esc, NONE);
     d.take("session/watch");
     to(&mut d, "physics");
+    for (key, say) in [("r", "Start it again to write to it here"), ("x", "Start it again")] {
+        keys(&mut d, key);
+        assert!(d.app.over.is_none() && d.app.toast.as_ref().is_some_and(|t| t.text.contains(say)), "{key}");
+    }
     keys(&mut d, "\n");
     answer(&mut d);
     d.app.toast = None;
@@ -186,7 +197,7 @@ fn keys_on_a_session_act_on_its_agent() {
     d.sees("claude");
     d.key(KeyCode::Esc, NONE);
     to(&mut d, "physics");
-    keys(&mut d, "r");
+    keys(&mut d, "t");
     d.sees("no agent of gossip runs in it");
     // Found by name too.
     d.key(KeyCode::Char('k'), CTRL);
@@ -196,6 +207,162 @@ fn keys_on_a_session_act_on_its_agent() {
     d.key(KeyCode::Esc, NONE);
     keys(&mut d, "/physics\n");
     assert!(text(&mut d).contains("Sessions (1)"));
+}
+
+#[test]
+fn writing_in_a_session() {
+    let mut d = open(80);
+    d.typed("Also rx");
+    d.key(KeyCode::Char('j'), CTRL);
+    d.go(Event::Paste("/srv/docs\n".into()));
+    d.enter("it");
+    let (tag, params) = d.take("session/send").unwrap();
+    assert_eq!(params, json!({"id": "s-1", "text": "Also rx\n/srv/docs\nit"}));
+    d.misses("/srv/docs");
+    d.go(Event::Reply(tag, Ok(json!({"ok": true}))));
+    // What waits is at the end, until it went in.
+    d.note("session/rows", json!({"id": "s-1", "waiting": ["Also rx", "/rename lake"]}));
+    let screen = d.screen();
+    let at = |what: &str| screen.find(what).unwrap_or_else(|| panic!("no {what} in:\n{screen}"));
+    assert!(at("Two of them") < at("you  waiting") && at("you  waiting") < at("Also rx") && at("Also rx") < at("/rename lake"));
+    d.note("session/rows", json!({"id": "s-1", "rows": [says("9", "you", "Also rx")], "waiting": []}));
+    d.sees("Also rx");
+    d.misses("waiting");
+    d.misses("/rename lake");
+    // It wasn't taken: it can be sent again.
+    d.enter("Once more");
+    let (tag, _) = d.take("session/send").unwrap();
+    d.go(Event::Reply(tag, Err("that session is gone".into())));
+    d.sees("that session is gone");
+    d.app.toast = None;
+    d.sees("› Once more");
+    d.key(KeyCode::Enter, NONE);
+    d.take("session/send").unwrap();
+    for nothing in ["", "  "] {
+        d.enter(nothing);
+        assert!(d.take("session/send").is_none());
+    }
+    d.go(Event::Lost);
+    d.enter("Later");
+    assert!(d.take("session/send").is_none());
+    d.sees("Later");
+}
+
+/// They are Claude Code's own there, not ours.
+#[test]
+fn commands_of_a_session() {
+    let mut d = open(80);
+    d.typed("/");
+    for what in ["/compact", "Make the conversation shorter", "/rename", "/release"] {
+        d.sees(what);
+    }
+    d.misses("/ticket");
+    d.typed("re");
+    d.misses("/compact");
+    // The first that fits is filled in, not run: it can't be taken back.
+    d.key(KeyCode::Enter, NONE);
+    d.sees("› /rename");
+    assert!(d.take("session/send").is_none());
+    d.enter("lake");
+    assert_eq!(d.take("session/send").unwrap().1["text"], "/rename lake");
+    d.typed("/re");
+    d.key(KeyCode::Down, NONE);
+    d.key(KeyCode::Tab, NONE);
+    d.key(KeyCode::Enter, NONE);
+    assert_eq!(d.take("session/send").unwrap().1["text"], "/release");
+    for line in ["/compact", "/help", "/quit", "/srv/docs is gone"] {
+        d.enter(line);
+        assert_eq!(d.take("session/send").unwrap().1["text"], line);
+    }
+    assert!(d.app.over.is_none() && d.other.is_empty());
+}
+
+#[test]
+fn keys_where_one_writes() {
+    let mut d = open(80);
+    d.note("session/rows", json!({"id": "s-1", "rows": (0..60).map(|i| says(&format!("n{i}"), "claude", &format!("line {i}"))).collect::<Vec<_>>()}));
+    // What is written has them while there is anything.
+    d.key(KeyCode::Home, NONE);
+    d.sees("Hi");
+    d.key(KeyCode::End, NONE);
+    d.typed("bc");
+    d.key(KeyCode::Home, NONE);
+    d.typed("a");
+    d.sees("› abc");
+    d.misses("Hi");
+    d.key(KeyCode::Tab, NONE);
+    d.sees("› abc");
+    d.key(KeyCode::Esc, NONE);
+    d.take("session/watch");
+    to(&mut d, "physics");
+    keys(&mut d, "\n");
+    answer(&mut d);
+    d.sees("› abc");
+    d.app.size = (80, 16);
+    // Further up: sending goes down to it.
+    d.key(KeyCode::PageUp, NONE);
+    d.sees("lines up");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.take("session/send").is_some());
+    d.misses("lines up");
+}
+
+#[test]
+fn stopping_a_session() {
+    let mut d = open(110);
+    d.sees("Ctrl+X");
+    d.key(KeyCode::Char('x'), CTRL);
+    assert_eq!(d.take("session/stop").unwrap().1, json!({"id": "s-1"}));
+    // It does nothing: nothing to stop.
+    d.note("session/changed", json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "idle", "last": "", "ts": 5.0, "takes": true}));
+    d.app.toast = None;
+    d.misses("Ctrl+X");
+    d.key(KeyCode::Char('x'), CTRL);
+    assert!(d.take("session/stop").is_none());
+    d.sees("physics does nothing now");
+
+    let mut d = desk(120);
+    to(&mut d, "physics");
+    keys(&mut d, "x");
+    assert_eq!(d.take("session/stop").unwrap().1, json!({"id": "s-1"}));
+}
+
+#[test]
+fn writing_to_a_session_from_the_page() {
+    let mut d = desk(120);
+    to(&mut d, "physics");
+    keys(&mut d, "r");
+    d.sees("To physics");
+    d.enter("Also the docs");
+    let (tag, params) = d.take("session/send").unwrap();
+    assert_eq!(params, json!({"id": "s-1", "text": "Also the docs"}));
+    d.go(Event::Reply(tag, Err("that is too long".into())));
+    d.sees("that is too long");
+    assert_eq!(d.app.talks["session:s-1"].draft.text, "Also the docs");
+    // With somebody else: each gets it their way, an agent's session from
+    // before the update as a message.
+    to(&mut d, "physics");
+    keys(&mut d, "m");
+    to(&mut d, "books");
+    keys(&mut d, "mr");
+    d.sees("To claude and physics");
+    d.sees("a session as if you had typed it there");
+    d.enter("Stop for today");
+    assert_eq!(d.take("session/send").unwrap().1["id"], "s-1");
+    assert_eq!(d.take("msg/send").unwrap().1["to"], "gsp1-me/claude");
+}
+
+#[test]
+fn a_draft_outlives_its_session() {
+    let mut d = open(80);
+    d.typed("A long thought");
+    d.note("session/gone", json!({"id": "s-1"}));
+    d.sees("› A long thought");
+    d.sees("you  not sent");
+    d.key(KeyCode::Enter, NONE);
+    d.sees("It ended");
+    d.sees("› A long thought");
+    assert!(d.take("session/send").is_none());
 }
 
 #[test]
@@ -225,6 +392,11 @@ fn tool(key: &str, result: &str) -> Value {
 
 fn says(key: &str, who: &str, text: &str) -> Value {
     json!({"key": key, "who": who, "text": text, "ts": 1.0})
+}
+
+/// What there is to read, without how far from the end that is.
+fn reads(d: &mut Desk) -> String {
+    d.screen().split("\nTo physics").next().unwrap().to_string()
 }
 
 /// What is on the first line of the conversation.
@@ -263,30 +435,30 @@ fn what_one_reads_stays_whatever_comes_above_it() {
     let mut d = long(vec![says("1", "you", "Go on")]);
     d.note("session/rows", json!({"id": "s-1", "write": text}));
     (0..15).for_each(|_| d.key(KeyCode::Up, NONE));
-    let before = d.screen();
+    let before = reads(&mut d);
     d.note("session/rows", json!({"id": "s-1", "rows": [says("2", "you", "And the docs")]}));
-    assert_eq!(d.screen(), before);
+    assert_eq!(reads(&mut d), before);
     // It is all there now, and is a row.
     d.note("session/rows", json!({"id": "s-1", "rows": [says("3", "claude", &(text + "\nend"))], "written": true}));
-    assert_eq!(d.screen(), before);
+    assert_eq!(reads(&mut d), before);
     // A late result of a tool further up.
     let many = (0..30).map(|i| says(&format!("n{i}"), "claude", &format!("line {i}")));
     let mut d = long([tool("t", "")].into_iter().chain(many).collect());
     d.key(KeyCode::Tab, NONE);
     (0..5).for_each(|_| d.key(KeyCode::Up, NONE));
-    let before = d.screen();
+    let before = reads(&mut d);
     d.note("session/rows", json!({"id": "s-1", "rows": [tool("t", "a\nb\nc\nd\ne\nf")]}));
-    assert_eq!(d.screen(), before);
+    assert_eq!(reads(&mut d), before);
     // In a question, which is always at the end.
     let asks = |input: &str| json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "asks", "last": "", "ts": 5.0, "ask": {"tool": "Bash", "text": "Remove it", "input": input}});
     d.note("session/changed", asks(&(0..30).map(|i| format!("rm {i}\n")).collect::<String>()));
     d.go(Event::Resize(80, 10));
     d.key(KeyCode::End, NONE);
     (0..4).for_each(|_| d.key(KeyCode::Up, NONE));
-    let before = d.screen();
+    let before = reads(&mut d);
     assert!(top(&mut d).contains("rm "), "{before}");
     d.note("session/rows", json!({"id": "s-1", "rows": [says("x", "note", "one more")]}));
-    assert_eq!(d.screen(), before);
+    assert_eq!(reads(&mut d), before);
     // Answered: what there is now is there.
     d.note("session/changed", json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "working", "last": "", "ts": 5.0}));
     assert!(d.screen().contains("one more"), "{}", d.screen());

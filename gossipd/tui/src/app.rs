@@ -668,12 +668,18 @@ impl App {
     }
 
     /// Commands that fit what is typed so far.
-    pub fn slashes(&self) -> Vec<&'static (&'static str, &'static str, &'static str)> {
+    pub fn slashes(&self) -> Vec<(&str, &str, &str)> {
         let t = &self.draft().text;
         if self.over.is_some() || !t.starts_with('/') || t.contains(char::is_whitespace) {
             return Vec::new();
         }
-        COMMANDS.iter().filter(|(name, ..)| name.starts_with(t.as_str())).collect()
+        if let Some(s) = self.reading() {
+            let all = s.seen.iter().flat_map(|s| &s.commands).filter(|(name, _)| name.starts_with(t.as_str()));
+            let mut all: Vec<_> = all.map(|(name, what)| (&name[..], "", &what[..])).collect();
+            all.sort_by_key(|c| c.0 != t);
+            return all;
+        }
+        COMMANDS.iter().filter(|(name, ..)| name.starts_with(t.as_str())).copied().collect()
     }
 
     // ---- small actions
@@ -866,6 +872,10 @@ impl App {
             KeyCode::Char('n') if ctrl => return self.prompt(What::Ticket),
             KeyCode::Char('t') if ctrl => return self.page(Page::Ticket),
             KeyCode::Char('o') if ctrl => return self.act(Action::SendFile),
+            KeyCode::Char('x') if ctrl && self.over.is_none() && self.reading().is_some() => {
+                let id = self.reading().map(|s| s.id.clone()).unwrap_or_default();
+                return self.stop_session(&id);
+            }
             KeyCode::Char('y') if ctrl && self.over.is_none() && self.current.is_some() => return self.copy(),
             KeyCode::F(1) => return self.page(Page::Help),
             KeyCode::F(6) => {
@@ -885,17 +895,17 @@ impl App {
         }
         let page = ui::extent(self).1.saturating_sub(2).max(1) as isize;
         let reading = self.reading().is_some();
+        let no = self.reading().filter(|_| !self.writes_here()).and_then(|s| s.no());
         match k.code {
-            KeyCode::Tab | KeyCode::BackTab if reading => {
+            KeyCode::Tab | KeyCode::BackTab if reading && self.slashes().is_empty() => {
                 self.keeping_place(|app, _| {
                     let t = app.current.as_ref().and_then(|id| app.talks.get_mut(id));
                     t.into_iter().for_each(|t| t.whole = !t.whole);
                 });
             }
-            KeyCode::Home if reading => self.scroll(isize::MAX),
-            KeyCode::End if reading => self.scroll(isize::MIN + 1),
-            // ponytail: writing to a session is the next step.
-            KeyCode::Char(_) | KeyCode::Enter if reading => self.say("Write to it in the terminal it runs in"),
+            KeyCode::Home if reading && self.draft().text.is_empty() => self.scroll(isize::MAX),
+            KeyCode::End if reading && self.draft().text.is_empty() => self.scroll(isize::MIN + 1),
+            KeyCode::Char(_) | KeyCode::Enter if no.is_some() => self.say(no.unwrap_or_default()),
             KeyCode::F(n @ 2..=4) => self.answer_key(n),
             KeyCode::F(5) if reading => self.refresh(),
             KeyCode::F(5) => self.ask_trust(),
@@ -908,9 +918,9 @@ impl App {
                 self.toast = None;
                 self.leave();
             }
-            KeyCode::Tab | KeyCode::BackTab => match self.slashes().get(self.slash).copied() {
-                Some((name, args, _)) => {
-                    *self.draft_mut() = Edit::new(&format!("{name}{}", if args.is_empty() { "" } else { " " }));
+            KeyCode::Tab | KeyCode::BackTab => match self.slashes().get(self.slash).map(|(name, args, _)| format!("{name}{}", if args.is_empty() { "" } else { " " })) {
+                Some(line) => {
+                    *self.draft_mut() = Edit::new(&line);
                     self.slash = 0;
                 }
                 None if self.turn_round() => {}
@@ -977,8 +987,12 @@ impl App {
                 _ => self.say("Press r first to write to somebody"),
             };
         }
-        if self.reading().is_some() {
-            return self.say("Write to it in the terminal it runs in");
+        if let Some(s) = self.reading() {
+            return match s.no().filter(|_| !self.writes_here()) {
+                Some(no) => self.say(no),
+                // Whatever it is, it is for Claude.
+                None => self.draft_mut().insert(&p),
+            };
         }
         // A ticket is for adding someone, and a dropped file is for sending;
         // Esc puts either into the message instead.
@@ -996,6 +1010,9 @@ impl App {
     }
 
     fn enter(&mut self) {
+        if self.reading().is_some() {
+            return self.enter_session();
+        }
         let typed = self.draft().text.clone();
         if typed.starts_with('/') {
             let whole = match self.slashes().get(self.slash) {
@@ -1023,7 +1040,7 @@ impl App {
         }
         // The answer will be in the conversation with them.
         self.open(&to);
-        self.ask(Tag::Sent { to: to.clone(), text: message.clone() }, "msg/send", json!({"to": to, "body": message}));
+        self.tell(to, message);
     }
 
     fn command(&mut self, line: &str) {
@@ -1406,7 +1423,7 @@ impl App {
                 self.status.marked.clear();
                 // One ordinary message to each: they aren't told about each other.
                 for to in to {
-                    self.ask(Tag::Sent { to: to.clone(), text: typed.clone() }, "msg/send", json!({"to": to, "body": typed}));
+                    self.tell(to, typed.clone());
                 }
             }
             What::MyName if typed.is_empty() => again(self, What::MyName, "Type a name, or press Esc"),

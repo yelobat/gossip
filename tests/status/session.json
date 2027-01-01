@@ -59,5 +59,13 @@
    "ts": "@14:07"
   }
  ],
- "writing": "Two of them"
+ "writing": "Two of them",
+ "waiting": [
+  "Then look at the docs"
+ ],
+ "commands": [
+  ["compact", "Make the conversation shorter"],
+  ["rename", "Rename the session"],
+  ["release", "Get a release ready"]
+ ]
 }

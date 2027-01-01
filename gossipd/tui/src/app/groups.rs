@@ -44,7 +44,7 @@ impl App {
     }
 
     pub fn names(&self, ids: &[String], max: usize) -> String {
-        join(&ids.iter().map(|id| self.called(id, id).to_string()).collect::<Vec<_>>(), max)
+        join(&ids.iter().map(|id| id.strip_prefix(VIEW).and_then(|id| self.session(id)).map_or_else(|| self.called(id, id).to_string(), |s| s.name.clone())).collect::<Vec<_>>(), max)
     }
 
     pub fn group_of(&self, id: &str) -> Option<&Group> {

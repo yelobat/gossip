@@ -52,6 +52,8 @@ struct Session {
     /// It takes what the person writes here, and what of that has not gone in.
     takes: bool,
     waiting: Value,
+    /// Its commands, with what each does.
+    commands: Value,
     /// What the person's apps were told last.
     told: Value,
 }
@@ -106,6 +108,9 @@ impl Session {
         }
         if said["waiting"].is_array() {
             self.waiting = said["waiting"].clone();
+        }
+        if said["commands"].is_array() {
+            self.commands = said["commands"].clone();
         }
         if said["fresh"] == true || said["written"] == true {
             self.writing.clear();
@@ -197,7 +202,7 @@ pub fn update(shared: &Shared, client: u64, id: &str, said: &Value) -> Result<Va
         };
         sessions.all[at].1.take(said);
         let mut note = json!({"id": id});
-        for key in ["rows", "write", "written", "waiting", "fresh"] {
+        for key in ["rows", "write", "written", "waiting", "commands", "fresh"] {
             if !said[key].is_null() {
                 note[key] = said[key].clone();
             }
@@ -226,7 +231,7 @@ pub fn watch(shared: &Shared, client: u64, params: &Value) -> Result<Value, Stri
         return Ok(json!({"ok": true}));
     }
     let (_, s) = sessions.all.iter().find(|(_, s)| s.id == id).ok_or("that session is gone")?;
-    let seen = json!({"id": id, "rows": s.rows, "writing": s.writing, "waiting": s.waiting});
+    let seen = json!({"id": id, "rows": s.rows, "writing": s.writing, "waiting": s.waiting, "commands": s.commands});
     sessions.watchers.insert(who);
     Ok(seen)
 }
