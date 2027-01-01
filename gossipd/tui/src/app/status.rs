@@ -205,6 +205,7 @@ impl App {
         for on in on {
             let ids = match on {
                 On::Person(id) => vec![id.clone()],
+                On::Session(id) => self.session(id).and_then(|s| s.agent.clone()).into_iter().collect(),
                 On::File(key) => self.file(key).map(|f| f.other().to_string()).into_iter().collect(),
                 On::Message(key) => self.message(key).map(|m| if m.mine { m.to.clone() } else { m.from.clone() }).into_iter().collect(),
                 On::Section(id) => match id.strip_prefix("g:") {
@@ -226,7 +227,10 @@ impl App {
     fn somebody(&mut self, on: &[On]) -> Option<Vec<String>> {
         let who = self.who(on);
         if who.is_empty() {
-            self.say("Go to the line of somebody first, or mark several with m");
+            self.say(match on {
+                [On::Session(_)] => "That session has to be used in its terminal: no agent of gossip runs in it",
+                _ => "Go to the line of somebody first, or mark several with m",
+            });
         }
         Some(who).filter(|w| !w.is_empty())
     }
@@ -356,7 +360,7 @@ impl App {
         match k.code {
             KeyCode::Enter => self.visit(&lines),
             KeyCode::Char('m') => {
-                if let Some(l) = lines.get(self.row()).filter(|l| matches!(l.on, On::Person(_) | On::File(_) | On::Message(_))) {
+                if let Some(l) = lines.get(self.row()).filter(|l| matches!(l.on, On::Person(_) | On::Session(_) | On::File(_) | On::Message(_))) {
                     self.status.marked.insert(l.id.clone());
                     self.status.lost = false;
                     let id = l.id.clone();
@@ -462,6 +466,7 @@ impl App {
         match l.on.clone() {
             On::Section(_) | On::More(_) => self.fold(lines),
             On::Person(id) => self.open(&id),
+            On::Session(id) => self.open(&format!("{VIEW}{id}")),
             On::Message(key) => {
                 if let Some(page) = self.message(&key).map(|m| self.page_of(&m.from, &m.to)) {
                     self.open(&page);

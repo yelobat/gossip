@@ -45,6 +45,8 @@ pub struct Live {
     pub doing: Value,
     /// It is told of new messages, even when it does nothing.
     pub listening: bool,
+    /// The process of Claude Code it runs in.
+    pub claude: Option<u64>,
 }
 
 impl Live {
@@ -185,7 +187,7 @@ pub fn theirs(store: &Store, contact_id: &str) -> Vec<Theirs> {
 
 /// `client` works for our agent `name` from now on.
 pub fn joined(shared: &Arc<Shared>, client: u64, name: &str, params: &Value) {
-    let live = Live { agent: name.to_string(), since: now_ts(), ..Default::default() };
+    let live = Live { agent: name.to_string(), since: now_ts(), claude: params["claude"].as_u64(), ..Default::default() };
     shared.agents.lock().unwrap().insert(client, live);
     update(shared, client, params);
 }
@@ -228,6 +230,7 @@ pub fn left(shared: &Arc<Shared>, client: u64) {
 /// Tell the apps, and any contact who is told something new.
 fn changed(shared: &Arc<Shared>, agent: &str) {
     shared.notifier.notify("contact/changed", json!({"id": address(&shared.my_id, agent)}));
+    crate::sessions::changed(shared);
     tell_contacts(shared);
 }
 

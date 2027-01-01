@@ -8,9 +8,15 @@ use crate::tests::{Desk, NONE};
 
 const ALT: KeyModifiers = KeyModifiers::ALT;
 
-/// The state that Emacs is tested with too, at 14:08 on 29 December 2026,
-/// wherever this runs: "@13:12" is that time then, "@-1 13:51" a day before.
-fn state() -> (Value, f64) {
+/// When it is in those files.
+fn clock() -> f64 {
+    use chrono::{Local, NaiveDate, TimeZone};
+    Local.from_local_datetime(&NaiveDate::from_ymd_opt(2026, 12, 29).unwrap().and_hms_opt(14, 8, 0).unwrap()).unwrap().timestamp() as f64
+}
+
+/// What Emacs is tested with too, at 14:08 on 29 December 2026, wherever this
+/// runs: "@13:12" is that time then, "@-1 13:51" a day before.
+pub fn fixture(name: &str) -> Value {
     use chrono::{Duration, Local, NaiveDate, NaiveTime, TimeZone};
     let at = |days: i64, time: &str| {
         let day = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap() - Duration::days(days);
@@ -28,13 +34,17 @@ fn state() -> (Value, f64) {
             _ => {}
         }
     }
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/status/state.json");
-    let mut state: Value = from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    walk(&mut state, &at);
-    (state, at(0, "14:08"))
+    let path = format!("{}/../../tests/status/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let mut v: Value = from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    walk(&mut v, &at);
+    v
 }
 
-fn desk(width: u16) -> Desk {
+fn state() -> (Value, f64) {
+    (fixture("state"), clock())
+}
+
+pub fn desk(width: u16) -> Desk {
     let (state, clock) = state();
     let mut app = App::new("gsp1-me".into());
     (app.clock, app.size, app.paper) = (clock, (width, 60), Some([20, 20, 20]));
@@ -49,7 +59,7 @@ fn desk(width: u16) -> Desk {
 }
 
 /// The page as text, with the cursor's line and the marked ones shown.
-fn text(d: &mut Desk) -> String {
+pub fn text(d: &mut Desk) -> String {
     let lines = d.app.steady();
     let mut out = String::new();
     for l in &lines {
@@ -67,12 +77,12 @@ fn text(d: &mut Desk) -> String {
 }
 
 /// What the line with the cursor says, and what is before it if marked.
-fn here(d: &mut Desk) -> String {
+pub fn here(d: &mut Desk) -> String {
     let lines = d.app.steady();
     lines[d.app.row()].cells.iter().map(|c| &c.text[..]).collect::<Vec<_>>().join(" ")
 }
 
-fn keys(d: &mut Desk, keys: &str) {
+pub fn keys(d: &mut Desk, keys: &str) {
     for c in keys.chars() {
         d.key(if c == '\t' { KeyCode::Tab } else if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) }, NONE);
     }
@@ -80,7 +90,7 @@ fn keys(d: &mut Desk, keys: &str) {
 
 /// Down to the first line that has `what` in it.
 #[track_caller]
-fn to(d: &mut Desk, what: &str) {
+pub fn to(d: &mut Desk, what: &str) {
     d.key(KeyCode::Home, NONE);
     for _ in 0..200 {
         if here(d).contains(what) {
@@ -94,7 +104,7 @@ fn to(d: &mut Desk, what: &str) {
 /// `text` is what the file `name` in `tests/status` says; with
 /// GOSSIP_WRITE_PAGES set the file is written instead, to be read by a person.
 #[track_caller]
-fn page_is(name: &str, text: &str) {
+pub fn page_is(name: &str, text: &str) {
     let path = format!("{}/../../tests/status/{name}.txt", env!("CARGO_MANIFEST_DIR"));
     if std::env::var_os("GOSSIP_WRITE_PAGES").is_some() {
         std::fs::write(&path, text).unwrap();
@@ -143,7 +153,7 @@ fn an_empty_page_says_what_to_do() {
     let mut d = Desk { app, asked: Vec::new(), other: Vec::new() };
     d.go(Event::Linked);
     for (method, answer) in [("identity/get", json!({"node-id": "gsp1-me", "display-name": "luke"})), ("contact/list", json!([])), ("conversation/list", json!([])), ("group/list", json!([])),
-                             ("label/list", json!({"labels": [], "on": {}})), ("trust/list", json!([])), ("file/recent", json!([])), ("msg/recent", json!([]))] {
+                             ("label/list", json!({"labels": [], "on": {}})), ("trust/list", json!([])), ("file/recent", json!([])), ("msg/recent", json!([])), ("session/list", json!([]))] {
         let (tag, _) = d.take(method).unwrap_or_else(|| panic!("{method} was not asked"));
         d.go(Event::Reply(tag, Ok(answer)));
     }
@@ -192,11 +202,11 @@ fn n_and_p_go_by_line_and_with_alt_by_section() {
     let mut d = desk(120);
     d.key(KeyCode::Home, NONE);
     let mut seen = vec![here(&mut d)];
-    for _ in 0..3 {
+    for _ in 0..4 {
         d.key(KeyCode::Char('n'), ALT);
         seen.push(here(&mut d));
     }
-    for (at, want) in seen.iter().zip(["Needs you", "invoices", "test devices", "People"]) {
+    for (at, want) in seen.iter().zip(["Needs you", "Sessions", "invoices", "test devices", "People"]) {
         assert!(at.contains(want), "{at}");
     }
     d.key(KeyCode::Char('p'), ALT);
@@ -206,7 +216,7 @@ fn n_and_p_go_by_line_and_with_alt_by_section() {
     // Shift+Tab closes everything, and opens it again as it was.
     let before = text(&mut d);
     d.key(KeyCode::BackTab, NONE);
-    assert_eq!(text(&mut d).matches('▸').count(), 7, "{}", text(&mut d));
+    assert_eq!(text(&mut d).matches('▸').count(), 8, "{}", text(&mut d));
     d.key(KeyCode::BackTab, NONE);
     assert_eq!(text(&mut d), before);
     // Tab inside something open closes it.

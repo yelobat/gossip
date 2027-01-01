@@ -1,0 +1,194 @@
+//! The sessions of Claude Code: their lines on the page, and one in view.
+
+use gossip_client::serde_json::{json, Value};
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+use crate::app::Event;
+use crate::status_tests::{desk, fixture, here, keys, page_is, text, to};
+use crate::tests::{Desk, NONE};
+
+const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+
+/// Answers with what is in the session, as gossipd does to whoever opens it.
+fn answer(d: &mut Desk) {
+    let (tag, params) = d.take("session/watch").expect("nobody asked what is in it");
+    assert_eq!(params, json!({"id": "s-1", "on": true}));
+    d.go(Event::Reply(tag, Ok(fixture("session"))));
+}
+
+fn open(width: u16) -> Desk {
+    let mut d = desk(width);
+    to(&mut d, "physics");
+    keys(&mut d, "\n");
+    d.sees("Loading");
+    answer(&mut d);
+    d
+}
+
+#[test]
+fn a_session_opens_on_the_page() {
+    let mut d = desk(120);
+    to(&mut d, "physics");
+    keys(&mut d, "\t");
+    answer(&mut d);
+    to(&mut d, "site");
+    keys(&mut d, "\t");
+    page_is("sessions-open", &text(&mut d));
+    d.note("session/rows", json!({"id": "s-1", "rows": [{"key": "8", "who": "tool", "tool": "Bash", "text": "Run the tests", "failed": true, "ts": 1.0}], "written": true}));
+    d.note("session/rows", json!({"id": "s-1", "write": "Now all pass"}));
+    let page = text(&mut d);
+    assert!(page.contains("Now all pass") && !page.contains("Two of them"), "{page}");
+    // Closed, nobody has to tell us.
+    to(&mut d, "physics");
+    d.take("session/watch");
+    keys(&mut d, "\t");
+    assert_eq!(d.take("session/watch").unwrap().1, json!({"id": "s-1", "on": false}));
+}
+
+#[test]
+fn what_it_asks_needs_you() {
+    let mut d = desk(120);
+    to(&mut d, "site");
+    keys(&mut d, "\t");
+    assert!(here(&mut d).contains("asks"), "{}", here(&mut d));
+    let page = text(&mut d);
+    let needs = &page[..page.find("Sessions").unwrap()];
+    assert!(needs.contains("Needs you (4)") && needs.contains("rm -r cache") && needs.contains("Answer it in the terminal"), "{page}");
+    // Answered there.
+    d.note("session/changed", json!({"id": "s-2", "name": "site", "folder": "/srv/docs", "state": "working", "last": "Bash: Remove the old build", "ts": 5.0}));
+    assert!(text(&mut d).contains("Needs you (3)"));
+}
+
+#[test]
+fn a_session_in_view() {
+    let mut d = open(100);
+    let screen = d.screen();
+    let rows: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(rows[0], "physics  working");
+    assert_eq!(rows[1], "/srv/physics");
+    let talk: Vec<&str> = rows[2..rows.len() - 1].iter().map(|l| l.trim_matches([' ', '─'])).collect();
+    assert_eq!(
+        talk,
+        [
+            "you", "Hi", "physics", "Hello. What shall we do?",
+            "you  14:05", "Run the tests, then tidy up",
+            "physics  14:05", "I'll run all of them.", "▸ 2 tool calls, 1 failed",
+            "14:06  the conversation was made shorter",
+            "physics  14:07", "▸ Bash: Run the tests", "Two of them",
+        ]
+    );
+    d.key(KeyCode::Tab, NONE);
+    for what in ["▾ 2 tool calls, 1 failed", "Bash: Build it", "cargo build", "error: no such file", "cargo test --all"] {
+        d.sees(what);
+    }
+    d.key(KeyCode::Tab, NONE);
+    d.misses("error: no such file");
+    d.key(KeyCode::Esc, NONE);
+    assert!(here(&mut d).contains("/srv/physics"));
+    assert_eq!(d.take("session/watch").unwrap().1["on"], false);
+}
+
+#[test]
+fn it_grows_as_it_is_written_and_stays_where_one_reads() {
+    let mut d = open(80);
+    d.note("session/rows", json!({"id": "s-1", "write": " fail."}));
+    d.sees("Two of them fail.");
+    d.note("session/rows", json!({"id": "s-1", "rows": [{"key": "9", "who": "claude", "text": "Two of them fail. The rest is fine.", "ts": 1.0}], "written": true}));
+    d.sees("The rest is fine.");
+    d.app.size = (80, 14);
+    d.key(KeyCode::PageUp, NONE);
+    let before = d.screen();
+    let many: Vec<Value> = (0..40).map(|i| json!({"key": format!("n{i}"), "who": "claude", "text": format!("line {i}"), "ts": 1.0})).collect();
+    d.note("session/rows", json!({"id": "s-1", "rows": many, "write": "and more"}));
+    assert_eq!(d.screen(), before);
+    d.key(KeyCode::End, NONE);
+    d.sees("and more");
+    // After /clear.
+    d.note("session/rows", json!({"id": "s-1", "fresh": true, "rows": []}));
+    d.sees("Nothing was said here yet");
+    d.misses("line 39");
+}
+
+#[test]
+fn a_question_is_at_the_end_of_the_session() {
+    let mut d = open(80);
+    d.note("session/changed", json!({"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "asks", "last": "", "ts": 5.0,
+        "ask": {"tool": "Bash", "text": "Remove it", "input": "rm -r old"}}));
+    d.sees("physics asks: Bash: Remove it");
+    d.sees("rm -r old");
+    d.sees("Answer it in the terminal");
+}
+
+#[test]
+fn a_session_that_ended_can_still_be_read() {
+    let mut d = open(80);
+    d.note("session/gone", json!({"id": "s-1"}));
+    d.sees("physics  ended");
+    d.sees("Two of them");
+    d.key(KeyCode::Esc, NONE);
+    assert!(!text(&mut d).contains("physics"));
+    // The daemon was away, and it is there again.
+    let mut d = open(80);
+    d.go(Event::Lost);
+    d.sees("Two of them");
+    d.go(Event::Linked);
+    let (tag, _) = d.take("session/list").unwrap();
+    d.go(Event::Reply(tag, Ok(json!([{"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "idle", "last": "Done.", "ts": 5.0}]))));
+    answer(&mut d);
+    d.sees("physics  idle");
+    // An older one doesn't know of any.
+    d.go(Event::Lost);
+    d.go(Event::Linked);
+    let (tag, _) = d.take("session/list").unwrap();
+    d.go(Event::Reply(tag, Err("unknown method: session/list".into())));
+    d.misses("unknown");
+    d.sees("physics  ended");
+}
+
+#[test]
+fn nothing_is_written_where_nobody_reads_it() {
+    let mut d = open(80);
+    let before = d.screen();
+    d.typed("rx hello");
+    d.key(KeyCode::Enter, NONE);
+    d.go(Event::Paste("some text".into()));
+    d.sees("Write to it in the terminal");
+    d.key(KeyCode::Esc, NONE);
+    d.take("session/watch");
+    to(&mut d, "physics");
+    keys(&mut d, "\n");
+    answer(&mut d);
+    d.app.toast = None;
+    assert_eq!(d.screen(), before);
+    d.key(KeyCode::Char('y'), CTRL);
+    d.sees("There is no code or link to copy here");
+}
+
+#[test]
+fn keys_on_a_session_act_on_its_agent() {
+    let mut d = desk(120);
+    d.go(Event::Tick);
+    // In no group, it is not listed a second time.
+    let (tag, _) = {
+        d.note("group/changed", json!({}));
+        d.take("group/list").unwrap()
+    };
+    d.go(Event::Reply(tag, Ok(json!([]))));
+    let page = text(&mut d);
+    assert!(!page.contains("Agents (3)") && page.contains("Agents (1)"), "{page}");
+    to(&mut d, "books");
+    keys(&mut d, "r");
+    d.sees("claude");
+    d.key(KeyCode::Esc, NONE);
+    to(&mut d, "physics");
+    keys(&mut d, "r");
+    d.sees("no agent of gossip runs in it");
+    // Found by name too.
+    d.key(KeyCode::Char('k'), CTRL);
+    d.typed("physics");
+    d.key(KeyCode::Enter, NONE);
+    d.sees("Loading");
+    d.key(KeyCode::Esc, NONE);
+    keys(&mut d, "/physics\n");
+    assert!(text(&mut d).contains("Sessions (1)"));
+}

@@ -13,6 +13,7 @@ use crate::{paths, rich, text, ui};
 mod files;
 mod groups;
 mod menu;
+mod sessions;
 mod status;
 mod talks;
 mod trust;
@@ -20,6 +21,7 @@ pub use files::{File, Form, Picture};
 pub use groups::{join, Group};
 #[cfg(test)]
 pub use menu::letters;
+pub use sessions::{Did, Session, VIEW};
 pub use status::{Only, Status};
 pub use talks::Pair;
 use groups::COLOURS;
@@ -77,6 +79,9 @@ pub enum Tag {
     Labels,
     Trust,
     Files,
+    /// Those of Claude Code, and what is in one.
+    Sessions,
+    Session(String),
     /// A small picture of the file with this key.
     Picture(String),
     /// What is inside the file with this key.
@@ -200,6 +205,8 @@ pub struct Talk {
     pub to_other: bool,
     /// Rows scrolled up from the newest.
     pub up: usize,
+    /// In a session: what went into the tools and came out is shown.
+    pub whole: bool,
     /// The first message that was new when the conversation was opened.
     pub fresh: Option<String>,
     unread_then: u64,
@@ -405,6 +412,9 @@ pub struct App {
     /// Who may give our agents work. `None` until it is known.
     pub trust: Option<Vec<Grant>>,
     pub groups: Vec<Group>,
+    /// By name; and whether gossipd has told us which there are.
+    pub sessions: Vec<Session>,
+    sessions_known: bool,
     /// Each with its colour, and what has which.
     pub labels: Vec<(String, usize)>,
     pub labelled: HashMap<String, Vec<String>>,
@@ -465,6 +475,8 @@ impl App {
             pairs: None,
             trust: None,
             groups: Vec::new(),
+            sessions: Vec::new(),
+            sessions_known: false,
             labels: Vec::new(),
             labelled: HashMap::new(),
             status: Status::default(),
@@ -530,7 +542,8 @@ impl App {
                 if matches!(self.over, Some(Over::Page { page: Page::Ticket, .. })) {
                     self.ask_slow(Tag::Ticket, "contact/makeTicket", json!({}));
                 }
-                if let Some(id) = self.current.clone() {
+                self.forget_sessions();
+                if let Some(id) = self.current.clone().filter(|id| !id.starts_with(VIEW)) {
                     self.load(&id);
                 }
             }
@@ -549,6 +562,7 @@ impl App {
         self.ask(Tag::Labels, "label/list", json!({}));
         self.ask(Tag::Trust, "trust/list", json!({}));
         self.ask(Tag::Recent, "msg/recent", json!({"limit": RECENT}));
+        self.ask(Tag::Sessions, "session/list", json!({}));
         self.ask_files();
     }
 
@@ -565,6 +579,7 @@ impl App {
                 self.ask(Tag::Quiet, "msg/markRead", json!({"peer-id": id}));
             }
         }
+        self.follow_sessions();
         if self.stale && !self.asked && self.linked {
             (self.stale, self.asked) = (false, true);
             self.ask(Tag::People, "contact/list", json!({}));
@@ -749,7 +764,7 @@ impl App {
         }
         if t.loaded {
             self.note_fresh(id);
-        } else if self.linked {
+        } else if self.linked && !id.starts_with(VIEW) {
             self.load(id);
         }
     }
@@ -869,7 +884,16 @@ impl App {
             return;
         }
         let page = ui::extent(self).1.saturating_sub(2).max(1) as isize;
+        let reading = self.reading().is_some();
         match k.code {
+            KeyCode::Tab | KeyCode::BackTab if reading => {
+                let t = self.current.as_ref().and_then(|id| self.talks.get_mut(id));
+                t.into_iter().for_each(|t| t.whole = !t.whole);
+            }
+            KeyCode::Home if reading => self.scroll(isize::MAX),
+            KeyCode::End if reading => self.scroll(isize::MIN + 1),
+            // ponytail: writing to a session is the next step.
+            KeyCode::Char(_) | KeyCode::Enter if reading => self.say("Write to it in the terminal it runs in"),
             KeyCode::F(n @ 2..=4) => self.answer_key(n),
             KeyCode::F(5) => self.ask_trust(),
             KeyCode::F(8) if self.deaf() => self.page(Page::Listen),
@@ -912,13 +936,16 @@ impl App {
 
     /// The newest code or address in the conversation; again, the one before.
     fn copy(&mut self) {
-        let Some(t) = self.current.as_ref().and_then(|id| self.talks.get_mut(id)) else { return };
-        let all = || t.msgs.iter().rev().filter(|m| m.kind == "chat").flat_map(|m| rich::copies(&m.body).into_iter().rev());
+        let (Some(id), session) = (&self.current, self.said_in_session()) else { return };
+        let Some(t) = self.talks.get(id) else { return };
+        let said = || t.msgs.iter().rev().filter(|m| m.kind == "chat").map(|m| &m.body[..]).chain(session.iter().copied());
+        let all = || said().flat_map(|body| rich::copies(body).into_iter().rev());
         let Some(what) = all().nth(t.copied).or_else(|| all().next()) else {
             return self.say("There is no code or link to copy here");
         };
         // Past the oldest it starts over.
-        t.copied = if all().nth(t.copied).is_some() { t.copied + 1 } else { 1 };
+        let copied = if all().nth(t.copied).is_some() { t.copied + 1 } else { 1 };
+        self.talks.entry(self.current.clone().unwrap_or_default()).or_default().copied = copied;
         self.say(format!("Copied: {}", text::clip(&text::line(&what), 60)));
         self.out.push(Effect::Copy(what));
     }
@@ -946,6 +973,9 @@ impl App {
                 (_, Some(_)) => self.start_form(vec![p.trim().to_string()], Vec::new()),
                 _ => self.say("Press r first to write to somebody"),
             };
+        }
+        if self.reading().is_some() {
+            return self.say("Write to it in the terminal it runs in");
         }
         // A ticket is for adding someone, and a dropped file is for sending;
         // Esc puts either into the message instead.
@@ -1240,8 +1270,9 @@ impl App {
             let name = format!("{} and {}", self.ours(&c.ours).map_or(&c.ours, |p| &p.name), self.called(&c.with, &c.with_name));
             menu::choice(' ', name, last(c.last.ts), Action::Open(c.id.clone()))
         });
+        let sessions = self.sessions.iter().map(|s| menu::choice(' ', s.name.clone(), &format!("session, {}", s.state), Action::Open(format!("{VIEW}{}", s.id))));
         let q = query.trim().to_lowercase();
-        let mut hits: Vec<(u8, Choice)> = people.chain(talks).chain(all).filter_map(|c| Some((fit(&c.name.to_lowercase(), &q).or_else(|| fit(&c.also.to_lowercase(), &q))?, c))).collect();
+        let mut hits: Vec<(u8, Choice)> = people.chain(sessions).chain(talks).chain(all).filter_map(|c| Some((fit(&c.name.to_lowercase(), &q).or_else(|| fit(&c.also.to_lowercase(), &q))?, c))).collect();
         hits.sort_by_key(|(rank, _)| *rank);
         hits.into_iter().map(|(_, c)| c).collect()
     }
@@ -1458,7 +1489,10 @@ impl App {
                     _ if !self.linked && !matches!(tag, Tag::Say(_) | Tag::Done(_) | Tag::Added | Tag::Removed(_) | Tag::Ticket) => return,
                     // An older daemon doesn't keep read marks.
                     Tag::Pairs if e.starts_with("unknown method") => return self.set_pairs(&json!([])),
-                    Tag::Quiet | Tag::Recent | Tag::Older | Tag::Files | Tag::Groups | Tag::Labels | Tag::Trust | Tag::About(_) if e.starts_with("unknown method") => return,
+                    Tag::Sessions => return self.set_sessions(&json!([])),
+                    // It ended just now; we are told so.
+                    Tag::Session(_) if e.contains("gone") => return,
+                    Tag::Quiet | Tag::Session(_) | Tag::Recent | Tag::Older | Tag::Files | Tag::Groups | Tag::Labels | Tag::Trust | Tag::About(_) if e.starts_with("unknown method") => return,
                     _ => {}
                 }
                 return self.warn(e);
@@ -1493,6 +1527,8 @@ impl App {
             }
             Tag::Groups => self.set_groups(&v),
             Tag::Labels => self.set_labels(&v),
+            Tag::Sessions => self.set_sessions(&v),
+            Tag::Session(id) => self.set_seen(&id, &v, true),
             Tag::Trust => self.set_trust(&v),
             Tag::Files => self.set_files(&v),
             Tag::Inside(key) => drop(self.inside.insert(key, v)),
@@ -1621,7 +1657,7 @@ impl App {
         });
         // Removed by another client: whatever is being typed was for them, so
         // nobody else is opened in their place.
-        if let Some(gone) = self.current.take_if(|c| !c.contains('|') && !people.iter().any(|p| p.id == *c)) {
+        if let Some(gone) = self.current.take_if(|c| !c.contains('|') && !c.starts_with(VIEW) && !people.iter().any(|p| p.id == *c)) {
             if let Some(p) = old.get(&gone) {
                 self.warn(format!("{} is no longer among your contacts", p.name));
             }
@@ -1703,6 +1739,7 @@ impl App {
 
     fn note(&mut self, method: &str, p: &Value) {
         self.hear_of_files(method, p);
+        self.hear_of_sessions(method, p);
         match method {
             "msg/received" | "msg/sent" => self.arrived(p),
             "msg/delivered" => {

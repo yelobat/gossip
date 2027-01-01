@@ -31,6 +31,8 @@ pub struct Shared {
     pub keys: std::sync::Arc<crate::keys::Keys>,
     /// Sessions of our agents, by client id.
     pub agents: Mutex<HashMap<u64, crate::agents::Live>>,
+    /// The Claude Code sessions on this computer.
+    pub sessions: Mutex<crate::sessions::Sessions>,
     /// What our contacts were last told about our agents.
     pub told: Mutex<Vec<crate::agents::Theirs>>,
     /// Contacts whose gossip understands messages that name an agent.

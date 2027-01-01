@@ -51,7 +51,7 @@ impl Client {
     }
 
     /// The same, as `agent` of the person whose profile it is, if given.
-    fn connect_as(control_file: &str, agent: Option<&str>) -> std::io::Result<(Self, Receiver<Notification>)> {
+    pub fn connect_as(control_file: &str, agent: Option<&str>) -> std::io::Result<(Self, Receiver<Notification>)> {
         let (port, token) = read_control(control_file)?;
         let mut stream = TcpStream::connect(("127.0.0.1", port))?;
         stream.set_nodelay(true).ok();

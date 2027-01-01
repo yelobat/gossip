@@ -1,10 +1,16 @@
 Account   luke, on this computer
 Network   2 online: 1 direct, 1 through a relay
 
-▾ Needs you (3)
+▾ Needs you (4)
+  site            asks            Bash: Remove the old build              14:06
   mira            offers a file   totals.csv, 5.1 kB, for claude          14:03
   docs            1 new           Is the rounding final? 1. It is 2. No…  14:07
   mira            2 new           Five from the lake.                     12:20
+
+▾ Sessions (3)
+  books           /srv/books           idle     All 24 of them are writ…  13:56
+  physics         /srv/physics         working  Bash: Run the tests       14:07
+  site            /srv/docs            asks     Bash: Remove the old bu…  14:06
 
 ▾ invoices (3)  its agents talk only to each other and to you
   claude          agent   listening            to sam/rev: It added the…  14:06

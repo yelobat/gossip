@@ -10,6 +10,8 @@ pub enum Command {
     Serve,
     /// Print a line whenever that server has something to read.
     Listen,
+    /// Tell gossip what goes on in a session of Claude Code.
+    Session,
     PrintTicket,
     /// Grant or extend trust for a contact (name or id), for `secs`.
     Trust { contact: String, secs: f64 },
@@ -66,6 +68,7 @@ commands:
   --print-ticket                      print your ticket
   listen                              wake a session when it has messages (our
                                       Claude Code plugin runs this)
+  session                             show a session in gossip (it runs this too)
 options:
   --name <name>        which agent (default: named after the folder it works in)
   --about <text>       what it is for; you and your contacts see this
@@ -126,6 +129,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         ([], None, false) if print_ticket => Command::PrintTicket,
         ([], None, false) => Command::Serve,
         ([l], None, false) if l == "listen" => Command::Listen,
+        ([s], None, false) if s == "session" => Command::Session,
         ([t], None, true) if t == "trust" => Command::TrustList,
         ([t, c], Some(secs), false) if t == "trust" => Command::Trust { contact: c.clone(), secs },
         ([t, _], None, false) if t == "trust" => {

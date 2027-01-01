@@ -92,6 +92,16 @@ fn parent() -> Option<String> {
     None
 }
 
+/// The Claude Code that started us, by its process, if one did. The helper of
+/// the same session says the same (`session`), so gossip knows that they belong
+/// together.
+// ponytail: not on Windows, which doesn't say who started whom; there an agent
+// has a line of its own beside that of its session.
+pub fn claude() -> Option<u64> {
+    std::env::var_os("CLAUDE_CODE_SESSION_ID")?;
+    parent()?.parse().ok()
+}
+
 /// The server's side. Dropped, it can't be found any more.
 pub struct Post {
     files: Vec<PathBuf>,

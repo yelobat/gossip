@@ -14,6 +14,7 @@ use crate::labels;
 use crate::keys::Keys;
 use crate::net;
 use crate::peer::ensure_peer;
+use crate::sessions;
 use crate::state::{msg_id, now_ts, PeerCmd, Shared};
 use crate::store::{Contact, Store, View};
 use crate::Notifier;
@@ -155,7 +156,11 @@ impl Daemon {
         let method = request["method"].as_str().unwrap_or("").to_string();
         let id = request["id"].clone();
         let params = request["params"].clone();
-        if !origin.agent().is_empty() && !agents::may(&method) {
+        let may = match sessions::id_of(origin.agent()) {
+            Some(_) => sessions::may,
+            None => agents::may,
+        };
+        if !origin.agent().is_empty() && !may(&method) {
             if !id.is_null() {
                 origin.respond_error(&id, -32001, format!("{method} is up to the person whose account this is"));
             }
@@ -201,6 +206,13 @@ impl Daemon {
                 let was = agents::update(&self.session()?.shared, origin.id(), &params);
                 Ok(json!({"ok": true, "was": was}))
             }
+            "session/update" => {
+                let id = sessions::id_of(origin.agent()).ok_or((-32602, "only a session has this to say".to_string()))?;
+                sessions::update(&self.session()?.shared, origin.id(), id, &params);
+                Ok(json!({"ok": true}))
+            }
+            "session/list" => Ok(sessions::list(&self.session()?.shared)),
+            "session/watch" => sessions::watch(&self.session()?.shared, origin.id(), &params).map_err(|e| (-32602, e)),
             "identity/setName" => {
                 if let Some(name) = params["name"].as_str() {
                     self.display_name = name.to_string();
@@ -311,6 +323,7 @@ impl Daemon {
                 if let Some(s) = &self.session {
                     crate::docs::client_gone(&s.shared, origin.id());
                     agents::left(&s.shared, origin.id());
+                    sessions::left(&s.shared, origin.id());
                 }
                 Ok(json!({"ok": true}))
             }
@@ -506,6 +519,7 @@ impl Daemon {
             my_id: node_id(&keys.master.public()),
             keys: keys.clone(),
             agents: Mutex::new(Default::default()),
+            sessions: Mutex::new(Default::default()),
             told: Mutex::new(Default::default()),
             knows_agents: Mutex::new(Default::default()),
             peers: Mutex::new(Default::default()),

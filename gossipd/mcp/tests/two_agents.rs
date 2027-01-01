@@ -1656,3 +1656,66 @@ fn an_older_gossip_is_refused() {
         assert!(t0.elapsed() < Duration::from_secs(5), "at once, not after waiting for it");
     }
 }
+
+/// What our plugin starts beside a session: it waits for a gossip to run, and
+/// tells a new one everything again.
+#[test]
+fn a_session_is_seen_whenever_gossip_runs() {
+    let base = base_dir("session");
+    let (dir, run, port) = (base.join("a"), base.join("run"), fresh_port());
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+        .args(["session", "--data-dir"])
+        .arg(&dir)
+        .envs([("CLAUDE_CODE_SESSION_ID", "s-1"), ("CLAUDE_PROJECT_DIR", "/x/Bridge")])
+        .env("CLAUDE_PID", std::process::id().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = helper.stdin.take().unwrap();
+    let mut say = |event: Value| writeln!(stdin, "{event}").unwrap();
+    say(json!({"is": "session", "name": "engine"}));
+    say(json!({"is": "prompt", "text": "Run the tests", "from": "composer"}));
+    say(json!({"is": "state", "status": "busy"}));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!dir.join("gossip.port").exists(), "it started gossip");
+    let list = |person: &gossip_client::Client, wanted: &dyn Fn(&Value) -> bool| {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let list = person.request("session/list", json!({})).unwrap();
+            if wanted(&list) {
+                return list;
+            }
+            assert!(Instant::now() < end, "never as wanted: {list}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    for rows in [1, 2] {
+        let agent = Agent::in_session("claude", &dir, port, "s-1", &run);
+        let (person, notes) = person(&dir);
+        let seen = list(&person, &|l| l[0]["state"] == "working" && (cfg!(windows) || l[0]["agent"].is_string()))[0].clone();
+        assert_eq!((&seen["name"], &seen["folder"]), (&json!("engine"), &json!("/x/Bridge")));
+        if cfg!(unix) {
+            assert!(seen["agent"].as_str().unwrap().ends_with("/claude"), "{seen}");
+        }
+        let all = person.request("session/watch", json!({"id": seen["id"]})).unwrap();
+        assert_eq!((all["rows"].as_array().unwrap().len(), &all["rows"][0]["text"]), (rows, &json!("Run the tests")));
+        say(json!({"is": "text", "text": "All "}));
+        say(json!({"is": "text", "text": "pass"}));
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut heard = String::new();
+        while heard != "All pass" {
+            let note = notes.recv_timeout(end.saturating_duration_since(Instant::now())).expect("it says nothing");
+            heard += note.params["write"].as_str().filter(|_| note.method == "session/rows").unwrap_or("");
+        }
+        say(json!({"is": "row", "uuid": "u", "door": "response", "content": [{"type": "text", "text": "All pass."}]}));
+        if rows == 2 {
+            drop(stdin);
+            list(&person, &|l| l == &json!([]));
+            assert!(helper.wait().unwrap().success());
+            break;
+        }
+        person.request("shutdown", json!({})).unwrap();
+        drop(agent);
+    }
+}

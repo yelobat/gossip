@@ -224,7 +224,11 @@ async fn serve_conn(
     let (mut read, mut write) = stream.into_split();
     let mut decoder = FrameDecoder::new();
     let Some(agent) = authenticate(&mut read, &mut decoder, &token).await else { return };
-    idle.joined();
+    // Somebody's session only tells us things; it is no reason to go on.
+    let counts = crate::sessions::id_of(&agent).is_none();
+    if counts {
+        idle.joined();
+    }
 
     let (handle, mut rx) = make_handle(&notifier, &agent);
     tokio::spawn(async move {
@@ -258,7 +262,9 @@ async fn serve_conn(
     }
     let gone = serde_json::json!({"jsonrpc": "2.0", "method": "client/gone"});
     requests.send((gone, handle)).await.ok();
-    idle.left();
+    if counts {
+        idle.left();
+    }
 }
 
 /// The agent a client logs in as ("" for the person), if it may come in.
@@ -286,7 +292,7 @@ fn login(body: &[u8], token: &str) -> Option<String> {
     match &frame["agent"] {
         Value::Null => Some(String::new()),
         // Never the person by mistake: a name we can't use is refused.
-        name => name.as_str().filter(|n| agent_name_ok(n)).map(str::to_string),
+        name => name.as_str().filter(|n| agent_name_ok(n) || crate::sessions::id_of(n).is_some()).map(str::to_string),
     }
 }
 

@@ -7,9 +7,9 @@ use ratatui::style::Style;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{account, join, words, App, Choice, Form, Over, Page, Person, Talk, What, COMMANDS};
+use crate::app::{account, join, words, App, Choice, Did, Form, Over, Page, Person, Session, Talk, What, COMMANDS};
 use crate::edit::Edit;
-use crate::page::{fate, state, Ink, Line, On};
+use crate::page::{fate, state, Ink, Line, On, FEW};
 use crate::theme::Theme;
 use crate::{paths, plain, rich, text};
 
@@ -156,7 +156,7 @@ fn compose_width(width: u16) -> usize {
 
 /// Rows of the whole conversation in view, and rows there is room for.
 pub fn extent(app: &App) -> (usize, usize) {
-    let talk = places(app, app.size.1 - (app.size.1 >= 8) as u16, true).talk;
+    let talk = places(app, app.size.1 - (app.size.1 >= 8) as u16, app.reading().is_none()).talk;
     (conversation(app, Theme::Mono, talk.width, usize::MAX).len(), talk.height as usize)
 }
 
@@ -164,6 +164,9 @@ pub fn extent(app: &App) -> (usize, usize) {
 
 /// The conversation's newest rows, at least `need` of them if there are.
 fn conversation(app: &App, theme: Theme, width: u16, need: usize) -> Vec<Row> {
+    if let Some(s) = app.reading() {
+        return session(app, s, theme, width, need);
+    }
     let Some(talk) = app.talk() else { return Vec::new() };
     // Between which two.
     let who = match app.overheard() {
@@ -196,6 +199,93 @@ fn conversation(app: &App, theme: Theme, width: u16, need: usize) -> Vec<Row> {
     }
     rows.reverse();
     rows
+}
+
+/// The same of what was said and done in a session.
+fn session(app: &App, s: &Session, theme: Theme, width: u16, need: usize) -> Vec<Row> {
+    let Some(seen) = &s.seen else { return vec![row([("Loading…", theme.dim())])] };
+    let whole = app.talk().is_some_and(|t| t.whole);
+    let wide = width as usize;
+    // From the newest back.
+    let mut rows: Vec<Row> = Vec::new();
+    if let Some(ask) = &s.ask {
+        let mut all = vec![blank()];
+        all.extend(para(&format!("{} asks: {}", s.name, ask.line), width, theme.accent()));
+        all.extend(quote(&ask.input, width, theme.text()));
+        all.extend(para("Answer it in the terminal it runs in.", width, theme.dim()));
+        rows.extend(all.into_iter().rev());
+    }
+    let by = |r: &Did| if r.who == "tool" { "claude".to_string() } else { r.who.clone() };
+    let head = |who: &str, ts: f64| {
+        let name = if who == "you" { "you" } else { &s.name };
+        let time = if ts > 0.0 { plain::hhmm(ts) } else { String::new() };
+        [blank(), row([(name, theme.strong()), ("  ", theme.text()), (&time, theme.dim())])]
+    };
+    let rich = |text: &str| rich::rows(text, wide, theme.text(), theme).into_iter().map(|parts| Row { parts });
+    if !seen.writing.is_empty() {
+        rows.extend(rich(&seen.writing).rev());
+        if seen.rows.last().is_none_or(|r| by(r) != "claude") {
+            rows.extend(head("claude", app.clock).into_iter().rev());
+        }
+    }
+    let mut end = seen.rows.len();
+    while end > 0 && rows.len() < need {
+        // What it did in between is one line.
+        let tools = seen.rows[..end].iter().rev().take_while(|r| r.who == "tool").count();
+        let from = end - tools.max(1);
+        let block = &seen.rows[from..end];
+        let first = &block[0];
+        let mut all = Vec::new();
+        if first.who != "note" && from.checked_sub(1).is_none_or(|i| by(&seen.rows[i]) != by(first)) {
+            all.extend(head(&first.who, first.ts));
+        }
+        match &first.who[..] {
+            "tool" => all.extend(did(block, whole, theme, width)),
+            "note" => {
+                let said = format!("{}  {}", plain::hhmm(first.ts), text::line(&first.text));
+                all.extend([blank(), rule(&text::clip(&said, wide.saturating_sub(6)), width, theme.line(), theme.dim())]);
+            }
+            "you" => all.extend(para(&first.text, width, theme.text())),
+            _ => all.extend(rich(&first.text)),
+        }
+        rows.extend(all.into_iter().rev());
+        end = from;
+    }
+    rows.reverse();
+    if rows.is_empty() {
+        rows.push(row([("Nothing was said here yet.", theme.dim())]));
+    }
+    rows
+}
+
+/// Tools that were used one after the other.
+fn did(block: &[Did], whole: bool, theme: Theme, width: u16) -> Vec<Row> {
+    let wide = (width as usize).saturating_sub(2);
+    let failed = block.iter().filter(|r| r.failed).count();
+    let say = match (block.len(), failed) {
+        (1, 0) => block[0].line(),
+        (1, _) => format!("{}, failed", block[0].line()),
+        (n, 0) => format!("{n} tool calls"),
+        (n, f) => format!("{n} tool calls, {f} failed"),
+    };
+    let mut rows = vec![row([(if whole { "▾ " } else { "▸ " }, theme.dim()), (&text::clip(&say, wide), theme.dim())])];
+    for r in block.iter().filter(|_| whole) {
+        if block.len() > 1 {
+            rows.push(row([("  ", theme.text()), (&text::clip(&r.line(), wide), if r.failed { theme.warn() } else { theme.text() })]));
+        }
+        rows.extend(quote(&r.input, width, theme.text()));
+        rows.extend(quote(&r.result, width, theme.dim()));
+    }
+    rows
+}
+
+/// The beginning of what went into a tool or came out of it.
+fn quote(s: &str, width: u16, style: Style) -> Vec<Row> {
+    let lines = text::wrap(s, (width as usize).saturating_sub(4).max(1));
+    let left = lines.len().saturating_sub(FEW);
+    let more = (left > 0).then(|| format!("and {left} more lines"));
+    let lines = lines.into_iter().filter(|_| !s.is_empty()).take(FEW).map(|l| l.replace('\t', "    "));
+    lines.chain(more).map(|l| row([("    ", style), (&l, style)])).collect()
 }
 
 fn message(app: &App, theme: Theme, talk: &Talk, i: usize, width: u16, newest_mine: bool) -> Vec<Row> {
@@ -273,7 +363,7 @@ pub fn draw(app: &mut App, theme: Theme, buf: &mut Buffer) -> Option<(u16, u16)>
     let bottom = room - foot;
     let cursor = match app.current {
         None => status(app, &mut pen, bottom),
-        Some(_) => page(app, &mut pen, bottom, over.is_none()),
+        Some(_) => page(app, &mut pen, bottom, over.is_none() && app.reading().is_none()),
     };
     if words.is_empty() && foot > 0 {
         hints(app, &mut pen, bottom);
@@ -397,6 +487,14 @@ fn heading(app: &App, pen: &mut Pen, rows: u16) {
     if rows == 0 {
         return;
     }
+    if let Some(s) = app.reading() {
+        let x = pen.put(0, 0, &s.name, t.head(), w) + 2;
+        pen.put(x, 0, &s.state, if s.ask.is_some() { t.accent() } else { t.dim() }, w.saturating_sub(x));
+        if rows > 1 {
+            pen.put(0, 1, &text::tilde(&s.folder), t.dim(), w);
+        }
+        return;
+    }
     let (names, how, more) = match (app.person(), app.overheard()) {
         (Some(p), _) => {
             let name = if p.name == p.real { p.name.clone() } else { format!("{} ({})", p.name, p.real) };
@@ -425,7 +523,9 @@ fn heading(app: &App, pen: &mut Pen, rows: u16) {
 }
 
 fn talk_keys(app: &App) -> &'static [(&'static str, &'static str)] {
-    if !app.slashes().is_empty() {
+    if app.reading().is_some() {
+        &[("Esc", "back"), ("Tab", "what it did"), ("↑ ↓", "scroll"), ("Ctrl+Y", "copy the code"), ("Ctrl+K", "find"), ("F1", "all keys")]
+    } else if !app.slashes().is_empty() {
         &[("↑ ↓", "choose"), ("Tab", "fill in"), ("Enter", "run")]
     } else if app.offer().is_some() {
         &[("F2", "save"), ("F3", "save elsewhere"), ("F4", "decline"), ("Esc", "back"), ("F1", "all keys")]

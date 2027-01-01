@@ -19,7 +19,8 @@
 ;; `M-x gossip' shows everything on one page: what needs you, people, agents,
 ;; files and messages.  This file talks to the daemon, gossipd, and holds the
 ;; commands; gossip-status.el has the page, gossip-ui.el the conversations,
-;; gossip-talks.el who talks with whom, and gossip-doc.el edits buffers
+;; gossip-talks.el who talks with whom, gossip-sessions.el the sessions of
+;; Claude Code, and gossip-doc.el edits buffers
 ;; together.
 ;;
 ;;; Code:
@@ -819,5 +820,6 @@ agent of yours that isn't running can be forgotten too, until it runs again."
 ;; After `provide', as it needs this file in turn.
 (require 'gossip-ui)
 (require 'gossip-talks)
+(require 'gossip-sessions)
 (require 'gossip-status)
 ;;; gossip.el ends here

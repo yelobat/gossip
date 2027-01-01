@@ -42,5 +42,10 @@
     {"id": "m6", "key": "gsp1-sam/rev>gsp1-me/claude:6", "from": "gsp1-sam/rev", "from-name": "sam/rev", "to": "gsp1-me/claude", "to-name": "claude", "kind": "chat", "body": "The total is still five cents off.", "ts": "@14:01", "delivered": true},
     {"id": "m9", "key": "gsp1-me/claude>gsp1-sam/rev:9", "from": "gsp1-me/claude", "from-name": "claude", "to": "gsp1-sam/rev", "to-name": "sam/rev", "kind": "chat", "body": "It added the footer twice. Now it agrees.", "ts": "@14:06", "delivered": true},
     {"id": "m3", "key": "gsp1-me/docs>gsp1-me:3", "from": "gsp1-me/docs", "from-name": "docs", "to": "gsp1-me", "to-name": "luke", "kind": "chat", "body": "Is the rounding **final**?\n1. It is\n2. Not yet", "ts": "@14:07", "delivered": true}
-  ]
+  ],
+ "session/list": [
+  {"id": "s-1", "name": "physics", "folder": "/srv/physics", "state": "working", "last": "Bash: Run the tests", "ts": "@14:07"},
+  {"id": "s-2", "name": "site", "folder": "/srv/docs", "state": "asks", "last": "Bash: Remove the old build", "ts": "@14:06", "agent": "gsp1-me/docs", "ask": {"tool": "Bash", "text": "Remove the old build", "input": "rm -r dist\nrm -r cache"}},
+  {"id": "s-3", "name": "books", "folder": "/srv/books", "state": "idle", "last": "All 24 of them are written.", "ts": "@13:56", "agent": "gsp1-me/claude"}
+ ]
 }

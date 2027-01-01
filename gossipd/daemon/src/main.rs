@@ -10,6 +10,7 @@ mod pack;
 mod peer;
 mod preview;
 mod rpc;
+mod sessions;
 mod state;
 mod store;
 mod sync;

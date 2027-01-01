@@ -4,7 +4,7 @@
 
 use gossip_client::serde_json::Value;
 
-use crate::app::{account, words, App, File, Msg, Only, Person, MOST};
+use crate::app::{account, words, App, Did, File, Msg, Only, Person, Session, MOST};
 use crate::text;
 use crate::ui::when;
 
@@ -35,6 +35,8 @@ pub enum On {
     Nothing,
     Section(String),
     Person(String),
+    /// One of Claude Code.
+    Session(String),
     /// By the key of its message, like a message.
     File(String),
     Message(String),
@@ -117,13 +119,16 @@ pub fn lines(app: &App, width: u16) -> Vec<Line> {
     let mut p = Page { app, width, out: Vec::new(), section: String::new() };
     p.top();
     p.needs();
+    p.sessions();
     for g in &app.groups {
         let also = if g.only { "its agents talk only to each other and to you" } else { "" };
         p.people(&format!("g:{}", g.name), &g.name, also, g.members.iter().filter_map(|m| app.named(m)).collect());
     }
     let alone = |agent: bool| app.people.iter().flatten().filter(move |p| p.agent.is_some() == agent && app.group_of(&p.id).is_none());
     p.people("s:people", "People", "", alone(false).collect());
-    p.people("s:agents", "Agents", "", alone(true).collect());
+    // Those that run in a session are on its line.
+    let in_session = |p: &&Person| app.sessions.iter().any(|s| s.agent.as_ref() == Some(&p.id));
+    p.people("s:agents", "Agents", "", alone(true).filter(|p| !in_session(p)).collect());
     p.files("s:transfers", "Transfers", app.files.iter().filter(|f| f.under_way()).collect());
     p.files("s:files", "Files", app.files.iter().filter(|f| !f.under_way() && f.state != "asked").collect());
     p.messages();
@@ -206,10 +211,21 @@ impl<'a> Page<'a> {
         let app = self.app;
         let offers: Vec<&File> = app.offers().filter(|f| app.keeps_file(f)).collect();
         let new: Vec<&Person> = app.people.iter().flatten().filter(|p| p.unread > 0 && app.keeps(&p.id)).collect();
-        if !self.head("s:needs", "Needs you", &(offers.len() + new.len()).to_string(), "") {
+        let asking: Vec<&Session> = app.sessions.iter().filter(|s| s.ask.is_some() && app.keeps_session(s)).collect();
+        if !self.head("s:needs", "Needs you", &(asking.len() + offers.len() + new.len()).to_string(), "") {
             return;
         }
         let name = self.name();
+        for s in asking {
+            let id = format!("a:{}", s.id);
+            let open = app.status.open(&id);
+            let row = self.row(2).last(&when(s.ts, app.clock), Ink::Dim).col(name, &s.name, Ink::Text);
+            let row = row.col(16, "asks", Ink::Needs).run(s.ask.as_ref().map_or("", |a| &a.line), Ink::Text);
+            self.put(&id, On::Session(s.id.clone()), Some(open), row);
+            if open {
+                self.asks(s);
+            }
+        }
         for f in offers {
             let whom = if f.to == app.me { String::new() } else { format!(", for {}", app.called(&f.to, &f.to)) };
             let row = self.row(2).last(&when(f.ts, app.clock), Ink::Dim).col(name, app.called(&f.from, &f.from_name), Ink::Text);
@@ -227,6 +243,78 @@ impl<'a> Page<'a> {
                 self.said(&p.id);
             }
         }
+    }
+
+    // ---- sessions of Claude Code
+
+    fn sessions(&mut self) {
+        let app = self.app;
+        let list: Vec<&Session> = app.sessions.iter().filter(|s| app.keeps_session(s)).collect();
+        if list.is_empty() || !self.head("s:sessions", "Sessions", &list.len().to_string(), "") {
+            return;
+        }
+        for s in list {
+            let id = format!("c:{}", s.id);
+            let open = app.status.open(&id);
+            let ink = if s.state == "idle" { Ink::Dim } else { Ink::Text };
+            let mut row = self.row(2).last(&when(s.ts, app.clock), Ink::Dim).col(self.name(), &s.name, Ink::Text);
+            if self.width >= 80 {
+                row = row.col(if self.width >= 100 { 29 } else { 21 }, &text::tilde(&s.folder), Ink::Dim);
+            }
+            let row = row.col(9, &s.state, if s.ask.is_some() { Ink::Needs } else { ink }).run(&s.last, Ink::Dim);
+            self.put(&id, On::Session(s.id.clone()), Some(open), row);
+            if open {
+                self.session(s);
+            }
+        }
+    }
+
+    fn session(&mut self, s: &'a Session) {
+        let app = self.app;
+        self.fact("Folder", &text::tilde(&s.folder), Ink::Text);
+        if let Some(p) = s.agent.as_ref().and_then(|a| app.named(a)) {
+            let missed = p.agent.as_ref().and_then(|a| a.missed()).map_or(String::new(), |n| format!(", {n} messages it hasn't read"));
+            self.fact("Agent", &format!("{}, {}{missed}", p.name, state(app, p).0), Ink::Text);
+            self.labels(&p.id);
+        }
+        self.asks(s);
+        let Some(seen) = &s.seen else { return };
+        let writing = (!seen.writing.is_empty()).then(|| ("claude", "", text::line(&seen.writing), false, 0.0));
+        let said = |r: &'a Did| (&r.who[..], &r.tool[..], text::line(&r.text), r.failed, r.ts);
+        let last: Vec<_> = writing.into_iter().chain(seen.rows.iter().rev().map(said)).take(SAID).collect();
+        if !last.is_empty() {
+            let row = self.row(0);
+            self.more(row);
+        }
+        for (who, tool, say, failed, ts) in last.into_iter().rev() {
+            let who = match who {
+                "claude" => &s.name,
+                "tool" => tool,
+                "note" => "",
+                who => who,
+            };
+            let time = if ts > 0.0 { day_or_time(ts, app.clock) } else { String::new() };
+            let row = self.row(4).last(if failed { "failed" } else { "" }, Ink::Warn).col(8, &time, Ink::Dim);
+            let row = row.col(if self.width >= 100 { 18 } else { 14 }, who, if tool.is_empty() { Ink::Text } else { Ink::Dim });
+            let row = row.run(&say, if tool.is_empty() { Ink::Text } else { Ink::Dim });
+            self.more(row);
+        }
+        let row = self.row(4).run("Enter shows the session", Ink::Dim);
+        self.more(row);
+    }
+
+    /// What it wants to do and waits with.
+    fn asks(&mut self, s: &Session) {
+        let Some(ask) = &s.ask else { return };
+        self.fact("Asks", &ask.line, Ink::Needs);
+        let lines = text::wrap(&ask.input, self.width.saturating_sub(15) as usize);
+        for l in lines.iter().take(FEW) {
+            self.fact("", &l.replace('\t', "    "), Ink::Text);
+        }
+        if lines.len() > FEW {
+            self.fact("", &format!("and {} more lines", lines.len() - FEW), Ink::Dim);
+        }
+        self.fact("", "Answer it in the terminal", Ink::Dim);
     }
 
     /// The width of names.

@@ -51,7 +51,7 @@
   (declare (indent 0))
   `(let ((ut-asked nil) (ut-live t) (gossip--connection 'fake) (gossip--node-id "me")
          (gossip-ui--offers nil) (gossip-ui--people nil) (gossip-ui--listed nil) (gossip-ui--menu nil)
-         (gossip-talks--all nil) (gossip-talks--trust nil) (gossip-doc--docs nil)
+         (gossip-talks--all nil) (gossip-talks--trust nil) (gossip-doc--docs nil) (gossip-sessions--all nil)
          (gossip--chat-buffers (make-hash-table :test #'equal)))
      (cl-letf (((symbol-function 'jsonrpc-async-request) #'ut-async)
                ((symbol-function 'jsonrpc-request) (lambda (_c method &rest _) (error "Blocking request: %s" method)))

@@ -1,0 +1,63 @@
+{
+ "id": "s-1",
+ "rows": [
+  {
+   "key": "1",
+   "who": "you",
+   "text": "Hi",
+   "ts": 0
+  },
+  {
+   "key": "2",
+   "who": "claude",
+   "text": "Hello. What shall we do?",
+   "ts": 0
+  },
+  {
+   "key": "3",
+   "who": "you",
+   "text": "Run the tests, then tidy up",
+   "ts": "@14:05"
+  },
+  {
+   "key": "4",
+   "who": "claude",
+   "text": "I'll run **all** of them.",
+   "ts": "@14:05"
+  },
+  {
+   "key": "5",
+   "who": "tool",
+   "tool": "Read",
+   "text": "/srv/physics/Cargo.toml",
+   "input": "file_path: /srv/physics/Cargo.toml",
+   "result": "[package]",
+   "ts": "@14:06"
+  },
+  {
+   "key": "6",
+   "who": "tool",
+   "tool": "Bash",
+   "text": "Build it",
+   "input": "cargo build",
+   "result": "error: no such file\nexit code 101",
+   "failed": true,
+   "ts": "@14:06"
+  },
+  {
+   "key": "7",
+   "who": "note",
+   "text": "the conversation was made shorter",
+   "ts": "@14:06"
+  },
+  {
+   "key": "8",
+   "who": "tool",
+   "tool": "Bash",
+   "text": "Run the tests",
+   "input": "cargo test --all",
+   "ts": "@14:07"
+  }
+ ],
+ "writing": "Two of them"
+}

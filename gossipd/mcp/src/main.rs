@@ -7,6 +7,8 @@ mod inbox;
 mod listen;
 mod mcp;
 mod outbox;
+mod rows;
+mod session;
 mod tools;
 
 use std::collections::HashSet;
@@ -52,6 +54,9 @@ fn start(cfg: &Config) -> Result<(Client, Receiver<Notification>, String), Strin
         .map_err(|e| format!("cannot reach or start daemon {:?}: {e}", cfg.daemon_cmd[0]))?;
     let folder = std::env::current_dir().unwrap_or_default();
     let mut params = json!({"data-dir": cfg.data_dir, "folder": folder.to_string_lossy(), "unlisted": unlisted});
+    if let Some(claude) = listen::claude() {
+        params["claude"] = json!(claude);
+    }
     if !cfg.about.is_empty() {
         params["about"] = json!(cfg.about);
     }
@@ -457,6 +462,9 @@ fn main() {
     let cfg = config::parse(&args, &|k| std::env::var(k).ok()).unwrap_or_else(|e| fatal(&e));
     if cfg.command == Command::Listen {
         return listen::follow();
+    }
+    if cfg.command == Command::Session {
+        return session::run(&cfg);
     }
     if std::env::var_os("GOSSIPD_IDLE_EXIT_MS").is_none() {
         // Still single-threaded here; inherited by the daemon we may spawn.

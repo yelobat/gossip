@@ -6,6 +6,8 @@ mod plain;
 mod rich;
 mod run;
 #[cfg(test)]
+mod session_tests;
+#[cfg(test)]
 mod status_tests;
 #[cfg(test)]
 mod tests;

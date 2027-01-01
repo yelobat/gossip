@@ -6,8 +6,8 @@
 ;;
 ;;; Commentary:
 ;;
-;; `M-x gossip' shows one page: what needs you, groups, people, agents,
-;; files and messages, a line for each.  Sections and lines open and close,
+;; `M-x gossip' shows one page: what needs you, sessions of Claude Code,
+;; groups, people, agents, files and messages, a line for each.  Sections and lines open and close,
 ;; and keys act on the line with the cursor, or on those that are marked.
 ;; `gossipd/tui/src/page.rs' draws the same page in the terminal: the files
 ;; in `tests/status' keep the two alike.
@@ -17,6 +17,7 @@
 (require 'hl-line)
 (require 'gossip-ui)
 (require 'gossip-talks)
+(require 'gossip-sessions)
 
 (defconst gossip-status--name "*gossip*")
 (defconst gossip-status--few 10 "So many files or messages are shown at first.")
@@ -46,6 +47,7 @@ They call `gossip-status--head' and `gossip-status--put'.")
 
 (defun gossip-status--forget ()
   "Forget what a daemon said."
+  (gossip-sessions--forget)
   (setq gossip-status--me "" gossip-status--groups nil gossip-status--labels nil gossip-status--labelled nil
         gossip-status--files nil gossip-status--files-all t gossip-status--files-limit gossip-status--many
         gossip-status--files-asked nil gossip-status--recent nil gossip-status--recent-all t
@@ -58,6 +60,7 @@ They call `gossip-status--head' and `gossip-status--put'.")
                                       (gossip-status--draw)))
   (gossip-ui--fetch)
   (gossip-talks--fetch-trust)
+  (gossip-sessions--fetch)
   (gossip-status--ask-groups)
   (gossip-ui--ask 'label/list nil #'gossip-status--set-labels #'ignore)
   (gossip-status--ask-files)
@@ -293,6 +296,15 @@ KIND is `label', `group', `person' or `words'.")
     (`(label . ,(and label (guard (assoc label (gossip-status--on (plist-get f :key)))))) t)
     (_ (or (gossip-status--keeps (gossip-ui--from f)) (gossip-status--keeps (gossip-ui--to f))))))
 
+(defun gossip-status--keeps-session (s)
+  "Whether the session S is shown.  One that is over is not."
+  (and (not (gossip-sessions--ended-p s))
+       (or (null gossip-status--only)
+           (when-let* ((agent (plist-get s :agent))) (gossip-status--keeps agent))
+           (and (eq (car gossip-status--only) 'words)
+                (seq-some (lambda (key) (string-search (downcase (cdr gossip-status--only)) (downcase (gossip-ui--line (plist-get s key)))))
+                          '(:name :folder :last))))))
+
 (defun gossip-status--messages ()
   "The messages that are shown, the newest first."
   (if (eq (car gossip-status--only) 'words) gossip-status--found
@@ -323,7 +335,7 @@ KIND is `label', `group', `person' or `words'.")
 (cl-defstruct (gossip-status--line (:constructor gossip-status--line-make))
   id       ; the same for all lines of one thing, as long as it is about that
   section
-  on       ; what keys act on, or nil: (person . ID), (file . KEY), (message . KEY),
+  on       ; what keys act on, or nil: (person . ID), (session . ID), (file . KEY), (message . KEY),
                                         ; (section . ID), (more . SECTION), (visit FUNCTION ARGUMENT)
   open     ; `open' or `closed', if it can be
   cells)   ; (COLUMN TEXT FACE [DISPLAY]), from left to right
@@ -407,13 +419,19 @@ Return whether it is open."
   (let ((gossip-status--out nil) (gossip-status--section nil) (gossip-status--width (gossip-ui--width)) (loose nil))
     (gossip-status--top)
     (gossip-status--needs)
+    (gossip-status--sessions)
     (dolist (g gossip-status--groups)
       (gossip-status--people (concat "g:" (plist-get g :name)) (plist-get g :name)
                              (delq nil (mapcar #'gossip-ui--person (plist-get g :members)))
                              (and (plist-get g :only) "its agents talk only to each other and to you")))
     (setq loose (seq-remove (lambda (p) (gossip-status--group-of (plist-get p :id))) gossip-ui--people))
     (gossip-status--people "s:people" "People" (seq-filter #'gossip-ui--human-p loose))
-    (gossip-status--people "s:agents" "Agents" (seq-filter #'gossip-ui--agent-p loose))
+    ;; Those that run in a session are on its line.
+    (gossip-status--people "s:agents" "Agents"
+                           (seq-filter (lambda (p) (and (gossip-ui--agent-p p)
+                                                        (not (seq-find (lambda (s) (equal (plist-get s :agent) (plist-get p :id)))
+                                                                       gossip-sessions--all))))
+                                       loose))
     (gossip-status--file-lines "s:transfers" "Transfers" (seq-filter #'gossip-status--under-way-p gossip-status--files))
     (gossip-status--file-lines "s:files" "Files" (gossip-status--settled))
     (gossip-status--message-lines)
@@ -461,8 +479,17 @@ Return whether it is open."
 (defun gossip-status--needs ()
   "Add what needs the user."
   (let ((offers (seq-filter #'gossip-status--keeps-file (gossip-status--offers)))
+        (asking (seq-filter (lambda (s) (and (plist-get s :ask) (gossip-status--keeps-session s))) gossip-sessions--all))
         (new (seq-filter (lambda (p) (and (> (or (plist-get p :unread) 0) 0) (gossip-status--keeps (plist-get p :id)))) gossip-ui--people)))
-    (when (gossip-status--head "s:needs" "Needs you" (+ (length offers) (length new)))
+    (when (gossip-status--head "s:needs" "Needs you" (+ (length asking) (length offers) (length new)))
+      (dolist (s asking)
+        (let* ((id (concat "a:" (plist-get s :id))) (open (gossip-status--open-p id)))
+          (gossip-status--put id (cons 'session (plist-get s :id)) (if open 'open 'closed) 2
+                              `(last ,(gossip-ui--when (gossip-ui--ts s)) gossip-dim-face)
+                              `(col ,(gossip-status--names-width) ,(gossip-ui--line (plist-get s :name)) nil)
+                              '(col 16 "asks" gossip-accent-face)
+                              `(run ,(gossip-sessions--asks s) nil))
+          (when open (gossip-status--asks s))))
       (dolist (f offers)
         (let ((to (gossip-ui--to f)))
           (gossip-status--file-line
@@ -480,6 +507,59 @@ Return whether it is open."
                               `(col 16 ,(format "%d new" (plist-get p :unread)) gossip-accent-face)
                               `(run ,(if last (gossip-ui--said (plist-get last :kind) (plist-get last :body)) "") nil))
           (when open (gossip-status--last-said id)))))))
+
+;; Sessions of Claude Code
+
+(defun gossip-status--sessions ()
+  "Add the sessions."
+  (let ((list (seq-filter #'gossip-status--keeps-session gossip-sessions--all)))
+    (when (and list (gossip-status--head "s:sessions" "Sessions" (length list)))
+      (dolist (s list)
+        (let* ((id (concat "c:" (plist-get s :id))) (open (gossip-status--open-p id)) (state (plist-get s :state)))
+          (gossip-status--put id (cons 'session (plist-get s :id)) (if open 'open 'closed) 2
+                              `(last ,(gossip-ui--when (gossip-ui--ts s)) gossip-dim-face)
+                              `(col ,(gossip-status--names-width) ,(gossip-ui--line (plist-get s :name)) nil)
+                              (when (>= gossip-status--width 80)
+                                `(col ,(if (>= gossip-status--width 100) 29 21) ,(gossip-status--works-in s) gossip-dim-face))
+                              `(col 9 ,state ,(cond ((plist-get s :ask) 'gossip-accent-face) ((equal state "idle") 'gossip-dim-face)))
+                              `(run ,(gossip-ui--line (plist-get s :last)) gossip-dim-face))
+          (when open (gossip-status--session s)))))))
+
+(defun gossip-status--works-in (s)
+  "Where S works."
+  (abbreviate-file-name (gossip-ui--line (plist-get s :folder))))
+
+(defun gossip-status--session (s)
+  "Add what is known of S, which is open."
+  (gossip-status--fact "Folder" (gossip-status--works-in s))
+  (when-let* ((agent (gossip-ui--person (plist-get s :agent))) (missed (or (gossip-ui--missed agent) 0)))
+    (gossip-status--fact "Agent" (format "%s, %s%s" (gossip-ui--name agent) (gossip-ui--state agent)
+                                         (if (> missed 0) (format ", %d messages it hasn't read" missed) "")))
+    (gossip-status--label-fact (plist-get s :agent)))
+  (gossip-status--asks s)
+  (when (plist-get s :seen)
+    (let* ((writing (or (plist-get s :writing) ""))
+           (rows (seq-take (append (unless (string-empty-p writing) (list (list :who "claude" :text writing :ts 0))) (plist-get s :rows)) 5)))
+      (when rows (gossip-status--more 0))
+      (dolist (r (nreverse rows))
+        (let* ((tool (and (equal (plist-get r :who) "tool") (gossip-ui--line (plist-get r :tool)))) (face (and tool 'gossip-dim-face))
+               (ts (gossip-ui--ts r)))
+          (gossip-status--more 4 `(last ,(if (gossip-ui--true (plist-get r :failed)) "failed" "") gossip-warn-face)
+                               `(col 8 ,(if (> ts 0) (gossip-status--day-or-time ts) "") gossip-dim-face)
+                               `(col ,(if (>= gossip-status--width 100) 18 14)
+                                     ,(or tool (pcase (plist-get r :who) ("claude" (gossip-ui--line (plist-get s :name))) ("note" "") (who who))) ,face)
+                               `(run ,(gossip-ui--line (plist-get r :text)) ,face)))))
+    (gossip-status--more 4 '(run "Enter shows the session" gossip-dim-face))))
+
+(defun gossip-status--asks (s)
+  "Add what S wants to do and waits with, if it does."
+  (when-let* ((asks (gossip-sessions--asks s)))
+    (gossip-status--fact "Asks" asks 'gossip-accent-face)
+    (let* ((lines (gossip-status--wrap (gossip-ui--text (or (plist-get (plist-get s :ask) :input) "")) (- gossip-status--width 15)))
+           (left (- (length lines) gossip-status--few)))
+      (dolist (l (seq-take lines gossip-status--few)) (gossip-status--fact "" (string-replace "\t" "    " l)))
+      (when (> left 0) (gossip-status--fact "" (format "and %d more lines" left) 'gossip-dim-face)))
+    (gossip-status--fact "" "Answer it in the terminal" 'gossip-dim-face)))
 
 (defun gossip-status--people (id title people &optional also)
   "Add the section ID: TITLE, PEOPLE as far as they are shown, and ALSO."
@@ -569,12 +649,16 @@ Return whether it is open."
   "What whoever has the address ID and NAME is called in a line."
   (if (equal id gossip--node-id) "you" (gossip-ui--called id (or name id))))
 
+(defun gossip-status--day-or-time (ts)
+  "TS as a day or a time, never wide: of an earlier year only that year."
+  (let ((when (gossip-ui--when ts)))
+    (if (string-match " \\([0-9]\\{4\\}\\)\\'" when) (match-string 1 when) when)))
+
 (defun gossip-status--message (m)
   "The message M as parts of a line."
-  (let ((fate (gossip-ui--fate m)) (when (gossip-ui--when (gossip-ui--ts m))))
+  (let ((fate (gossip-ui--fate m)))
     `((last ,(or (car fate) "") ,(nth 2 fate))
-      ;; Never wide: of an earlier year only that year.
-      (col 8 ,(if (string-match " \\([0-9]\\{4\\}\\)\\'" when) (match-string 1 when) when) gossip-dim-face)
+      (col 8 ,(gossip-status--day-or-time (gossip-ui--ts m)) gossip-dim-face)
       (col ,(if (>= gossip-status--width 100) 18 14) ,(gossip-status--you (gossip-ui--from m) (plist-get m :from-name)) nil)
       ,(when (>= gossip-status--width 80)
          `(col 19 ,(concat "to " (gossip-status--you (gossip-ui--to m) (plist-get m :to-name))) gossip-dim-face))
@@ -747,7 +831,8 @@ Return whether it is open."
           (let ((lines (gossip-status--page)))
             (unless (equal lines gossip-status--drawn)
               (gossip-status--show lines)))
-        (error (message "gossip: cannot draw this: %s" (error-message-string err)))))))
+        (error (message "gossip: cannot draw this: %s" (error-message-string err))))))
+  (gossip-sessions--follow))
 
 (defun gossip-status--draw-soon ()
   "Draw the page again in a moment, once for all that happens until then."
@@ -1053,6 +1138,7 @@ the section itself."
                (mapcan (lambda (on)
                          (pcase on
                            (`(person . ,id) (list id))
+                           (`(session . ,id) (list (plist-get (gossip-sessions--with id) :agent)))
                            (`(file . ,key) (when-let* ((f (gossip-status--file-with key))) (list (gossip-status--other f))))
                            (`(message . ,key)
                             (when-let* ((m (gossip-status--message-with key)))
@@ -1066,7 +1152,10 @@ the section itself."
 
 (defun gossip-status--somebody (on)
   "The addresses of those that ON is about, of which there has to be one."
-  (or (gossip-status--who on) (user-error "Go to the line of somebody first, or mark several with m")))
+  (or (gossip-status--who on)
+      (user-error (if (and (eq (caar on) 'session) (null (cdr on)))
+                      "That session has to be used in its terminal: no agent of gossip runs in it"
+                    "Go to the line of somebody first, or mark several with m"))))
 
 (defun gossip-status--files-in (on)
   "The files in ON."
@@ -1093,7 +1182,7 @@ ALL of them are named where something goes to them: that can't be taken back."
 (defun gossip-status--mark-here (yes)
   "Mark what the cursor is on if YES, or don't any more, and go to the next."
   (let* ((line (gossip-status--here)) (id (and line (gossip-status--line-id line))))
-    (when (and id (memq (car (gossip-status--line-on line)) '(person file message)))
+    (when (and id (memq (car (gossip-status--line-on line)) '(person session file message)))
       (setq gossip-status--marked (append (remove id gossip-status--marked) (and yes (list id))))
       (when yes (setq gossip-status--lost nil))
       (gossip-status--draw)
@@ -1122,6 +1211,7 @@ ALL of them are named where something goes to them: that can't be taken back."
   (interactive nil gossip-status-mode)
   (pcase (when-let* ((line (gossip-status--here))) (gossip-status--line-on line))
     (`(person . ,id) (gossip-ui--open id))
+    (`(session . ,id) (gossip-sessions--open-it id))
     (`(message . ,key) (when-let* ((m (gossip-status--message-with key))) (gossip-ui--open (gossip-ui--page m))))
     (`(visit ,function ,argument) (funcall function argument))
     (`(file . ,key)

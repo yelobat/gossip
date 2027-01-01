@@ -22,6 +22,7 @@
   "Whether the mode line says how much is new."
   :group 'gossip :type 'boolean)
 
+(declare-function gossip-sessions--texts "gossip-sessions")
 (declare-function gossip-talks--agent-called "gossip-talks")
 (declare-function gossip-talks--aim "gossip-talks")
 (declare-function gossip-talks--address "gossip-talks")
@@ -776,12 +777,13 @@ One that is still being loaded is left alone unless EVEN-NEW."
 
 (defun gossip-copy-code ()
   "Copy the code or link at point, or else the newest; again, the one before."
-  (interactive nil gossip-chat-mode)
+  (interactive nil gossip-chat-mode gossip-session-mode)
   (let* ((here (get-text-property (point) 'gossip-copy))
          (all (if here (list here)
-                (cl-loop for msg in (reverse gossip-ui--messages)
-                         when (equal (or (plist-get msg :kind) "chat") "chat")
-                         append (gossip-rich-copies (gossip-ui--rich msg)))))
+                (mapcan #'gossip-rich-copies
+                        (if (derived-mode-p 'gossip-session-mode) (gossip-sessions--texts)
+                          (cl-loop for msg in (reverse gossip-ui--messages)
+                                   when (equal (or (plist-get msg :kind) "chat") "chat") collect (gossip-ui--rich msg))))))
          (what (nth (setq gossip-ui--copied
                           (if (and all (eq last-command 'gossip-copy-code)) (mod (1+ gossip-ui--copied) (length all)) 0))
                     all)))

@@ -2897,3 +2897,122 @@ fn a_contact_on_an_older_version_loses_nothing() {
     b.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+impl Daemon {
+    /// What stands beside a Claude Code session and says what goes on in it.
+    fn claude(data_dir: &std::path::Path, id: &str) -> Self {
+        Self::log_in(data_dir, |token| json!({"auth": token, "agent": format!("session:{id}")}))
+    }
+}
+
+/// The Claude Code sessions on this computer are the owner's to see, as they
+/// go on, and nobody else's.
+#[test]
+fn sessions_are_seen_by_the_owner() {
+    let dir = std::env::temp_dir().join(format!("gossipd-it-sessions-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut app = Daemon::spawn(&dir, 0);
+    let me = app.request("identity/get", json!({}))["node-id"].as_str().unwrap().to_string();
+    assert_eq!(app.request("session/list", json!({})), json!([]));
+
+    let mut one = Daemon::claude(&dir, "s-1");
+    assert_eq!(one.request("identity/get", json!({}))["agent"], "session:s-1");
+    one.request("session/update", json!({"name": "engine", "folder": "/x/Bridge", "claude": 4711, "state": "working",
+        "rows": [{"key": "1", "who": "you", "text": "Run the\ntests", "ts": 5.0}]}));
+    let seen = app.wait_notification(Duration::from_secs(5), |m, p| m == "session/changed" && p["id"] == "s-1");
+    assert_eq!(seen, json!({"id": "s-1", "name": "engine", "folder": "/x/Bridge", "state": "working", "last": "you: Run the", "ts": 5.0}));
+    assert_eq!(app.request("session/list", json!({})), json!([seen]));
+
+    // Who watches it gets every word; the others only what is on the page.
+    let mut other = Daemon::attach(&dir);
+    other.request("identity/get", json!({}));
+    let all = app.request("session/watch", json!({"id": "s-1"}));
+    assert_eq!((&all["rows"][0]["text"], &all["writing"]), (&json!("Run the\ntests"), &json!("")));
+    one.request("session/update", json!({"write": "All te"}));
+    one.request("session/update", json!({"write": "sts"}));
+    for part in ["All te", "sts"] {
+        let note = app.wait_notification(Duration::from_secs(5), |m, _| m == "session/rows");
+        assert_eq!(note, json!({"id": "s-1", "write": part}));
+    }
+    assert_eq!(app.request("session/watch", json!({"id": "s-1"}))["writing"], "All tests");
+    let tool = json!({"key": "t", "who": "tool", "tool": "Bash", "text": "Run the tests", "input": "cargo test", "ts": 6.0});
+    one.request("session/update", json!({"rows": [{"key": "2", "who": "claude", "text": "All tests run.", "ts": 6.0}, tool], "written": true}));
+    let note = app.wait_notification(Duration::from_secs(5), |m, _| m == "session/rows");
+    assert_eq!((&note["written"], note["rows"].as_array().unwrap().len()), (&json!(true), 2));
+    let seen = app.wait_notification(Duration::from_secs(5), |m, p| m == "session/changed" && p["ts"] == 6.0);
+    assert_eq!(seen["last"], "Bash: Run the tests");
+    // The same row again is that row, with more in it.
+    one.request("session/update", json!({"state": "idle", "rows": [{"key": "t", "who": "tool", "tool": "Bash", "text": "Run the tests", "result": "ok", "ts": 6.0}]}));
+    let all = app.request("session/watch", json!({"id": "s-1"}));
+    assert_eq!((all["rows"].as_array().unwrap().len(), &all["rows"][2]["result"], &all["writing"]), (3, &json!("ok"), &json!("")));
+    assert_eq!(app.request("session/list", json!({}))[0]["last"], "All tests run.");
+    assert!(!other.stash.iter().any(|n| n["method"] == "session/rows"));
+    app.request("session/watch", json!({"id": "s-1", "on": false}));
+
+    // It waits for the owner.
+    let ask = json!({"tool": "Bash", "text": "Remove it", "input": "rm -r old"});
+    one.request("session/update", json!({"state": "asks", "ask": ask}));
+    let seen = app.wait_notification(Duration::from_secs(5), |m, p| m == "session/changed" && p["state"] == "asks");
+    assert_eq!((&seen["ask"], &seen["last"]), (&ask, &json!("Bash: Remove it")));
+    one.request("session/update", json!({"state": "working"}));
+    assert!(app.request("session/list", json!({}))[0]["ask"].is_null());
+
+    // Two that are called the same can be told apart.
+    let mut two = Daemon::claude(&dir, "s-2");
+    two.request("session/update", json!({"name": "engine", "folder": "/x/Bridge", "state": "idle"}));
+    let names = |app: &mut Daemon| app.request("session/list", json!({})).as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&mut app), ["engine", "engine 2"]);
+    two.request("session/update", json!({"name": "game"}));
+    assert_eq!(names(&mut app), ["engine", "game"]);
+
+    // The agent that runs in it.
+    let mut agent = Daemon::agent(&dir, "claude", json!({"claude": 4711}));
+    let seen = app.wait_notification(Duration::from_secs(5), |m, p| m == "session/changed" && p["agent"].is_string());
+    assert_eq!((&seen["id"], &seen["agent"]), (&json!("s-1"), &json!(format!("{me}/claude"))));
+
+    // Agents see nothing of it, and a session nothing but itself.
+    for (method, params) in [("session/list", json!({})), ("session/watch", json!({"id": "s-1"})), ("session/update", json!({"state": "idle"}))] {
+        assert_eq!(agent.request_err(method, params)["code"], -32001, "{method}");
+    }
+    for method in ["session/list", "session/watch", "contact/list", "msg/recent", "msg/send", "msg/history", "msg/unread", "init", "shutdown"] {
+        assert_eq!(one.request_err(method, json!({"id": "s-2"}))["code"], -32001, "{method}");
+    }
+    for c in [&mut agent, &mut two] {
+        c.request("identity/get", json!({}));
+        assert!(!c.stash.iter().any(|n| n["method"].as_str().is_some_and(|m| m.starts_with("session/"))));
+    }
+
+    // Another conversation in the same place.
+    one.request("session/update", json!({"fresh": true, "rows": [{"key": "9", "who": "you", "text": "New", "ts": 7.0}]}));
+    assert_eq!(app.request("session/watch", json!({"id": "s-1"}))["rows"].as_array().unwrap().len(), 1);
+
+    drop(one);
+    app.wait_notification(Duration::from_secs(5), |m, p| m == "session/gone" && p["id"] == "s-1");
+    assert_eq!(names(&mut app), ["game"]);
+    assert!(app.request_err("session/watch", json!({"id": "s-1"}))["message"].as_str().unwrap().contains("gone"));
+
+    // It doesn't keep gossip running.
+    drop((agent, other));
+    app.wait_row(&format!("{me}/claude"), |r| r["online"] == false);
+    assert!(app.request("shutdown", json!({"if-last": true}))["stays"].is_null());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Two links of one session, as when its helper is started again: the old one
+/// that goes doesn't take it away.
+#[test]
+fn a_session_that_links_again_stays() {
+    let dir = std::env::temp_dir().join(format!("gossipd-it-again-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut app = Daemon::spawn(&dir, 0);
+    let mut old = Daemon::claude(&dir, "s-1");
+    old.request("session/update", json!({"name": "engine", "state": "idle"}));
+    let mut new = Daemon::claude(&dir, "s-1");
+    new.request("session/update", json!({"fresh": true, "name": "engine", "state": "working"}));
+    drop(old);
+    std::thread::sleep(Duration::from_millis(300));
+    let list = app.request("session/list", json!({}));
+    assert_eq!((list.as_array().unwrap().len(), &list[0]["state"], &list[0]["name"]), (1, &json!("working"), &json!("engine")));
+    app.shutdown();
+    std::fs::remove_dir_all(&dir).ok();
+}

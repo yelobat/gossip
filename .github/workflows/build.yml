@@ -43,7 +43,7 @@ jobs:
       - name: Package
         run: |
           mkdir gossip
-          cp gossipd/target/release/{gossip,gossipd,gossip-mcp}${{ matrix.exe }} gossip.el gossip-ui.el gossip-rich.el gossip-talks.el gossip-status.el gossip-doc.el LICENSE gossip/
+          cp gossipd/target/release/{gossip,gossipd,gossip-mcp}${{ matrix.exe }} gossip.el gossip-ui.el gossip-rich.el gossip-talks.el gossip-sessions.el gossip-status.el gossip-doc.el LICENSE gossip/
           (cd gossipd && ${{ matrix.python }} ../.github/third-party.py ../gossip/THIRD-PARTY-LICENSES.txt)
           if [ "$RUNNER_OS" = Windows ]; then
             7z a gossip-${{ matrix.name }}.zip gossip
@@ -65,7 +65,7 @@ jobs:
     container: silex/emacs:28.1
     steps:
       - uses: actions/checkout@v7
-      - run: emacs -Q --batch -L . --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile gossip.el gossip-ui.el gossip-rich.el gossip-talks.el gossip-status.el gossip-doc.el
+      - run: emacs -Q --batch -L . --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile gossip.el gossip-ui.el gossip-rich.el gossip-talks.el gossip-sessions.el gossip-status.el gossip-doc.el
       - run: emacs -Q --batch -L . -l tests/ui-test.el -l tests/talks-test.el -l tests/status-test.el -f ert-run-tests-batch-and-exit
 
   release:

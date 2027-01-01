@@ -107,7 +107,7 @@
     (st-is "only-release"))
   (st-with 120
     (st-answer '(:identity/get (:node-id "gsp1-me" :display-name "luke") :contact/list [] :conversation/list [] :group/list []
-                 :label/list (:labels [] :on nil) :trust/list [] :file/recent [] :msg/recent []))
+                 :label/list (:labels [] :on nil) :trust/list [] :file/recent [] :msg/recent [] :session/list []))
     (st-is "empty")))
 
 (ert-deftest st-the-cursor-and-the-marks-stay-on-what-they-were-on ()
@@ -135,14 +135,14 @@
 (ert-deftest st-n-and-p-go-by-line-and-with-meta-by-section ()
   (st-with 120
     (goto-char (point-min))
-    (dolist (want '("Needs you" "invoices" "test devices" "People"))
+    (dolist (want '("Needs you" "Sessions" "invoices" "test devices" "People"))
       (ut-type "M-n")
       (should (string-search want (st-line))))
     (ut-type "M-p")
     (should (string-search "test devices" (st-line)))
     (let ((before (ut-text)))
       (ut-type "<backtab>")
-      (should (= 7 (ut-times "▸")))
+      (should (= 8 (ut-times "▸")))
       (ut-type "<backtab>")
       (should (equal before (ut-text)))
       ;; Inside something open, TAB closes it.

@@ -1,5 +1,14 @@
 {
   "name": "gossip",
-  "version": "0.1.0",
-  "description": "Wakes a Claude Code session when it has gossip messages to read"
+  "version": "0.2.0",
+  "description": "Shows your Claude Code sessions in gossip, and wakes one when it has messages to read",
+  "license": "MIT",
+  "userConfig": {
+    "account": {
+      "type": "string",
+      "title": "Account folder",
+      "description": "Where your gossip account is, if not in the usual place. For gossip in Emacs: the folder gossip in your Emacs folder.",
+      "default": ""
+    }
+  }
 }
