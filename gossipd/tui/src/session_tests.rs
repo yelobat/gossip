@@ -309,10 +309,10 @@ fn keys_where_one_writes() {
     d.key(KeyCode::Tab, NONE);
     d.sees("› abc");
     d.key(KeyCode::Esc, NONE);
-    d.take("session/watch");
     to(&mut d, "physics");
     keys(&mut d, "\n");
-    answer(&mut d);
+    // It was followed meanwhile.
+    assert!(d.take("session/watch").is_none());
     d.sees("› abc");
     d.app.size = (80, 16);
     // Further up: sending goes down to it.
@@ -461,6 +461,24 @@ fn a_draft_outlives_its_session() {
     d.key(KeyCode::Char('u'), CTRL);
     d.key(KeyCode::Esc, NONE);
     assert!(!text(&mut d).contains("physics"));
+}
+
+/// An older window of it is only there while it does something, or somebody
+/// reads it or writes to it here.
+#[test]
+fn a_session_in_two_windows() {
+    let mut d = desk(100);
+    to(&mut d, "books");
+    keys(&mut d, "\t");
+    d.sees("2 windows  All 24");
+    d.sees("Windows   This is the newest of 2. Close the others in their terminals");
+    let mut d = open(100);
+    d.typed("A long thought");
+    d.key(KeyCode::Esc, NONE);
+    while d.take("session/watch").is_some_and(|(_, p)| p["on"] != false) {}
+    d.go(Event::Tick);
+    assert!(!d.app.session("s-1").unwrap().ended());
+    assert!(d.take("session/watch").is_none(), "nobody reads the one that a draft is for");
 }
 
 /// What it never got is where one writes to it, wherever one is by then.

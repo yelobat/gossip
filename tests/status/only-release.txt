@@ -6,7 +6,7 @@ Showing   label release  / shows everything again
   mira                  offers a file   totals.csv, 5.1 kB, for claude                                            14:03
 
 ▾ Sessions (1)
-  books                 /srv/books                   idle     All 24 of them are written.                         13:56
+  books                 /srv/books                   idle     2 windows  All 24 of them are written.              13:56
 
 ▾ invoices (1)  its agents talk only to each other and to you
   claude                agent   listening            to sam/rev: It added the footer twice. Now it agrees.        14:06

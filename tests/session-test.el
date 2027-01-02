@@ -35,6 +35,12 @@
 (defun ss-misses (what)
   (when (string-search what (ut-text)) (ert-fail (format "%S in:\n%s" what (ut-text)))))
 
+(ert-deftest ss-a-session-in-two-windows ()
+  (st-with 100
+    (st-to "books") (ut-type "TAB")
+    (ss-sees "2 windows  All 24")
+    (ss-sees "Windows   This is the newest of 2. Close the others in their terminals")))
+
 (ert-deftest ss-a-session-opens-on-the-page ()
   (st-with 120
     (st-to "physics") (ut-type "TAB") (ss-answer)

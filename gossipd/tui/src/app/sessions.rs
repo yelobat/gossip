@@ -27,6 +27,8 @@ pub struct Session {
     pub asked_at: f64,
     /// What is written here goes into it.
     takes: bool,
+    /// In how many terminals it goes on, if this is the newest.
+    pub windows: u64,
     /// What is in it, once it is here; and whether it was asked for.
     pub seen: Option<Seen>,
     asked: bool,
@@ -249,6 +251,7 @@ impl App {
             ask: ask.is_object().then(|| Ask::read(ask)),
             asked_at: self.now,
             takes: v["takes"] == true,
+            windows: v["windows"].as_u64().unwrap_or(1),
             seen: None,
             asked: false,
         };
@@ -331,7 +334,7 @@ impl App {
         }
         let mut asks = Vec::new();
         for s in self.sessions.iter_mut().filter(|s| s.here()) {
-            let wanted = read(s) || self.status.open(&format!("c:{}", s.id));
+            let wanted = read(s) || writes(s) || self.status.open(&format!("c:{}", s.id));
             if wanted != std::mem::replace(&mut s.asked, wanted) {
                 asks.push((s.id.clone(), wanted));
             }

@@ -262,7 +262,8 @@ impl<'a> Page<'a> {
                 let wide = if self.width >= 100 { 29 } else { 21 };
                 row = row.col(wide, &text::clip_start(&text::tilde(&s.folder), wide as usize - 2), Ink::Dim);
             }
-            let row = row.col(9, &s.state, if s.ask.is_some() { Ink::Needs } else { ink }).run(&s.last, Ink::Dim);
+            let row = row.col(9, &s.state, if s.ask.is_some() { Ink::Needs } else { ink });
+            let row = if s.windows > 1 { row.run(&format!("{} windows", s.windows), Ink::Text) } else { row }.run(&s.last, Ink::Dim);
             self.put(&id, On::Session(s.id.clone()), Some(open), row);
             if open {
                 self.session(s);
@@ -273,6 +274,9 @@ impl<'a> Page<'a> {
     fn session(&mut self, s: &'a Session) {
         let app = self.app;
         self.fact("Folder", &text::tilde(&s.folder), Ink::Text);
+        if s.windows > 1 {
+            self.fact("Windows", &format!("This is the newest of {}. Close the others in their terminals", s.windows), Ink::Text);
+        }
         if let Some(p) = s.agent.as_ref().and_then(|a| app.named(a)) {
             let missed = p.agent.as_ref().and_then(|a| a.missed()).map_or(String::new(), |n| format!(", {n} messages it hasn't read"));
             self.fact("Agent", &format!("{}, {}{missed}", p.name, state(app, p).0), Ink::Text);

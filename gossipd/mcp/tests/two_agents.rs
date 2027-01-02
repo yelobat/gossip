@@ -1816,6 +1816,60 @@ fn what_is_written_to_a_session_reaches_the_plugin() {
     daemon.wait().unwrap();
 }
 
+/// One session that goes on in two terminals is one line, for the newest.
+#[test]
+fn a_session_in_two_terminals_is_there_once() {
+    let base = base_dir("twice");
+    let (dir, run, port) = (base.join("a"), base.join("run"), fresh_port());
+    let agent = Agent::in_session("claude", &dir, port, "s-9", &run);
+    let (person, notes) = person(&dir);
+    let window = |pid: &str| {
+        let mut helper = Command::new(env!("CARGO_BIN_EXE_gossip-mcp"))
+            .args(["session", "--data-dir"])
+            .arg(&dir)
+            .envs([("CLAUDE_CODE_SESSION_ID", "s-1"), ("CLAUDE_PROJECT_DIR", "/x/gossip"), ("CLAUDE_PID", pid)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = helper.stdin.take().unwrap();
+        (helper, stdin)
+    };
+    let is = |wanted: Value| {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let list = person.request("session/list", json!({})).unwrap();
+            let short: Value = list.as_array().unwrap().iter().map(|s| json!([s["id"], s["name"], s["windows"]])).collect();
+            if short == wanted {
+                return;
+            }
+            assert!(Instant::now() < end, "{short} and not {wanted}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let (mut old, mut to_old) = window("4000001");
+    is(json!([["s-1-4000001", "gossip", null]]));
+    let (mut new, to_new) = window("4000002");
+    is(json!([["s-1-4000002", "gossip", 2]]));
+    while notes.recv_timeout(Duration::from_secs(5)).expect("nobody said that it is gone").method != "session/gone" {}
+    writeln!(to_old, "{}", json!({"is": "state", "status": "busy"})).unwrap();
+    is(json!([["s-1-4000001", "older window of gossip", null], ["s-1-4000002", "gossip", 2]]));
+    // Nobody loses what they read.
+    person.request("session/watch", json!({"id": "s-1-4000001"})).unwrap();
+    writeln!(to_old, "{}", json!({"is": "state", "status": "idle"})).unwrap();
+    while notes.recv_timeout(Duration::from_secs(5)).expect("it never rests").params["state"] != "idle" {}
+    is(json!([["s-1-4000001", "older window of gossip", null], ["s-1-4000002", "gossip", 2]]));
+    person.request("session/watch", json!({"id": "s-1-4000001", "on": false})).unwrap();
+    is(json!([["s-1-4000002", "gossip", 2]]));
+    drop(to_new);
+    new.wait().unwrap();
+    is(json!([["s-1-4000001", "gossip", null]]));
+    drop(to_old);
+    old.wait().unwrap();
+    is(json!([]));
+    drop(agent);
+}
+
 /// What our plugin starts beside a session: it waits for a gossip to run, and
 /// tells a new one everything again.
 #[test]

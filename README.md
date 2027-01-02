@@ -204,6 +204,11 @@ it runs, whether it uses gossip or not: its name (`/rename` in the session
 changes it), its folder, and what it does now. One that waits for an answer from
 you is also under *Needs you*.
 
+A session that you resume in a second terminal while it still runs in the first
+is there once, for the newest window, with *2 windows* in its line. The older one
+knows nothing of what is said in the newer: close it. Until then it is on the
+page, as *older window of …*, only while it does something or asks you.
+
 Tab shows the last few lines, and Enter the whole session, as it is written. In
 there, Tab shows and hides what its tools were given and what came out.
 

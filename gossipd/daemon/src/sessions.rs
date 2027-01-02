@@ -44,6 +44,9 @@ struct Session {
     folder: String,
     /// The process of Claude Code it runs in.
     claude: Option<u64>,
+    /// In how many terminals the same one goes on, and whether this isn't the newest.
+    windows: usize,
+    older: bool,
     state: String,
     /// What it asks the person; with an `id` if they can answer it here. And the
     /// one that they answered last.
@@ -199,6 +202,11 @@ impl Session {
         row.map(in_short).unwrap_or_default()
     }
 
+    /// Which one it is, in whatever terminal.
+    fn talk(&self) -> &str {
+        self.claude.and_then(|pid| self.id.strip_suffix(&format!("-{pid}"))).unwrap_or(&self.id)
+    }
+
     /// Its line on the page. `agent`: the address of the one that runs in it.
     fn line(&self, agent: Option<String>) -> Value {
         let mut line = json!({"id": self.id, "name": self.name, "folder": self.folder, "state": self.state, "last": self.last(), "ts": self.ts});
@@ -208,6 +216,9 @@ impl Session {
         if self.takes {
             line["takes"] = json!(true);
         }
+        if self.windows > 1 && !self.older {
+            line["windows"] = json!(self.windows);
+        }
         if self.ask.is_object() {
             line["ask"] = self.ask.clone();
         }
@@ -216,17 +227,38 @@ impl Session {
 }
 
 impl Sessions {
-    /// Give each a name that no other has: the later one gets a number.
+    /// Give each a name that no other has: the later one gets a number. One that
+    /// goes on in several terminals has its name from the newest.
     fn name(&mut self) {
         self.all.sort_by(|(_, a), (_, b)| a.since.total_cmp(&b.since).then_with(|| a.id.cmp(&b.id)));
-        for i in 0..self.all.len() {
-            let (before, s) = self.all.split_at_mut(i);
-            let s = &mut s[0].1;
+        let talks: Vec<String> = self.all.iter().map(|(_, s)| s.talk().to_string()).collect();
+        let newest = |i: usize| talks.iter().rposition(|t| *t == talks[i]).unwrap_or(i);
+        let (older, mut order): (Vec<usize>, Vec<usize>) = (0..talks.len()).partition(|i| newest(*i) != *i);
+        order.extend(&older);
+        let mut names: HashMap<usize, String> = HashMap::new();
+        for i in order {
+            let s = &self.all[i].1;
             let folder = s.folder.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("Claude");
-            let title = if s.title.is_empty() { folder } else { &s.title }.to_string();
-            let taken = |name: &str| before.iter().any(|(_, o)| o.name == name);
-            s.name = (2..).map(|n| format!("{title} {n}")).find(|n| !taken(n)).filter(|_| taken(&title)).unwrap_or(title);
+            let title = match names.get(&newest(i)) {
+                Some(name) => format!("older window of {name}"),
+                None if s.title.is_empty() => folder.to_string(),
+                None => s.title.clone(),
+            };
+            let taken = |name: &str| names.values().any(|n| n == name);
+            let name = (2..).map(|n| format!("{title} {n}")).find(|n| !taken(n)).filter(|_| taken(&title)).unwrap_or(title);
+            names.insert(i, name);
         }
+        for (i, (_, s)) in self.all.iter_mut().enumerate() {
+            s.name = names.remove(&i).unwrap_or_default();
+            s.older = older.contains(&i);
+            s.windows = talks.iter().filter(|t| **t == talks[i]).count();
+        }
+    }
+
+    /// Whether `s` isn't shown: an older window that rests, and that nobody reads.
+    fn hides(&self, s: &Session) -> bool {
+        let waits = s.waiting.as_array().is_some_and(|w| !w.is_empty()) || !s.on_its_way.is_empty();
+        s.older && s.state == "idle" && !s.ask.is_object() && !waits && !self.watchers.iter().any(|(_, id)| *id == s.id)
     }
 }
 
@@ -235,11 +267,15 @@ pub fn changed(shared: &Shared) {
     let agents: HashMap<u64, String> = shared.agents.lock().unwrap().values().filter_map(|l| Some((l.claude?, address(&shared.my_id, &l.agent)))).collect();
     let mut sessions = shared.sessions.lock().unwrap();
     sessions.name();
-    for (_, s) in &mut sessions.all {
-        let line = s.line(s.claude.and_then(|pid| agents.get(&pid)).cloned());
+    for i in 0..sessions.all.len() {
+        let s = &sessions.all[i].1;
+        let line = if sessions.hides(s) { Value::Null } else { s.line(s.claude.and_then(|pid| agents.get(&pid)).cloned()) };
         if line != s.told {
-            shared.notifier.notify("session/changed", line.clone());
-            s.told = line;
+            match line.is_null() {
+                true => shared.notifier.notify("session/gone", json!({"id": s.id})),
+                false => shared.notifier.notify("session/changed", line.clone()),
+            }
+            sessions.all[i].1.told = line;
         }
     }
 }
@@ -281,11 +317,17 @@ pub fn update(shared: &Shared, client: u64, id: &str, said: &Value) -> Result<Va
 }
 
 pub fn list(shared: &Shared) -> Value {
-    shared.sessions.lock().unwrap().all.iter().map(|(_, s)| s.told.clone()).collect()
+    shared.sessions.lock().unwrap().all.iter().map(|(_, s)| &s.told).filter(|told| !told.is_null()).cloned().collect()
 }
 
 /// `client` reads along in the session `id`, until it says `on: false`.
 pub fn watch(shared: &Shared, client: u64, params: &Value) -> Result<Value, String> {
+    let seen = read(shared, client, params);
+    changed(shared);
+    seen
+}
+
+fn read(shared: &Shared, client: u64, params: &Value) -> Result<Value, String> {
     let id = params["id"].as_str().unwrap_or("");
     let mut sessions = shared.sessions.lock().unwrap();
     let who = (client, id.to_string());
@@ -385,8 +427,8 @@ pub fn left(shared: &Shared, client: u64) {
     };
     if let Some(id) = gone {
         shared.notifier.notify("session/gone", json!({"id": id}));
-        changed(shared);
     }
+    changed(shared);
 }
 
 #[cfg(test)]
@@ -413,7 +455,7 @@ mod tests {
     fn no_two_have_the_same_name() {
         let mut all = Sessions::default();
         for (i, (title, folder)) in [("a", "/x"), ("a", "/x"), ("a 2", "/x"), ("", "/home/me/Bridge/"), ("", ""), ("a", "/y")].iter().enumerate() {
-            all.all.push((i as u64, Session { title: title.to_string(), folder: folder.to_string(), ..Default::default() }));
+            all.all.push((i as u64, Session { id: i.to_string(), title: title.to_string(), folder: folder.to_string(), ..Default::default() }));
         }
         all.name();
         assert_eq!(all.all.iter().map(|(_, s)| &s.name[..]).collect::<Vec<_>>(), ["a", "a 2", "a 2 2", "Bridge", "Claude", "a 3"]);
@@ -431,6 +473,42 @@ mod tests {
         all.name();
         let name = |id: &str| all.all.iter().find(|(_, s)| s.id == id).unwrap().1.name.clone();
         assert_eq!((name("0"), name("1")), ("engine 2".into(), "engine".into()));
+    }
+
+    /// The same one can go on in two terminals: the newest stands for it.
+    #[test]
+    fn what_is_open_twice_is_there_once() {
+        let window = |id: &str, pid: u64, began: f64, state: &str| {
+            let mut s = Session { id: format!("{id}-{pid}"), ..Default::default() };
+            s.take(&json!({"folder": "/home/me/gossip", "claude": pid, "ts": began, "state": state}));
+            (pid, s)
+        };
+        let mut all = Sessions { all: vec![window("a", 7, 30.0, "working"), window("a", 5, 10.0, "idle"), window("b", 6, 20.0, "idle")], ..Default::default() };
+        let seen = |all: &mut Sessions| -> Vec<(String, String, usize)> {
+            all.name();
+            all.all.iter().filter(|(_, s)| !all.hides(s)).map(|(_, s)| (s.id.clone(), s.name.clone(), s.windows)).collect()
+        };
+        let is = |id: &str, name: &str, windows| (id.to_string(), name.to_string(), windows);
+        let both = [is("b-6", "gossip", 1), is("a-7", "gossip 2", 2)];
+        assert_eq!(seen(&mut all), both);
+        // It is there while it does something, asks, has to get something or is read.
+        let older = is("a-5", "older window of gossip 2", 2);
+        let with = [older.clone(), both[0].clone(), both[1].clone()];
+        all.all[0].1.take(&json!({"state": "working"}));
+        assert_eq!(seen(&mut all), with);
+        all.all[0].1.take(&json!({"state": "idle", "waiting": ["x"]}));
+        assert_eq!(seen(&mut all), with);
+        all.all[0].1.take(&json!({"waiting": []}));
+        assert_eq!(seen(&mut all), both);
+        all.all[0].1.on_its_way.push((1, 1, "x".into()));
+        assert_eq!(seen(&mut all), with);
+        all.all[0].1.on_its_way.clear();
+        all.watchers.insert((1, "a-5".into()));
+        assert_eq!(seen(&mut all), with);
+        all.watchers.clear();
+        // Without the newest, it stands for it again.
+        all.all.retain(|(_, s)| s.id != "a-7");
+        assert_eq!(seen(&mut all), [is("a-5", "gossip", 1), is("b-6", "gossip 2", 1)]);
     }
 
     /// The name of it is at the end.

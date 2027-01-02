@@ -532,6 +532,7 @@ Return whether it is open."
                                 (let ((wide (if (>= gossip-status--width 100) 29 21)))
                                   `(col ,wide ,(gossip-status--clip-start (gossip-status--works-in s) (- wide 2)) gossip-dim-face)))
                               `(col 9 ,state ,(cond ((plist-get s :ask) 'gossip-accent-face) ((equal state "idle") 'gossip-dim-face)))
+                              (when-let* ((windows (plist-get s :windows))) `(run ,(format "%d windows" windows) nil))
                               `(run ,(gossip-ui--line (plist-get s :last)) gossip-dim-face))
           (when open (gossip-status--session s)))))))
 
@@ -542,6 +543,8 @@ Return whether it is open."
 (defun gossip-status--session (s)
   "Add what is known of S, which is open."
   (gossip-status--fact "Folder" (gossip-status--works-in s))
+  (when-let* ((windows (plist-get s :windows)))
+    (gossip-status--fact "Windows" (format "This is the newest of %d. Close the others in their terminals" windows)))
   (when-let* ((agent (gossip-ui--person (plist-get s :agent))) (missed (or (gossip-ui--missed agent) 0)))
     (gossip-status--fact "Agent" (format "%s, %s%s" (gossip-ui--name agent) (gossip-ui--state agent)
                                          (if (> missed 0) (format ", %d messages it hasn't read" missed) "")))

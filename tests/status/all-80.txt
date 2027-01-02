@@ -8,7 +8,7 @@ Network   2 online: 1 direct, 1 through a relay
   mira            2 new           Five from the lake.                     12:20
 
 ▾ Sessions (3)
-  books           /srv/books           idle     All 24 of them are writ…  13:56
+  books           /srv/books           idle     2 windows  All 24 of th…  13:56
   physics         /srv/physics         working  Bash: Run the tests       14:07
   site            …/harbour/docs/site  asks     Bash: Remove the old bu…  14:06
 
