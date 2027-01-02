@@ -248,6 +248,7 @@ async fn serve_first<W, R>(
             if !crate::blob::wait_complete(shared, &hash, collection).await {
                 return;
             }
+            crate::blob::wait_told(shared, peer, seq).await;
             let decision = shared.file_decision(&peer.id);
             let unpack = crate::pack::is_package(&name, collection) && shared.unpacks(&peer.id);
             match decision {

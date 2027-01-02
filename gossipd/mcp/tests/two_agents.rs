@@ -984,6 +984,27 @@ fn renamed_file_is_named_as_saved() {
     assert!(got.iter().any(|m| m["text"].as_str().unwrap().contains("same (1).txt")), "{got:?}");
 }
 
+/// A small file can be there before the message that says whom it is for.
+#[test]
+fn an_agent_is_told_of_each_file() {
+    let (a, b, base) = paired("each-file");
+    let names: Vec<String> = (0..25).map(|i| format!("{i}.txt")).collect();
+    for name in &names {
+        let f = base.join(name);
+        std::fs::write(&f, name).unwrap();
+        a.call("send_files", json!({"to": "b/b", "paths": [f]}));
+    }
+    let mut left: Vec<&String> = names.iter().collect();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !left.is_empty() && Instant::now() < end {
+        let got = b.call("wait", json!({"timeout_secs": 2}));
+        if let Some(m) = got["messages"].as_array().unwrap().first() {
+            left.retain(|name| !m["text"].as_str().unwrap().ends_with(&format!(" {name}")));
+        }
+    }
+    assert!(left.is_empty(), "never told of {left:?}");
+}
+
 #[test]
 fn returning_agent_gets_queued_messages_promptly() {
     let (a, mut b, _) = paired("prompt-return");

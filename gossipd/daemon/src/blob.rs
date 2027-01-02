@@ -600,8 +600,8 @@ async fn prune_once(shared: &Shared) {
     };
     for o in stale {
         tracing::info!(offer = %o.id, "dropping a file offer nobody answered");
-        over(shared, &o.from, o.seq, "missing");
         drop_offer(shared, &o.id).await;
+        over(shared, &o.from, o.seq, "missing");
     }
     // Each was copied when it was sent; until then a day is plenty.
     let copying: Vec<String> = {
@@ -1364,6 +1364,20 @@ pub async fn wait_delivered(shared: &Shared, peer: &str, hash: &str) -> bool {
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+}
+
+/// Wait for the message that came with file `seq`: it says whom the file is
+/// for and from which agent, and a small file can overtake it. Without one,
+/// after 10s, the file is for the person, as from an older version.
+pub async fn wait_told(shared: &Shared, peer: &PeerInfo, seq: Option<u64>) {
+    let Some(seq) = seq else { return };
+    for _ in 0..100 {
+        if shared.store.lock().unwrap().labels(&peer.master, &shared.my_master, seq).is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tracing::warn!(peer = %peer.id, seq, "a file came without its message");
 }
 
 /// Most partials kept per contact: a contact can't park unlimited data.
